@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gorilla/mux"
+
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
@@ -594,9 +596,11 @@ func TestNewRoutes_Exist(t *testing.T) {
 			rr := httptest.NewRecorder()
 			server.router.ServeHTTP(rr, req)
 
-			// Route should resolve (not 404)
-			if rr.Code == http.StatusNotFound {
-				t.Errorf("route %s %s returned 404", route.method, route.path)
+			// Route should resolve in the mux router (a handler-level JSON 404 for a
+			// missing resource is valid; a router-level 404 means the route is missing).
+			var match mux.RouteMatch
+			if rr.Code == http.StatusNotFound && !server.router.Match(req, &match) {
+				t.Errorf("route %s %s returned router 404", route.method, route.path)
 			}
 		})
 	}
