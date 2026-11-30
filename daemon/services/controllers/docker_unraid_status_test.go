@@ -1,0 +1,89 @@
+package controllers
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestReconcileUnraidUpdateStatus(t *testing.T) {
+	t.Run("missing file is a clean no-op", func(t *testing.T) {
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = filepath.Join(t.TempDir(), "nonexistent.json")
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		reconcileUnraidUpdateStatus("ghcr.io/org/app:latest", "sha256:abc")
+		if _, err := os.Stat(unraidUpdateStatusPath); !os.IsNotExist(err) {
+			t.Fatalf("expected file not to be created, err=%v", err)
+		}
+	})
+
+	t.Run("updates matching entry atomically and preserves others", func(t *testing.T) {
+		dir := t.TempDir()
+		statusPath := filepath.Join(dir, "unraid-update-status.json")
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = statusPath
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		initial := map[string]map[string]any{
+			"linuxserver/plex:latest": {
+				"local":  "sha256:olddigest",
+				"remote": "sha256:newdigest",
+				"status": "false",
+				"extra":  "preserve-me",
+			},
+			"ghcr.io/other/app:v1": {
+				"local":  "sha256:other1",
+				"remote": "sha256:other2",
+				"status": "false",
+			},
+		}
+		raw, err := json.MarshalIndent(initial, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(statusPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Match via normalized Docker Hub ref ("docker.io/linuxserver/plex" -> "linuxserver/plex:latest")
+		reconcileUnraidUpdateStatus("docker.io/linuxserver/plex", "sha256:newdigest")
+
+		updatedRaw, err := os.ReadFile(statusPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var updated map[string]map[string]any
+		if err := json.Unmarshal(updatedRaw, &updated); err != nil {
+			t.Fatal(err)
+		}
+		plex := updated["linuxserver/plex:latest"]
+		if plex["local"] != "sha256:newdigest" || plex["remote"] != "sha256:newdigest" || plex["status"] != "true" {
+			t.Fatalf("plex entry not reconciled: %+v", plex)
+		}
+		if plex["extra"] != "preserve-me" {
+			t.Fatalf("plex extra field lost: %+v", plex)
+		}
+		if updated["ghcr.io/other/app:v1"]["status"] != "false" {
+			t.Fatalf("unrelated entry modified: %+v", updated["ghcr.io/other/app:v1"])
+		}
+	})
+
+	t.Run("malformed JSON is ignored without panic", func(t *testing.T) {
+		dir := t.TempDir()
+		statusPath := filepath.Join(dir, "unraid-update-status.json")
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = statusPath
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		if err := os.WriteFile(statusPath, []byte("{not-json"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reconcileUnraidUpdateStatus("ghcr.io/org/app:latest", "sha256:abc")
+		got, err := os.ReadFile(statusPath)
+		if err != nil || string(got) != "{not-json" {
+			t.Fatalf("malformed file unexpectedly altered: %q, err=%v", got, err)
+		}
+	})
+}

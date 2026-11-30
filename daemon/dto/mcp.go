@@ -140,11 +140,22 @@ type MCPSearchArgs struct {
 	Type  string `json:"type,omitempty" jsonschema:"Type of items to search: containers, vms, shares, disks, or logs"`
 }
 
-// MCPContainerUpdateArgs represents arguments for container update operations.
+// MCPContainerUpdateArgs represents arguments for bulk container update operations.
 type MCPContainerUpdateArgs struct {
 	ContainerID string `json:"container_id,omitempty" jsonschema:"The Docker container ID or name (omit to check/update all containers)"`
 	Force       bool   `json:"force,omitempty" jsonschema:"Force update even if no update is detected"`
 	Confirm     bool   `json:"confirm" jsonschema:"Must be set to true to confirm the update operation"`
+}
+
+// MCPContainerSingleUpdateArgs represents arguments for updating a single Docker container.
+type MCPContainerSingleUpdateArgs struct {
+	ContainerID    string `json:"container_id" jsonschema:"The Docker container ID or name"`
+	Pull           *bool  `json:"pull,omitempty" jsonschema:"Pull the latest image before checking whether to recreate (default: true)"`
+	Recreate       bool   `json:"recreate,omitempty" jsonschema:"Recreate the container even if the image ID did not change"`
+	Force          bool   `json:"force,omitempty" jsonschema:"Deprecated alias for recreate=true"`
+	DryRun         bool   `json:"dry_run,omitempty" jsonschema:"Inspect and report the planned update decision without pulling or recreating"`
+	ExpectedDigest string `json:"expected_digest,omitempty" jsonschema:"Optional expected manifest digest (sha256:...) that the registry reference must resolve to before pulling"`
+	Confirm        bool   `json:"confirm,omitempty" jsonschema:"Must be set to true to confirm the update operation (not required when dry_run=true)"`
 }
 
 // MCPContainerSizeArgs represents arguments for container size operations.

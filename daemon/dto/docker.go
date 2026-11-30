@@ -113,8 +113,18 @@ type ContainerUpdateResult struct {
 	Image          string    `json:"image" example:"plexinc/pms-docker:latest"`
 	PreviousDigest string    `json:"previous_digest,omitempty"`
 	NewDigest      string    `json:"new_digest,omitempty"`
+	CurrentImageID string    `json:"current_image_id,omitempty"`
+	TargetImageID  string    `json:"target_image_id,omitempty"`
+	ResolvedDigest string    `json:"resolved_digest,omitempty"`
+	ExpectedDigest string    `json:"expected_digest,omitempty"`
+	Platform       string    `json:"platform,omitempty"`
+	Pulled         bool      `json:"pulled"`
+	ImageChanged   *bool     `json:"image_changed,omitempty"`
 	Updated        bool      `json:"updated" example:"true"`
 	Recreated      bool      `json:"recreated" example:"true"`
+	DryRun         bool      `json:"dry_run,omitempty"`
+	Decision       string    `json:"decision,omitempty"`
+	Reason         string    `json:"reason,omitempty"`
 	Message        string    `json:"message" example:"Container updated successfully"`
 	Timestamp      time.Time `json:"timestamp"`
 }

@@ -1322,19 +1322,39 @@ definitions:
       container_name:
         example: plex
         type: string
+      current_image_id:
+        type: string
+      decision:
+        type: string
+      dry_run:
+        type: boolean
+      expected_digest:
+        type: string
       image:
         example: plexinc/pms-docker:latest
         type: string
+      image_changed:
+        type: boolean
       message:
         example: Container updated successfully
         type: string
       new_digest:
         type: string
+      platform:
+        type: string
       previous_digest:
+        type: string
+      pulled:
+        type: boolean
+      reason:
         type: string
       recreated:
         example: true
         type: boolean
+      resolved_digest:
+        type: string
+      target_image_id:
+        type: string
       timestamp:
         type: string
       updated:
@@ -7882,13 +7902,18 @@ paths:
       - Docker
   /docker/{id}/update:
     post:
-      description: Pull latest image and recreate the container with the updated image
+      description: Pull latest image and recreate the container with the updated image.
+        Long pulls clear HTTP write deadlines so synchronous updates complete cleanly.
       parameters:
       - description: Container ID or name
         in: path
         name: id
         required: true
         type: string
+      - description: Recreate container even if the image is unchanged
+        in: query
+        name: force
+        type: boolean
       produces:
       - application/json
       responses:
@@ -7897,11 +7922,23 @@ paths:
           schema:
             $ref: '#/definitions/dto.ContainerUpdateResult'
         "400":
-          description: Invalid container reference
+          description: Invalid container reference or configuration
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Container not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "409":
+          description: Container update already in progress
           schema:
             $ref: '#/definitions/dto.Response'
         "500":
           description: Failed to update container
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "502":
+          description: Upstream registry authentication or pull error
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Update a specific container
@@ -7962,7 +7999,8 @@ paths:
   /docker/update-all:
     post:
       description: Check all containers for updates and update those that have updates
-        available
+        available. Long pulls clear HTTP write deadlines so synchronous bulk updates
+        complete cleanly.
       produces:
       - application/json
       responses:

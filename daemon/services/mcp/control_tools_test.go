@@ -1,6 +1,10 @@
 package mcp
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -744,6 +748,82 @@ func TestToolUpdateContainer_Confirmed(t *testing.T) {
 	// Will fail on non-Docker but covers confirmed path
 	if text == "" {
 		t.Error("Expected non-empty response")
+	}
+}
+
+func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
+	server, _ := setupInitializedServer(t)
+	cs, cleanup := connectClientToServer(t, server)
+	defer cleanup()
+
+	// Verify tool schemas expose new options only on update_container, not update_all_containers
+	listRes, err := cs.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	var singleProps, bulkProps map[string]any
+	for _, tool := range listRes.Tools {
+		if tool.InputSchema == nil {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		var schema map[string]any
+		_ = json.Unmarshal(raw, &schema)
+		props, _ := schema["properties"].(map[string]any)
+		switch tool.Name {
+		case "update_container":
+			singleProps = props
+		case "update_all_containers":
+			bulkProps = props
+		}
+	}
+	for _, key := range []string{"pull", "recreate", "dry_run", "expected_digest", "force", "confirm"} {
+		if _, ok := singleProps[key]; !ok {
+			t.Errorf("update_container schema missing property %q", key)
+		}
+	}
+	for _, key := range []string{"pull", "recreate", "dry_run", "expected_digest"} {
+		if _, ok := bulkProps[key]; ok {
+			t.Errorf("update_all_containers schema should not advertise %q", key)
+		}
+	}
+
+	// Verify dry_run executes without confirm=true against a fake Docker Engine
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/dryapp/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0009","Name":"/dryapp","Image":"sha256:old","Config":{"Image":"nginx:latest"},"State":{"Running":true},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:old/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}`)
+		case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+			_, _ = fmt.Fprint(w, `{"Descriptor":{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	res, text := callToolJSON(t, cs, "update_container", map[string]any{
+		"container_id": "dryapp",
+		"dry_run":      true,
+	})
+	if res == nil || res.IsError {
+		t.Fatalf("dry_run returned error: %s", text)
+	}
+	var parsed struct {
+		DryRun   bool   `json:"dry_run"`
+		Decision string `json:"decision"`
+	}
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+		t.Fatalf("failed to parse dry_run JSON (%v): %s", err, text)
+	}
+	if !parsed.DryRun || parsed.Decision != "would_recreate" {
+		t.Fatalf("unexpected dry_run output: %+v (%s)", parsed, text)
 	}
 }
 

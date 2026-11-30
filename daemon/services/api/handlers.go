@@ -3274,15 +3274,23 @@ func (s *Server) handleDockerSize(w http.ResponseWriter, r *http.Request) {
 // handleDockerUpdate godoc
 //
 //	@Summary		Update a specific container
-//	@Description	Pull latest image and recreate the container with the updated image
+//	@Description	Pull latest image and recreate the container with the updated image. Long pulls clear HTTP write deadlines so synchronous updates complete cleanly.
 //	@Tags			Docker
 //	@Produce		json
-//	@Param			id	path		string						true	"Container ID or name"
-//	@Success		200	{object}	dto.ContainerUpdateResult	"Container update result"
-//	@Failure		400	{object}	dto.Response				"Invalid container reference"
-//	@Failure		500	{object}	dto.Response				"Failed to update container"
+//	@Param			id		path		string						true	"Container ID or name"
+//	@Param			force	query		bool						false	"Recreate container even if the image is unchanged"
+//	@Success		200		{object}	dto.ContainerUpdateResult	"Container update result"
+//	@Failure		400		{object}	dto.Response				"Invalid container reference or configuration"
+//	@Failure		404		{object}	dto.Response				"Container not found"
+//	@Failure		409		{object}	dto.Response				"Container update already in progress"
+//	@Failure		502		{object}	dto.Response				"Upstream registry authentication or pull error"
+//	@Failure		500		{object}	dto.Response				"Failed to update container"
 //	@Router			/docker/{id}/update [post]
 func (s *Server) handleDockerUpdate(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	vars := mux.Vars(r)
 	containerRef := vars["id"]
 
@@ -3303,13 +3311,19 @@ func (s *Server) handleDockerUpdate(w http.ResponseWriter, r *http.Request) {
 
 	result, err := controller.UpdateContainer(containerRef, force)
 	if err != nil {
-		logger.Error("API: Failed to update container %s: %v", containerRef, err)
-		respondJSON(w, http.StatusInternalServerError, dto.Response{
+		status := controllers.HTTPStatusCode(err)
+		msg := controllers.PublicUpdateErrorMessage(err, "Failed to update container")
+		logger.Error("API: Failed to update container %s (status=%d): %v", containerRef, status, err)
+		respondJSON(w, status, dto.Response{
 			Success:   false,
-			Message:   "Failed to update container",
+			Message:   msg,
 			Timestamp: time.Now(),
 		})
 		return
+	}
+
+	if result != nil && (result.Recreated || result.Updated) {
+		s.TriggerDockerUpdatesRefresh()
 	}
 
 	respondJSON(w, http.StatusOK, result)
@@ -3318,13 +3332,17 @@ func (s *Server) handleDockerUpdate(w http.ResponseWriter, r *http.Request) {
 // handleDockerUpdateAll godoc
 //
 //	@Summary		Update all containers
-//	@Description	Check all containers for updates and update those that have updates available
+//	@Description	Check all containers for updates and update those that have updates available. Long pulls clear HTTP write deadlines so synchronous bulk updates complete cleanly.
 //	@Tags			Docker
 //	@Produce		json
 //	@Success		200	{object}	dto.ContainerBulkUpdateResult	"Bulk update results"
 //	@Failure		500	{object}	dto.Response					"Failed to update containers"
 //	@Router			/docker/update-all [post]
 func (s *Server) handleDockerUpdateAll(w http.ResponseWriter, _ *http.Request) {
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	logger.Info("API: Updating all containers")
 
 	controller := controllers.NewDockerController()
@@ -3332,13 +3350,19 @@ func (s *Server) handleDockerUpdateAll(w http.ResponseWriter, _ *http.Request) {
 
 	result, err := controller.UpdateAllContainers()
 	if err != nil {
-		logger.Error("API: Failed to update all containers: %v", err)
-		respondJSON(w, http.StatusInternalServerError, dto.Response{
+		status := controllers.HTTPStatusCode(err)
+		msg := controllers.PublicUpdateErrorMessage(err, "Failed to update containers")
+		logger.Error("API: Failed to update all containers (status=%d): %v", status, err)
+		respondJSON(w, status, dto.Response{
 			Success:   false,
-			Message:   "Failed to update containers",
+			Message:   msg,
 			Timestamp: time.Now(),
 		})
 		return
+	}
+
+	if result != nil && result.Succeeded > 0 {
+		s.TriggerDockerUpdatesRefresh()
 	}
 
 	respondJSON(w, http.StatusOK, result)

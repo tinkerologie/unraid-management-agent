@@ -1911,7 +1911,7 @@ const docTemplate = `{
         },
         "/docker/update-all": {
             "post": {
-                "description": "Check all containers for updates and update those that have updates available",
+                "description": "Check all containers for updates and update those that have updates available. Long pulls clear HTTP write deadlines so synchronous bulk updates complete cleanly.",
                 "produces": [
                     "application/json"
                 ],
@@ -2476,7 +2476,7 @@ const docTemplate = `{
         },
         "/docker/{id}/update": {
             "post": {
-                "description": "Pull latest image and recreate the container with the updated image",
+                "description": "Pull latest image and recreate the container with the updated image. Long pulls clear HTTP write deadlines so synchronous updates complete cleanly.",
                 "produces": [
                     "application/json"
                 ],
@@ -2491,6 +2491,12 @@ const docTemplate = `{
                         "name": "id",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Recreate container even if the image is unchanged",
+                        "name": "force",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -2501,13 +2507,31 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Invalid container reference",
+                        "description": "Invalid container reference or configuration",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Container not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Container update already in progress",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
                     "500": {
                         "description": "Failed to update container",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "Upstream registry authentication or pull error",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -8082,9 +8106,24 @@ const docTemplate = `{
                     "type": "string",
                     "example": "plex"
                 },
+                "current_image_id": {
+                    "type": "string"
+                },
+                "decision": {
+                    "type": "string"
+                },
+                "dry_run": {
+                    "type": "boolean"
+                },
+                "expected_digest": {
+                    "type": "string"
+                },
                 "image": {
                     "type": "string",
                     "example": "plexinc/pms-docker:latest"
+                },
+                "image_changed": {
+                    "type": "boolean"
                 },
                 "message": {
                     "type": "string",
@@ -8093,12 +8132,27 @@ const docTemplate = `{
                 "new_digest": {
                     "type": "string"
                 },
+                "platform": {
+                    "type": "string"
+                },
                 "previous_digest": {
+                    "type": "string"
+                },
+                "pulled": {
+                    "type": "boolean"
+                },
+                "reason": {
                     "type": "string"
                 },
                 "recreated": {
                     "type": "boolean",
                     "example": true
+                },
+                "resolved_digest": {
+                    "type": "string"
+                },
+                "target_image_id": {
+                    "type": "string"
                 },
                 "timestamp": {
                     "type": "string"

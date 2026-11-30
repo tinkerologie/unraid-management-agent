@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
@@ -490,11 +494,15 @@ func (dc *DockerController) CheckContainerUpdate(parentCtx context.Context, cont
 	}
 
 	// Use DistributionInspect to get the remote registry digest without pulling
-	distResult, err := dc.client.DistributionInspect(ctx, imageName, client.DistributionInspectOptions{})
+	auth := resolveRegistryAuthForImage(imageName)
+	distResult, err := dc.client.DistributionInspect(ctx, imageName, client.DistributionInspectOptions{
+		EncodedRegistryAuth: auth.Encoded,
+	})
 	if err != nil {
 		// Fall back: if DistributionInspect fails (e.g., auth required, registry down),
 		// report as unable to check rather than failing entirely
-		logger.Warning("Docker: DistributionInspect failed for %s, cannot check update: %v", imageName, err)
+		logger.Warning("Docker: DistributionInspect failed for %s, cannot check update: %s",
+			imageName, redactRegistrySecrets(err.Error(), auth.Secrets))
 		return &dto.ContainerUpdateInfo{
 			ContainerID:     shortID(containerInfo.ID),
 			ContainerName:   containerName,
@@ -648,73 +656,323 @@ func (dc *DockerController) GetContainerSize(containerRef string) (*dto.Containe
 	}, nil
 }
 
+var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-fA-F]{64}$`)
+
+// DockerUpdateOptions configures container update behavior for UpdateContainerWithOptions.
+type DockerUpdateOptions struct {
+	Pull           bool
+	Recreate       bool
+	DryRun         bool
+	ExpectedDigest string
+}
+
 // UpdateContainer updates a specific container by pulling the latest image and recreating it.
 func (dc *DockerController) UpdateContainer(containerRef string, force bool) (*dto.ContainerUpdateResult, error) {
+	return dc.UpdateContainerWithOptions(context.Background(), containerRef, DockerUpdateOptions{
+		Pull:     true,
+		Recreate: force,
+	})
+}
+
+// UpdateContainerWithOptions updates or recreates a container according to opts.
+func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context, containerRef string, opts DockerUpdateOptions) (*dto.ContainerUpdateResult, error) {
 	if err := lib.ValidateContainerRef(containerRef); err != nil {
+		return nil, &DockerUpdateError{
+			Stage:         "validate",
+			StatusCode:    http.StatusBadRequest,
+			PublicMessage: err.Error(),
+			Err:           err,
+		}
+	}
+	expectedDigest, err := normalizeExpectedDigest(opts.ExpectedDigest)
+	if err != nil {
 		return nil, err
 	}
-	logger.Info("Updating container: %s (force=%v)", containerRef, force)
+	logger.Info("Updating container: %s (pull=%v, recreate=%v, dry_run=%v, expected_digest=%v)",
+		containerRef, opts.Pull, opts.Recreate, opts.DryRun, expectedDigest != "")
 
 	if err := dc.initClient(); err != nil {
-		return nil, err
+		return nil, &DockerUpdateError{
+			Stage:         "init",
+			StatusCode:    http.StatusInternalServerError,
+			PublicMessage: "Docker client unavailable",
+			Err:           err,
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Minute)
 	defer cancel()
 
 	// Inspect container
 	inspectResult, err := dc.client.ContainerInspect(ctx, containerRef, client.ContainerInspectOptions{})
 	if err != nil {
-		return nil, fmt.Errorf("failed to inspect container: %w", err)
+		status := http.StatusInternalServerError
+		msg := "Failed to inspect container"
+		if errdefs.IsNotFound(err) {
+			status = http.StatusNotFound
+			msg = fmt.Sprintf("Container %q not found", containerRef)
+		}
+		return nil, &DockerUpdateError{
+			Stage:         "inspect",
+			StatusCode:    status,
+			PublicMessage: msg,
+			Err:           fmt.Errorf("failed to inspect container: %w", err),
+		}
 	}
 
 	containerInfo := inspectResult.Container
 	if containerInfo.Config == nil || containerInfo.HostConfig == nil || containerInfo.ID == "" || strings.TrimPrefix(containerInfo.Name, "/") == "" {
-		return nil, fmt.Errorf("incomplete container configuration in Docker inspect")
+		return nil, &DockerUpdateError{
+			Stage:         "validate",
+			StatusCode:    http.StatusBadRequest,
+			PublicMessage: "Incomplete container configuration in Docker inspect",
+			Err:           fmt.Errorf("incomplete container configuration in Docker inspect"),
+		}
 	}
 	if containerInfo.HostConfig.AutoRemove {
-		return nil, fmt.Errorf("cannot safely update an auto-remove container")
+		return nil, &DockerUpdateError{
+			Stage:         "validate",
+			StatusCode:    http.StatusBadRequest,
+			PublicMessage: "Cannot safely update an auto-remove container",
+			Err:           fmt.Errorf("cannot safely update an auto-remove container"),
+		}
 	}
 	imageName := containerInfo.Config.Image
 	previousImageID := containerInfo.Image
 	containerName := strings.TrimPrefix(containerInfo.Name, "/")
+
+	localImage, localImageErr := dc.client.ImageInspect(ctx, previousImageID)
+	localDigest := ""
+	if localImageErr == nil {
+		localDigest = extractDigestForImage(localImage.RepoDigests, imageName)
+	}
+	targetPlatform := resolveTargetPlatform(localImage, localImageErr == nil)
+	platformStr := formatPlatform(targetPlatform)
+
+	if opts.DryRun {
+		return dc.dryRunContainerUpdate(ctx, containerInfo.ID, containerName, imageName, previousImageID, localImage, localImageErr == nil, localDigest, targetPlatform, platformStr, opts, expectedDigest)
+	}
+
 	release, err := reserveDockerUpdate(containerInfo.ID, containerName)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
 
-	// Pull latest image
-	pullResp, err := dc.client.ImagePull(ctx, imageName, client.ImagePullOptions{})
-	if err != nil {
-		return nil, fmt.Errorf("failed to pull image: %w", err)
-	}
-	// Moby Wait consumes and closes the pull stream and reports embedded errors.
-	if err := pullResp.Wait(ctx); err != nil {
-		return nil, fmt.Errorf("failed to pull image: %w", err)
-	}
+	if !opts.Pull {
+		if expectedDigest != "" {
+			if localImageErr != nil || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest) {
+				return nil, &DockerUpdateError{
+					Stage:         "preflight",
+					StatusCode:    http.StatusConflict,
+					PublicMessage: fmt.Sprintf("Local image does not match expected digest %s and pull=false", expectedDigest),
+					Err:           fmt.Errorf("local image %s does not contain expected digest %s", previousImageID, expectedDigest),
+				}
+			}
+		}
+		unchanged := false
+		if !opts.Recreate {
+			return &dto.ContainerUpdateResult{
+				ContainerID:    shortID(containerInfo.ID),
+				ContainerName:  containerName,
+				Image:          imageName,
+				CurrentImageID: previousImageID,
+				TargetImageID:  previousImageID,
+				ResolvedDigest: localDigest,
+				ExpectedDigest: expectedDigest,
+				Platform:       platformStr,
+				Pulled:         false,
+				ImageChanged:   &unchanged,
+				Updated:        false,
+				Recreated:      false,
+				Decision:       "skipped",
+				Reason:         "pull=false and recreate=false",
+				Message:        "No pull or recreate requested",
+				Timestamp:      time.Now(),
+			}, nil
+		}
 
-	// Check if update is available
-	imageResult, err := dc.client.ImageInspect(ctx, imageName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to inspect image: %w", err)
-	}
-
-	if !force && previousImageID == imageResult.ID {
+		replacementID, message, err := dc.recreateDockerContainerWithOptions(ctx, containerInfo, nil, previousImageID)
+		if err != nil {
+			return nil, &DockerUpdateError{
+				Stage:         "recreate",
+				StatusCode:    http.StatusInternalServerError,
+				PublicMessage: err.Error(),
+				Err:           err,
+			}
+		}
+		logger.Info("Successfully recreated container %s without pulling", containerName)
 		return &dto.ContainerUpdateResult{
-			ContainerID:   shortID(containerInfo.ID),
-			ContainerName: containerName,
-			Image:         imageName,
-			Updated:       false,
-			Recreated:     false,
-			Message:       "Container is already up to date",
-			Timestamp:     time.Now(),
+			ContainerID:    shortID(replacementID),
+			ContainerName:  containerName,
+			Image:          imageName,
+			PreviousDigest: previousImageID,
+			NewDigest:      previousImageID,
+			CurrentImageID: previousImageID,
+			TargetImageID:  previousImageID,
+			ResolvedDigest: localDigest,
+			ExpectedDigest: expectedDigest,
+			Platform:       platformStr,
+			Pulled:         false,
+			ImageChanged:   &unchanged,
+			Updated:        false,
+			Recreated:      true,
+			Decision:       "recreated",
+			Reason:         "recreate=true with pull=false",
+			Message:        message,
+			Timestamp:      time.Now(),
 		}, nil
 	}
 
-	replacementID, message, err := dc.recreateDockerContainer(ctx, containerInfo)
+	auth := resolveRegistryAuthForImage(imageName)
+	var targetImageID string
+	var resolvedDigest string
+	var createPlatform *ocispec.Platform
+	var verifyImageID string
+
+	if expectedDigest != "" {
+		distResult, err := dc.client.DistributionInspect(ctx, imageName, client.DistributionInspectOptions{
+			EncodedRegistryAuth: auth.Encoded,
+		})
+		if err != nil {
+			return nil, classifyRegistryError(err, "preflight", imageName, auth.Secrets)
+		}
+		resolvedDigest = strings.ToLower(distResult.Descriptor.Digest.String())
+		if resolvedDigest != expectedDigest {
+			return nil, &DockerUpdateError{
+				Stage:         "preflight",
+				StatusCode:    http.StatusConflict,
+				PublicMessage: fmt.Sprintf("Registry digest %s does not match expected digest %s", resolvedDigest, expectedDigest),
+				Err:           fmt.Errorf("expected digest %s, got %s", expectedDigest, resolvedDigest),
+			}
+		}
+		if len(distResult.Platforms) > 0 && !platformSupported(distResult.Platforms, targetPlatform) {
+			return nil, &DockerUpdateError{
+				Stage:         "preflight",
+				StatusCode:    http.StatusBadRequest,
+				PublicMessage: fmt.Sprintf("Image manifest does not support target platform %s", platformStr),
+				Err:           fmt.Errorf("target platform %s not present in manifest platforms", platformStr),
+			}
+		}
+
+		immutableRef := repoWithoutTagOrDigest(imageName) + "@" + resolvedDigest
+		pullResp, err := dc.client.ImagePull(ctx, immutableRef, client.ImagePullOptions{
+			RegistryAuth: auth.Encoded,
+			Platforms:    []ocispec.Platform{targetPlatform},
+		})
+		if err != nil {
+			return nil, classifyRegistryError(err, "pull", imageName, auth.Secrets)
+		}
+		if err := pullResp.Wait(ctx); err != nil {
+			return nil, classifyRegistryError(err, "pull", imageName, auth.Secrets)
+		}
+
+		pulledImage, err := dc.client.ImageInspect(ctx, immutableRef)
+		if err != nil {
+			return nil, &DockerUpdateError{
+				Stage:         "verify",
+				StatusCode:    http.StatusInternalServerError,
+				PublicMessage: "Failed to inspect pulled image",
+				Err:           fmt.Errorf("failed to inspect pulled image %s: %w", immutableRef, err),
+			}
+		}
+		if len(pulledImage.RepoDigests) > 0 && !repoDigestsContainDigest(pulledImage.RepoDigests, resolvedDigest) {
+			return nil, &DockerUpdateError{
+				Stage:         "verify",
+				StatusCode:    http.StatusConflict,
+				PublicMessage: fmt.Sprintf("Pulled image does not contain verified digest %s", resolvedDigest),
+				Err:           fmt.Errorf("pulled image %s missing repo digest %s", pulledImage.ID, resolvedDigest),
+			}
+		}
+		if pulledImage.Os != "" && pulledImage.Architecture != "" && !imageMatchesPlatform(pulledImage, targetPlatform) {
+			return nil, &DockerUpdateError{
+				Stage:         "verify",
+				StatusCode:    http.StatusBadRequest,
+				PublicMessage: fmt.Sprintf("Pulled image platform %s/%s does not match target %s", pulledImage.Os, pulledImage.Architecture, platformStr),
+				Err:           fmt.Errorf("pulled image platform %s/%s mismatches target %s", pulledImage.Os, pulledImage.Architecture, platformStr),
+			}
+		}
+
+		if _, err := dc.client.ImageTag(ctx, client.ImageTagOptions{
+			Source: pulledImage.ID,
+			Target: imageName,
+		}); err != nil {
+			return nil, &DockerUpdateError{
+				Stage:         "tag",
+				StatusCode:    http.StatusInternalServerError,
+				PublicMessage: "Failed to tag verified image",
+				Err:           fmt.Errorf("failed to tag %s as %s: %w", pulledImage.ID, imageName, err),
+			}
+		}
+
+		targetImageID = pulledImage.ID
+		verifyImageID = pulledImage.ID
+		createPlatform = &targetPlatform
+	} else {
+		pullResp, err := dc.client.ImagePull(ctx, imageName, client.ImagePullOptions{
+			RegistryAuth: auth.Encoded,
+		})
+		if err != nil {
+			return nil, classifyRegistryError(err, "pull", imageName, auth.Secrets)
+		}
+		// Moby Wait consumes and closes the pull stream and reports embedded errors.
+		if err := pullResp.Wait(ctx); err != nil {
+			return nil, classifyRegistryError(err, "pull", imageName, auth.Secrets)
+		}
+
+		imageResult, err := dc.client.ImageInspect(ctx, imageName)
+		if err != nil {
+			return nil, &DockerUpdateError{
+				Stage:         "inspect",
+				StatusCode:    http.StatusInternalServerError,
+				PublicMessage: "Failed to inspect pulled image",
+				Err:           fmt.Errorf("failed to inspect image: %w", err),
+			}
+		}
+		targetImageID = imageResult.ID
+		resolvedDigest = extractDigestForImage(imageResult.RepoDigests, imageName)
+	}
+
+	imageChanged := previousImageID != targetImageID
+	if !opts.Recreate && !imageChanged {
+		reconcileUnraidUpdateStatus(imageName, resolvedDigest)
+		return &dto.ContainerUpdateResult{
+			ContainerID:    shortID(containerInfo.ID),
+			ContainerName:  containerName,
+			Image:          imageName,
+			CurrentImageID: previousImageID,
+			TargetImageID:  targetImageID,
+			ResolvedDigest: resolvedDigest,
+			ExpectedDigest: expectedDigest,
+			Platform:       platformStr,
+			Pulled:         true,
+			ImageChanged:   &imageChanged,
+			Updated:        false,
+			Recreated:      false,
+			Decision:       "up_to_date",
+			Reason:         "image digest unchanged and recreate=false",
+			Message:        "Container is already up to date",
+			Timestamp:      time.Now(),
+		}, nil
+	}
+
+	replacementID, message, err := dc.recreateDockerContainerWithOptions(ctx, containerInfo, createPlatform, verifyImageID)
 	if err != nil {
-		return nil, err
+		return nil, &DockerUpdateError{
+			Stage:         "recreate",
+			StatusCode:    http.StatusInternalServerError,
+			PublicMessage: err.Error(),
+			Err:           err,
+		}
+	}
+
+	reconcileUnraidUpdateStatus(imageName, resolvedDigest)
+
+	decision := "updated"
+	reason := "pulled new image and recreated container"
+	if !imageChanged {
+		decision = "recreated"
+		reason = "image unchanged and recreate=true"
 	}
 
 	logger.Info("Successfully updated container %s", containerName)
@@ -723,12 +981,246 @@ func (dc *DockerController) UpdateContainer(containerRef string, force bool) (*d
 		ContainerName:  containerName,
 		Image:          imageName,
 		PreviousDigest: previousImageID,
-		NewDigest:      imageResult.ID,
-		Updated:        true,
+		NewDigest:      targetImageID,
+		CurrentImageID: previousImageID,
+		TargetImageID:  targetImageID,
+		ResolvedDigest: resolvedDigest,
+		ExpectedDigest: expectedDigest,
+		Platform:       platformStr,
+		Pulled:         true,
+		ImageChanged:   &imageChanged,
+		Updated:        imageChanged,
 		Recreated:      true,
+		Decision:       decision,
+		Reason:         reason,
 		Message:        message,
 		Timestamp:      time.Now(),
 	}, nil
+}
+
+func (dc *DockerController) dryRunContainerUpdate(
+	ctx context.Context,
+	containerID, containerName, imageName, previousImageID string,
+	localImage client.ImageInspectResult,
+	hasLocalImage bool,
+	localDigest string,
+	targetPlatform ocispec.Platform,
+	platformStr string,
+	opts DockerUpdateOptions,
+	expectedDigest string,
+) (*dto.ContainerUpdateResult, error) {
+	result := &dto.ContainerUpdateResult{
+		ContainerID:    shortID(containerID),
+		ContainerName:  containerName,
+		Image:          imageName,
+		CurrentImageID: previousImageID,
+		TargetImageID:  previousImageID,
+		ResolvedDigest: localDigest,
+		ExpectedDigest: expectedDigest,
+		Platform:       platformStr,
+		Pulled:         false,
+		DryRun:         true,
+		Timestamp:      time.Now(),
+	}
+
+	if !opts.Pull {
+		unchanged := false
+		result.ImageChanged = &unchanged
+		if expectedDigest != "" && (!hasLocalImage || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest)) {
+			result.Decision = "would_abort"
+			result.Reason = fmt.Sprintf("local image does not match expected digest %s and pull=false", expectedDigest)
+			result.Message = "Dry run: update would abort due to expected_digest mismatch"
+			return result, nil
+		}
+		if opts.Recreate {
+			result.Decision = "would_recreate"
+			result.Reason = "pull=false and recreate=true"
+			result.Message = "Dry run: container would be recreated from existing local image"
+		} else {
+			result.Decision = "would_skip"
+			result.Reason = "pull=false and recreate=false"
+			result.Message = "Dry run: no pull or recreate would occur"
+		}
+		return result, nil
+	}
+
+	auth := resolveRegistryAuthForImage(imageName)
+	distResult, err := dc.client.DistributionInspect(ctx, imageName, client.DistributionInspectOptions{
+		EncodedRegistryAuth: auth.Encoded,
+	})
+	if err != nil {
+		if expectedDigest != "" {
+			return nil, classifyRegistryError(err, "preflight", imageName, auth.Secrets)
+		}
+		result.ImageChanged = nil
+		if opts.Recreate {
+			result.Decision = "would_recreate"
+			result.Reason = "recreate=true (registry manifest check unavailable)"
+			result.Message = "Dry run: container would be recreated (registry digest could not be checked)"
+		} else {
+			result.Decision = "unknown"
+			result.Reason = "unable to inspect registry manifest before pull"
+			result.Message = "Dry run: image change unknown because registry manifest check failed"
+		}
+		return result, nil
+	}
+
+	resolvedDigest := strings.ToLower(distResult.Descriptor.Digest.String())
+	result.ResolvedDigest = resolvedDigest
+	if localDigest != "" && resolvedDigest != "" {
+		changed := !strings.EqualFold(localDigest, resolvedDigest)
+		result.ImageChanged = &changed
+	}
+
+	if expectedDigest != "" && resolvedDigest != expectedDigest {
+		result.Decision = "would_abort"
+		result.Reason = fmt.Sprintf("registry digest %s does not match expected_digest %s", resolvedDigest, expectedDigest)
+		result.Message = "Dry run: update would abort due to expected_digest mismatch"
+		return result, nil
+	}
+	if len(distResult.Platforms) > 0 && !platformSupported(distResult.Platforms, targetPlatform) {
+		result.Decision = "would_abort"
+		result.Reason = fmt.Sprintf("target platform %s not supported by manifest", platformStr)
+		result.Message = "Dry run: update would abort due to unsupported platform"
+		return result, nil
+	}
+
+	switch {
+	case result.ImageChanged != nil && *result.ImageChanged:
+		result.Decision = "would_recreate"
+		result.Reason = "newer registry digest available"
+		result.Message = "Dry run: newer image digest detected; pull would recreate container"
+	case opts.Recreate:
+		result.Decision = "would_recreate"
+		result.Reason = "recreate=true"
+		result.Message = "Dry run: container would be recreated"
+	case result.ImageChanged != nil && !*result.ImageChanged:
+		result.Decision = "would_skip"
+		result.Reason = "image digest unchanged and recreate=false"
+		result.Message = "Dry run: container is already up to date"
+	default:
+		result.Decision = "unknown"
+		result.Reason = "local image has no repo digest to compare before pull"
+		result.Message = "Dry run: pull required to determine whether image changed"
+	}
+	return result, nil
+}
+
+func normalizeExpectedDigest(raw string) (string, error) {
+	d := strings.TrimSpace(raw)
+	if d == "" {
+		return "", nil
+	}
+	if !sha256DigestPattern.MatchString(d) {
+		return "", &DockerUpdateError{
+			Stage:         "validate",
+			StatusCode:    http.StatusBadRequest,
+			PublicMessage: "Invalid expected_digest: must be sha256:<64 hex characters>",
+			Err:           fmt.Errorf("invalid expected_digest %q", d),
+		}
+	}
+	return strings.ToLower(d), nil
+}
+
+func repoWithoutTagOrDigest(imageRef string) string {
+	ref := strings.TrimSpace(imageRef)
+	if at := strings.IndexByte(ref, '@'); at != -1 {
+		ref = ref[:at]
+	}
+	lastSlash := strings.LastIndexByte(ref, '/')
+	lastColon := strings.LastIndexByte(ref, ':')
+	if lastColon > lastSlash {
+		ref = ref[:lastColon]
+	}
+	return ref
+}
+
+func extractDigestForImage(repoDigests []string, imageRef string) string {
+	targetRepo := normalizeRepoWithoutTag(imageRef)
+	for _, rd := range repoDigests {
+		repo, digest, ok := strings.Cut(rd, "@")
+		if !ok || digest == "" {
+			continue
+		}
+		if targetRepo == "" || normalizeRepoWithoutTag(repo) == targetRepo {
+			return strings.ToLower(digest)
+		}
+	}
+	for _, rd := range repoDigests {
+		if _, digest, ok := strings.Cut(rd, "@"); ok && digest != "" {
+			return strings.ToLower(digest)
+		}
+	}
+	return ""
+}
+
+func normalizeRepoWithoutTag(imageRef string) string {
+	repo := repoWithoutTagOrDigest(imageRef)
+	if repo == "" {
+		return ""
+	}
+	firstSlash := strings.IndexByte(repo, '/')
+	if firstSlash == -1 {
+		return "index.docker.io/library/" + repo
+	}
+	first := repo[:firstSlash]
+	if first != "localhost" && !strings.ContainsAny(first, ".:") {
+		return "index.docker.io/" + repo
+	}
+	return normalizeRegistryAuthority(first) + repo[firstSlash:]
+}
+
+func repoDigestsContainDigest(repoDigests []string, digest string) bool {
+	for _, rd := range repoDigests {
+		if _, d, ok := strings.Cut(rd, "@"); ok && strings.EqualFold(d, digest) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveTargetPlatform(img client.ImageInspectResult, ok bool) ocispec.Platform {
+	if ok && img.Os != "" && img.Architecture != "" {
+		return ocispec.Platform{
+			OS:           img.Os,
+			Architecture: img.Architecture,
+			Variant:      img.Variant,
+		}
+	}
+	return ocispec.Platform{
+		OS:           runtime.GOOS,
+		Architecture: runtime.GOARCH,
+	}
+}
+
+func formatPlatform(p ocispec.Platform) string {
+	if p.Variant != "" {
+		return p.OS + "/" + p.Architecture + "/" + p.Variant
+	}
+	return p.OS + "/" + p.Architecture
+}
+
+func platformSupported(platforms []ocispec.Platform, target ocispec.Platform) bool {
+	for _, p := range platforms {
+		if !strings.EqualFold(p.OS, target.OS) || !strings.EqualFold(p.Architecture, target.Architecture) {
+			continue
+		}
+		if target.Variant != "" && p.Variant != "" && !strings.EqualFold(p.Variant, target.Variant) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func imageMatchesPlatform(img client.ImageInspectResult, target ocispec.Platform) bool {
+	if !strings.EqualFold(img.Os, target.OS) || !strings.EqualFold(img.Architecture, target.Architecture) {
+		return false
+	}
+	if target.Variant != "" && img.Variant != "" && !strings.EqualFold(img.Variant, target.Variant) {
+		return false
+	}
+	return true
 }
 
 // UpdateAllContainers updates all containers that have updates available.
@@ -905,6 +1397,34 @@ func detectPortConflicts(bindings map[string][]string) []dto.PortConflict {
 	return conflicts
 }
 
+const portConflictWarnInterval = 10 * time.Minute
+
+type portConflictWarnState struct {
+	errMsg string
+	lastAt time.Time
+}
+
+var (
+	portConflictWarnMu     sync.Mutex
+	portConflictWarnStates = make(map[string]portConflictWarnState)
+)
+
+func shouldWarnPortConflictInspect(id, errMsg string, now time.Time) bool {
+	portConflictWarnMu.Lock()
+	defer portConflictWarnMu.Unlock()
+	if prev, ok := portConflictWarnStates[id]; ok && prev.errMsg == errMsg && now.Sub(prev.lastAt) < portConflictWarnInterval {
+		return false
+	}
+	portConflictWarnStates[id] = portConflictWarnState{errMsg: errMsg, lastAt: now}
+	return true
+}
+
+func clearPortConflictInspectWarn(id string) {
+	portConflictWarnMu.Lock()
+	delete(portConflictWarnStates, id)
+	portConflictWarnMu.Unlock()
+}
+
 // PortConflicts returns any host port bound by more than one running container.
 // It lists all containers, inspects each one's HostConfig.PortBindings to build
 // a map of "<hostPort>/<proto>" → container names, and then calls detectPortConflicts.
@@ -932,16 +1452,20 @@ func (dc *DockerController) PortConflicts() ([]dto.PortConflict, error) {
 	bindings := make(map[string][]string)
 
 	for _, c := range listResult.Items {
-		name := c.ID[:12]
+		name := shortID(c.ID)
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
 		}
 
 		inspectResult, err := dc.client.ContainerInspect(ctx, c.ID, client.ContainerInspectOptions{})
 		if err != nil {
-			logger.Warning("DockerPortConflicts: inspect failed for %s: %v", name, err)
+			if shouldWarnPortConflictInspect(c.ID, err.Error(), time.Now()) {
+				logger.Warning("DockerPortConflicts: inspect failed for %s (suppressing identical warnings for %s): %v",
+					name, portConflictWarnInterval, err)
+			}
 			continue
 		}
+		clearPortConflictInspectWarn(c.ID)
 
 		// Only running containers actually hold host ports; skip stopped ones.
 		if inspectResult.Container.State == nil || !inspectResult.Container.State.Running {

@@ -16,6 +16,7 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 	"golang.org/x/time/rate"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	_ "github.com/tinkerologie/unraid-management-agent/daemon/docs" // Swagger docs
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -90,6 +91,13 @@ type Server struct {
 	// collectDiagnosticsFn and writeArchiveFn replace bundle collection and archive creation in tests.
 	collectDiagnosticsFn func(ctx context.Context, appCtx *domain.Context) (*dto.DiagnosticBundle, error)
 	writeArchiveFn       func(w io.Writer, b *dto.DiagnosticBundle) error
+
+	// Coalesced background refresh of Docker update status after container updates.
+	dockerUpdatesRefreshMu      sync.Mutex
+	dockerUpdatesRefreshRunning bool
+	dockerUpdatesRefreshPending bool
+	dockerUpdatesRefreshWG      sync.WaitGroup
+	dockerUpdatesRefreshFn      func(ctx context.Context) (*dto.ContainerUpdatesResult, error)
 
 	// Embedded cache store for lock-free atomic access to collector data
 	*CacheStore
@@ -559,7 +567,66 @@ func (s *Server) Stop() {
 			logger.Error("Server shutdown error: %v", err)
 		}
 	}
+	s.dockerUpdatesRefreshWG.Wait()
 	s.communityAppsService.Close()
+}
+
+// TriggerDockerUpdatesRefresh starts a coalesced background refresh of the
+// agent's Docker update status cache and publishes the refreshed snapshot.
+// Concurrent calls while a refresh is running coalesce into one trailing run.
+func (s *Server) TriggerDockerUpdatesRefresh() {
+	if s == nil || s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil {
+		return
+	}
+	if s.cancelCtx.Err() != nil {
+		return
+	}
+
+	s.dockerUpdatesRefreshMu.Lock()
+	if s.dockerUpdatesRefreshRunning {
+		s.dockerUpdatesRefreshPending = true
+		s.dockerUpdatesRefreshMu.Unlock()
+		return
+	}
+	s.dockerUpdatesRefreshRunning = true
+	refreshFn := s.dockerUpdatesRefreshFn
+	s.dockerUpdatesRefreshWG.Add(1)
+	s.dockerUpdatesRefreshMu.Unlock()
+
+	go func() {
+		defer s.dockerUpdatesRefreshWG.Done()
+		for {
+			if s.cancelCtx.Err() == nil {
+				var (
+					result *dto.ContainerUpdatesResult
+					err    error
+				)
+				if refreshFn != nil {
+					result, err = refreshFn(s.cancelCtx)
+				} else {
+					dc := controllers.NewDockerController()
+					result, err = dc.CheckAllContainerUpdates(s.cancelCtx)
+					_ = dc.Close()
+				}
+				if err != nil {
+					logger.Warning("API: background Docker update refresh failed: %v", err)
+				} else if result != nil {
+					domain.Publish(s.ctx.Hub, constants.TopicDockerUpdatesUpdate, result)
+				}
+			}
+
+			s.dockerUpdatesRefreshMu.Lock()
+			if !s.dockerUpdatesRefreshPending || s.cancelCtx.Err() != nil {
+				s.dockerUpdatesRefreshPending = false
+				s.dockerUpdatesRefreshRunning = false
+				s.dockerUpdatesRefreshMu.Unlock()
+				return
+			}
+			s.dockerUpdatesRefreshPending = false
+			refreshFn = s.dockerUpdatesRefreshFn
+			s.dockerUpdatesRefreshMu.Unlock()
+		}
+	}()
 }
 
 func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup) {

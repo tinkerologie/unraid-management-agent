@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
@@ -505,5 +506,310 @@ func TestDockerRetainedOriginalCannotAutomaticallyRestart(t *testing.T) {
 				t.Fatal("failed policy change allowed the update to interrupt the original")
 			}
 		})
+	}
+}
+
+func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
+	const digestSame = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const digestNew = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	newEngine := func(remoteDigest string, remoteImageID string) (*httptest.Server, *int, *int) {
+		var mu sync.Mutex
+		pulls := 0
+		creates := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json" || path == "/containers/"+updateOriginalID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"fixture:latest"},"State":{"Running":true},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+			case path == "/images/sha256:old/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, digestSame)
+			case path == "/images/fixture:latest/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, remoteImageID, remoteDigest)
+			case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+				_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, remoteDigest)
+			case path == "/images/create":
+				pulls++
+				_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+			case path == "/containers/"+updateOriginalID+"/update":
+				_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+			case path == "/containers/"+updateOriginalID+"/stop" || path == "/containers/"+updateOriginalID+"/rename" || path == "/containers/"+updateReplacementID+"/start":
+				// no-op success
+			case path == "/containers/create":
+				creates++
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"Id":%q}`, updateReplacementID)
+			case path == "/containers/"+updateReplacementID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Image":%q}`, updateReplacementID, remoteImageID)
+			case r.Method == http.MethodDelete && path == "/containers/"+updateOriginalID:
+				// removed
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		return srv, &pulls, &creates
+	}
+
+	t.Run("pull=false and recreate=false skips everything", func(t *testing.T) {
+		srv, pulls, creates := newEngine(digestSame, "sha256:old")
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     false,
+			Recreate: false,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Pulled || res.Recreated || res.Updated || *pulls != 0 || *creates != 0 || res.Decision != "skipped" {
+			t.Fatalf("unexpected result=%+v pulls=%d creates=%d", res, *pulls, *creates)
+		}
+	})
+
+	t.Run("pull=false and recreate=true recreates without pulling", func(t *testing.T) {
+		srv, pulls, creates := newEngine(digestSame, "sha256:old")
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     false,
+			Recreate: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Pulled || !res.Recreated || res.Updated || *pulls != 0 || *creates != 1 || res.Decision != "recreated" {
+			t.Fatalf("unexpected result=%+v pulls=%d creates=%d", res, *pulls, *creates)
+		}
+	})
+
+	t.Run("dry_run=true inspects registry without pulling or recreating", func(t *testing.T) {
+		srv, pulls, creates := newEngine(digestNew, "sha256:old")
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:   true,
+			DryRun: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.DryRun || res.Pulled || res.Recreated || *pulls != 0 || *creates != 0 {
+			t.Fatalf("dry run mutated state: res=%+v pulls=%d creates=%d", res, *pulls, *creates)
+		}
+		if res.ImageChanged == nil || !*res.ImageChanged || res.Decision != "would_recreate" {
+			t.Fatalf("unexpected dry_run decision: %+v", res)
+		}
+	})
+}
+
+func TestUpdateContainerExpectedDigestVerification(t *testing.T) {
+	const expectedDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	const otherDigest = "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+
+	type engineState struct {
+		mu              sync.Mutex
+		registryDigest  string
+		platforms       []map[string]string
+		replacementImg  string
+		currentName     string
+		currentRunning  bool
+		pullQuery       string
+		taggedSource    string
+		taggedTarget    string
+		createdConfig   map[string]any
+		stoppedOriginal bool
+		startedRepl     bool
+		restoredOrig    bool
+	}
+
+	startEngine := func(st *engineState) *httptest.Server {
+		if st.currentName == "" {
+			st.currentName = "fixture"
+			st.currentRunning = true
+		}
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/"+st.currentName+"/json" || path == "/containers/"+updateOriginalID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":%q,"Image":"sha256:old","Config":{"Image":"ghcr.io/org/app:latest"},"State":{"Running":%t},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`,
+					updateOriginalID, "/"+st.currentName, st.currentRunning)
+			case path == "/images/sha256:old/json":
+				_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@sha256:0000000000000000000000000000000000000000000000000000000000000000"]}`)
+			case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Descriptor": map[string]any{"digest": st.registryDigest},
+					"Platforms":  st.platforms,
+				})
+			case path == "/images/create":
+				st.pullQuery = r.URL.Query().Get("fromImage") + "|" + r.URL.Query().Get("tag")
+				// Simulate moving tag changing on registry after preflight!
+				st.registryDigest = otherDigest
+				_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+			case path == "/images/ghcr.io/org/app@"+expectedDigest+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:verified-new","Os":"linux","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@%s"]}`, expectedDigest)
+			case strings.HasSuffix(path, "/tag"):
+				st.taggedSource = strings.TrimSuffix(strings.TrimPrefix(path, "/images/"), "/tag")
+				st.taggedTarget = r.URL.Query().Get("repo") + ":" + r.URL.Query().Get("tag")
+				w.WriteHeader(http.StatusCreated)
+			case path == "/containers/"+updateOriginalID+"/stop":
+				st.stoppedOriginal = true
+				st.currentRunning = false
+			case path == "/containers/"+updateOriginalID+"/rename":
+				st.currentName = r.URL.Query().Get("name")
+				if st.currentName == "fixture" {
+					st.restoredOrig = true
+				}
+			case path == "/containers/"+updateOriginalID+"/start":
+				st.currentRunning = true
+				st.restoredOrig = true
+			case path == "/containers/create":
+				_ = json.NewDecoder(r.Body).Decode(&st.createdConfig)
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"Id":%q}`, updateReplacementID)
+			case path == "/containers/"+updateReplacementID+"/json":
+				img := st.replacementImg
+				if img == "" {
+					img = "sha256:verified-new"
+				}
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Image":%q,"Config":{"Labels":%s}}`, updateReplacementID, img, mustMarshalJSON(st.createdConfig["Labels"]))
+			case path == "/containers/"+updateReplacementID+"/start":
+				st.startedRepl = true
+			case r.Method == http.MethodDelete && (path == "/containers/"+updateOriginalID || path == "/containers/"+updateReplacementID):
+				// ok
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+	}
+
+	t.Run("pulls immutable digest, preserves Config.Image, and verifies replacement before start", func(t *testing.T) {
+		st := &engineState{
+			registryDigest: expectedDigest,
+			platforms:      []map[string]string{{"os": "linux", "architecture": "amd64"}},
+		}
+		srv := startEngine(st)
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: "sha256:" + strings.ToUpper(strings.TrimPrefix(expectedDigest, "sha256:")),
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Updated || !res.Recreated || res.ResolvedDigest != expectedDigest {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if st.pullQuery != "ghcr.io/org/app|"+expectedDigest {
+			t.Fatalf("expected immutable digest pull, got %q", st.pullQuery)
+		}
+		if st.taggedSource != "sha256:verified-new" || st.taggedTarget != "ghcr.io/org/app:latest" {
+			t.Fatalf("unexpected retag: source=%q target=%q", st.taggedSource, st.taggedTarget)
+		}
+		if st.createdConfig["Image"] != "ghcr.io/org/app:latest" || !st.startedRepl {
+			t.Fatalf("Config.Image not preserved or replacement not started: %+v", st.createdConfig)
+		}
+	})
+
+	t.Run("digest mismatch aborts before stopping container", func(t *testing.T) {
+		st := &engineState{registryDigest: otherDigest}
+		srv := startEngine(st)
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		_, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: expectedDigest,
+		})
+		if HTTPStatusCode(err) != http.StatusConflict || st.stoppedOriginal || st.pullQuery != "" {
+			t.Fatalf("expected 409 preflight abort without mutation: err=%v stopped=%v pull=%q", err, st.stoppedOriginal, st.pullQuery)
+		}
+	})
+
+	t.Run("unsupported platform aborts before stopping container", func(t *testing.T) {
+		st := &engineState{
+			registryDigest: expectedDigest,
+			platforms:      []map[string]string{{"os": "linux", "architecture": "arm64"}},
+		}
+		srv := startEngine(st)
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		_, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: expectedDigest,
+		})
+		if HTTPStatusCode(err) != http.StatusBadRequest || st.stoppedOriginal || st.pullQuery != "" {
+			t.Fatalf("expected 400 platform abort without mutation: err=%v stopped=%v pull=%q", err, st.stoppedOriginal, st.pullQuery)
+		}
+	})
+
+	t.Run("invalid expected_digest rejected cleanly", func(t *testing.T) {
+		_, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: "not-a-digest",
+		})
+		if HTTPStatusCode(err) != http.StatusBadRequest {
+			t.Fatalf("expected 400 validation error, got %v", err)
+		}
+	})
+
+	t.Run("wrong replacement image triggers rollback before start", func(t *testing.T) {
+		st := &engineState{
+			registryDigest: expectedDigest,
+			platforms:      []map[string]string{{"os": "linux", "architecture": "amd64"}},
+			replacementImg: "sha256:wrong-image",
+		}
+		srv := startEngine(st)
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		_, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: expectedDigest,
+		})
+		if err == nil || st.startedRepl || !st.restoredOrig || !strings.Contains(err.Error(), "original restored") {
+			t.Fatalf("expected rollback before start: err=%v startedRepl=%v restoredOrig=%v", err, st.startedRepl, st.restoredOrig)
+		}
+	})
+}
+
+func mustMarshalJSON(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestPortConflictInspectWarningRateLimiting(t *testing.T) {
+	clearPortConflictInspectWarn("test-cid")
+	now := time.Now()
+	if !shouldWarnPortConflictInspect("test-cid", "corrupt layer", now) {
+		t.Fatal("expected first warning to fire")
+	}
+	if shouldWarnPortConflictInspect("test-cid", "corrupt layer", now.Add(time.Minute)) {
+		t.Fatal("expected identical warning within interval to be suppressed")
+	}
+	if !shouldWarnPortConflictInspect("test-cid", "different error", now.Add(time.Minute)) {
+		t.Fatal("expected different error message to warn")
+	}
+	if !shouldWarnPortConflictInspect("test-cid", "different error", now.Add(portConflictWarnInterval+time.Minute)) {
+		t.Fatal("expected warning after interval elapsed")
+	}
+	clearPortConflictInspectWarn("test-cid")
+	if !shouldWarnPortConflictInspect("test-cid", "different error", now.Add(portConflictWarnInterval+2*time.Minute)) {
+		t.Fatal("expected warning after state cleared")
 	}
 }

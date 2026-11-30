@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Separate `pull` (default `true`) from `recreate` (default `false`, with `force` retained as a backward-compatible alias) and add inspect-only `dry_run` preview support in MCP `update_container` with explicit `decision` and `reason` metadata (#370).
+- Support optional `expected_digest` preflight verification and platform matching in MCP `update_container`, pulling immutable `repo@digest` artifacts, retagging locally, and verifying the replacement container's image ID before start with automatic rollback on mismatch (#378).
+
+### Fixed
+
+- Clear per-request HTTP read/write deadlines on Docker update endpoints so long image pulls complete synchronously with HTTP 200, return stage-based error statuses (including HTTP 409 for concurrent updates and HTTP 502 for upstream registry errors), trigger a coalesced cache refresh, rate-limit repeated `DockerPortConflicts` inspect warnings, and reconcile Unraid's `/var/lib/docker/unraid-update-status.json` entry after recreate (#376).
+- Resolve per-registry Docker credentials from `$DOCKER_CONFIG/config.json` (defaulting to `/root/.docker/config.json`, supporting Docker Hub aliases with no cross-registry fallback) for `DistributionInspect` and `ImagePull`, scrubbing all credential material from logs and error responses (#377).
+
 ## [2026.11.07] - 2026-11-19
 
 ### Added
