@@ -298,3 +298,61 @@ func TestHandleDockerUpdateAllSuccessTriggersRefresh(t *testing.T) {
 		t.Fatal("expected background refresh trigger after bulk update")
 	}
 }
+
+func TestHandleDockerUpdateSuccessTriggersRefresh(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/okapp/json" || path == "/containers/aaaaaaaaaaaa0001/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0001","Name":"/okapp","Image":"sha256:old","Config":{"Image":"nginx:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:old/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:old"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case path == "/images/nginx:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:new"}`)
+		case path == "/containers/aaaaaaaaaaaa0001/rename" || path == "/containers/aaaaaaaaaaaa0001/update":
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0002"}`)
+		case r.Method == http.MethodDelete && path == "/containers/aaaaaaaaaaaa0001":
+			// ok
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	s := NewServer(ctx)
+	defer s.Stop()
+
+	var refreshed atomic.Int32
+	s.dockerUpdatesRefreshFn = func(context.Context) (*dto.ContainerUpdatesResult, error) {
+		refreshed.Add(1)
+		return &dto.ContainerUpdatesResult{TotalCount: 1, Timestamp: time.Now()}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/okapp/update", nil)
+	rr := httptest.NewRecorder()
+	s.router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && refreshed.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if refreshed.Load() == 0 {
+		t.Fatal("expected background refresh trigger after single update")
+	}
+}

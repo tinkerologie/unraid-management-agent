@@ -835,6 +835,17 @@ func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
 	if res2 == nil || res2.IsError || !strings.Contains(text2, `"skipped"`) {
 		t.Fatalf("expected skipped result for pull=false recreate=false, got: %s", text2)
 	}
+
+	// Verify pull=false, recreate=true exercises recreate + API server cache refresh path
+	res3, text3 := callToolJSON(t, cs, "update_container", map[string]any{
+		"container_id": "dryapp",
+		"pull":         false,
+		"recreate":     true,
+		"confirm":      true,
+	})
+	if res3 == nil || res3.IsError || text3 == "" {
+		t.Fatalf("expected non-empty result for pull=false recreate=true, got: %s", text3)
+	}
 }
 
 func TestToolCloneVM_Confirmed(t *testing.T) {

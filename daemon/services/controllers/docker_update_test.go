@@ -16,6 +16,8 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func TestUpdateContainerRetainsAndRestoresOriginal(t *testing.T) {
@@ -999,11 +1001,118 @@ func TestUpdateContainerExpectedDigestVerification(t *testing.T) {
 			t.Fatalf("expected up_to_date when already at expected digest, got %+v", res)
 		}
 	})
+
+	t.Run("expected_digest verifies pulled repo digest, platform, tag, and init errors", func(t *testing.T) {
+		// Invalid DOCKER_HOST exercises initClient failure path.
+		t.Setenv("DOCKER_HOST", "://bad-host")
+		if _, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true}); HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on initClient failure, got %v", err)
+		}
+
+		// Helper assertions on platform/digest utilities.
+		if !imageMatchesPlatform(clientImageInspect("linux", "arm64", "v8"), ocispecPlatform("linux", "arm64", "v8")) {
+			t.Fatal("expected matching platform with variant")
+		}
+		if imageMatchesPlatform(clientImageInspect("linux", "arm64", "v7"), ocispecPlatform("linux", "arm64", "v8")) {
+			t.Fatal("expected mismatched variant")
+		}
+		if got := extractDigestForImage([]string{"other/img@" + expectedDigest}, "ghcr.io/org/app:latest"); got != expectedDigest {
+			t.Fatalf("extractDigestForImage fallback = %q", got)
+		}
+		if got := repoWithoutTagOrDigest("localhost:5000/ns/app:v1@sha256:abc"); got != "localhost:5000/ns/app" {
+			t.Fatalf("repoWithoutTagOrDigest = %q", got)
+		}
+		if formatPlatform(ocispecPlatform("linux", "arm", "v7")) != "linux/arm/v7" {
+			t.Fatal("unexpected formatPlatform")
+		}
+
+		// Mode-driven failure cases in expected_digest pull/verify/tag pipeline.
+		for _, tc := range []struct {
+			mode     string
+			wantCode int
+		}{
+			{"dist-fail", http.StatusBadGateway},
+			{"pull-fail", http.StatusBadGateway},
+			{"inspect-fail", http.StatusInternalServerError},
+			{"digest-mismatch-local", http.StatusConflict},
+			{"platform-mismatch-local", http.StatusBadRequest},
+			{"tag-fail", http.StatusInternalServerError},
+		} {
+			t.Run(tc.mode, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+					switch {
+					case path == "/_ping":
+						w.Header().Set("API-Version", "1.56")
+					case path == "/containers/fixture/json":
+						_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"ghcr.io/org/app:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+					case path == "/images/sha256:old/json":
+						_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64"}`)
+					case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+						if tc.mode == "dist-fail" {
+							w.WriteHeader(http.StatusUnauthorized)
+							_, _ = fmt.Fprint(w, `{"message":"unauthorized"}`)
+							return
+						}
+						_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, expectedDigest)
+					case path == "/images/create":
+						if tc.mode == "pull-fail" {
+							w.WriteHeader(http.StatusInternalServerError)
+							_, _ = fmt.Fprint(w, `{"message":"pull error"}`)
+							return
+						}
+						_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+					case path == "/images/ghcr.io/org/app@"+expectedDigest+"/json":
+						switch tc.mode {
+						case "inspect-fail":
+							w.WriteHeader(http.StatusInternalServerError)
+						case "digest-mismatch-local":
+							_, _ = fmt.Fprintf(w, `{"Id":"sha256:v","Os":"linux","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@%s"]}`, otherDigest)
+						case "platform-mismatch-local":
+							_, _ = fmt.Fprintf(w, `{"Id":"sha256:v","Os":"windows","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@%s"]}`, expectedDigest)
+						default:
+							_, _ = fmt.Fprintf(w, `{"Id":"sha256:v","Os":"linux","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@%s"]}`, expectedDigest)
+						}
+					case strings.HasSuffix(path, "/tag"):
+						if tc.mode == "tag-fail" {
+							w.WriteHeader(http.StatusInternalServerError)
+							return
+						}
+						w.WriteHeader(http.StatusCreated)
+					default:
+						w.WriteHeader(http.StatusNotFound)
+					}
+				}))
+				t.Setenv("DOCKER_HOST", srv.URL)
+				_, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+					Pull:           true,
+					ExpectedDigest: expectedDigest,
+				})
+				srv.Close()
+				if HTTPStatusCode(err) != tc.wantCode {
+					t.Fatalf("%s: status = %d, want %d (err=%v)", tc.mode, HTTPStatusCode(err), tc.wantCode, err)
+				}
+			})
+		}
+	})
 }
 
 func mustMarshalJSON(v any) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+func clientImageInspect(osName, arch, variant string) client.ImageInspectResult {
+	var r client.ImageInspectResult
+	r.Os = osName
+	r.Architecture = arch
+	r.Variant = variant
+	return r
+}
+
+func ocispecPlatform(osName, arch, variant string) ocispec.Platform {
+	return ocispec.Platform{OS: osName, Architecture: arch, Variant: variant}
 }
 
 func TestPortConflictInspectWarningRateLimiting(t *testing.T) {
