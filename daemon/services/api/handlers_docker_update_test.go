@@ -157,7 +157,10 @@ func TestHandleDockerUpdateStageStatusesAndDeadlines(t *testing.T) {
 }
 
 func TestTriggerDockerUpdatesRefreshCoalesces(t *testing.T) {
-	ctx := &domain.Context{Hub: domain.NewEventBus(16)}
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
 	s := NewServer(ctx)
 	defer s.Stop()
 	s.StartSubscriptions()
@@ -205,5 +208,93 @@ func TestTriggerDockerUpdatesRefreshCoalesces(t *testing.T) {
 	}
 	if cached := s.dockerUpdatesCache.Load(); cached == nil || cached.TotalCount != 1 {
 		t.Fatalf("expected refreshed cache entry, got %+v", cached)
+	}
+
+	// Nil and cancelled server calls are safe no-ops.
+	var nilServer *Server
+	nilServer.TriggerDockerUpdatesRefresh()
+	s.Stop()
+	s.TriggerDockerUpdatesRefresh()
+}
+
+func TestHandleDockerUpdateAllSuccessTriggersRefresh(t *testing.T) {
+	const oldDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	const newDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	var mu sync.Mutex
+	pulled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/json":
+			_, _ = fmt.Fprint(w, `[{"Id":"aaaaaaaaaaaa0001","Names":["/bulkapp"],"Image":"nginx:latest"}]`)
+		case path == "/containers/aaaaaaaaaaaa0001/json" || path == "/containers/aaaaaaaaaaaa/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0001","Name":"/bulkapp","Image":"sha256:old","Config":{"Image":"nginx:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:old/json":
+			_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","RepoDigests":["nginx@%s"]}`, oldDigest)
+		case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+			_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, newDigest)
+		case path == "/images/create":
+			pulled = true
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case path == "/images/nginx:latest/json":
+			imgID := "sha256:old"
+			if pulled {
+				imgID = "sha256:new"
+			}
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"RepoDigests":["nginx@%s"]}`, imgID, newDigest)
+		case path == "/containers/aaaaaaaaaaaa0001/rename" || path == "/containers/aaaaaaaaaaaa0001/update":
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0002"}`)
+		case r.Method == http.MethodDelete && path == "/containers/aaaaaaaaaaaa0001":
+			// removed
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	s := NewServer(ctx)
+	defer s.Stop()
+
+	var refreshed atomic.Int32
+	s.dockerUpdatesRefreshFn = func(context.Context) (*dto.ContainerUpdatesResult, error) {
+		refreshed.Add(1)
+		return &dto.ContainerUpdatesResult{TotalCount: 1, Timestamp: time.Now()}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update-all", nil)
+	rr := httptest.NewRecorder()
+	s.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var got dto.ContainerBulkUpdateResult
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Succeeded != 1 {
+		t.Fatalf("Succeeded = %d, want 1 (%+v)", got.Succeeded, got)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && refreshed.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if refreshed.Load() == 0 {
+		t.Fatal("expected background refresh trigger after bulk update")
 	}
 }

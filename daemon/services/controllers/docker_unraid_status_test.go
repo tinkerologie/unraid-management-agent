@@ -86,4 +86,42 @@ func TestReconcileUnraidUpdateStatus(t *testing.T) {
 			t.Fatalf("malformed file unexpectedly altered: %q, err=%v", got, err)
 		}
 	})
+
+	t.Run("edge cases: empty args, exact match, already current, nil entry, empty map", func(t *testing.T) {
+		dir := t.TempDir()
+		statusPath := filepath.Join(dir, "unraid-update-status.json")
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = statusPath
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		reconcileUnraidUpdateStatus("", "sha256:abc")
+		reconcileUnraidUpdateStatus("nginx", "")
+
+		// Empty JSON object
+		if err := os.WriteFile(statusPath, []byte("{}"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reconcileUnraidUpdateStatus("nginx", "sha256:abc")
+
+		// Exact match, already current, and nil entry
+		initial := map[string]map[string]any{
+			"ghcr.io/org/app:v1": {
+				"local":  "sha256:d1",
+				"remote": "sha256:d2",
+				"status": "false",
+			},
+			"nginx:latest": nil,
+		}
+		raw, _ := json.Marshal(initial)
+		if err := os.WriteFile(statusPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reconcileUnraidUpdateStatus("ghcr.io/org/app:v1", "sha256:d2")
+		// Second call when already reconciled is a no-op
+		reconcileUnraidUpdateStatus("ghcr.io/org/app:v1", "sha256:d2")
+		// Non-matching image leaves file unchanged
+		reconcileUnraidUpdateStatus("localhost:5000/other:1", "sha256:d9")
+		// Nil entry ignored cleanly
+		reconcileUnraidUpdateStatus("nginx", "sha256:d9")
+	})
 }

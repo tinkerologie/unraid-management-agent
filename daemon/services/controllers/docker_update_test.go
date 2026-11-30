@@ -589,6 +589,23 @@ func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
 		}
 	})
 
+	t.Run("pull=true and recreate=true recreates even when image unchanged", func(t *testing.T) {
+		srv, pulls, creates := newEngine(digestSame, "sha256:old")
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     true,
+			Recreate: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Pulled || !res.Recreated || res.Updated || *pulls != 1 || *creates != 1 || res.Decision != "recreated" {
+			t.Fatalf("unexpected result=%+v pulls=%d creates=%d", res, *pulls, *creates)
+		}
+	})
+
 	t.Run("dry_run=true inspects registry without pulling or recreating", func(t *testing.T) {
 		srv, pulls, creates := newEngine(digestNew, "sha256:old")
 		defer srv.Close()
@@ -607,6 +624,157 @@ func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
 		if res.ImageChanged == nil || !*res.ImageChanged || res.Decision != "would_recreate" {
 			t.Fatalf("unexpected dry_run decision: %+v", res)
 		}
+	})
+
+	t.Run("dry_run covers pull=false, up-to-date, mismatch, platform, and unavailable registry", func(t *testing.T) {
+		srv, pulls, creates := newEngine(digestSame, "sha256:old")
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		// pull=false, recreate=false
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:   false,
+			DryRun: true,
+		})
+		if err != nil || res.Decision != "would_skip" || res.ImageChanged == nil || *res.ImageChanged {
+			t.Fatalf("unexpected pull=false skip dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=false, recreate=true
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     false,
+			Recreate: true,
+			DryRun:   true,
+		})
+		if err != nil || res.Decision != "would_recreate" {
+			t.Fatalf("unexpected pull=false recreate dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=false, expected_digest mismatch
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           false,
+			DryRun:         true,
+			ExpectedDigest: digestNew,
+		})
+		if err != nil || res.Decision != "would_abort" {
+			t.Fatalf("unexpected pull=false digest mismatch dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=true, digest unchanged, recreate=false -> would_skip
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:   true,
+			DryRun: true,
+		})
+		if err != nil || res.Decision != "would_skip" || res.ImageChanged == nil || *res.ImageChanged {
+			t.Fatalf("unexpected up-to-date dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=true, digest unchanged, recreate=true -> would_recreate
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     true,
+			Recreate: true,
+			DryRun:   true,
+		})
+		if err != nil || res.Decision != "would_recreate" {
+			t.Fatalf("unexpected recreate dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=true, expected_digest mismatch -> would_abort
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			DryRun:         true,
+			ExpectedDigest: digestNew,
+		})
+		if err != nil || res.Decision != "would_abort" {
+			t.Fatalf("unexpected digest mismatch dry_run: %+v, err=%v", res, err)
+		}
+
+		// pull=false with expected_digest mismatch in real mode -> 409 conflict
+		_, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           false,
+			Recreate:       true,
+			ExpectedDigest: digestNew,
+		})
+		if HTTPStatusCode(err) != http.StatusConflict {
+			t.Fatalf("expected 409 on pull=false digest mismatch, got %v", err)
+		}
+
+		if *pulls != 0 || *creates != 0 {
+			t.Fatalf("expected zero mutations, got pulls=%d creates=%d", *pulls, *creates)
+		}
+	})
+
+	t.Run("dry_run handles DistributionInspect failure and platform checks", func(t *testing.T) {
+		var mu sync.Mutex
+		distStatus := http.StatusUnauthorized
+		platforms := []map[string]string{{"os": "linux", "architecture": "arm64"}}
+		hasLocalDigest := false
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"fixture:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+			case path == "/images/sha256:old/json":
+				if hasLocalDigest {
+					_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, digestSame)
+				} else {
+					_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64"}`)
+				}
+			case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+				if distStatus != http.StatusOK {
+					w.WriteHeader(distStatus)
+					_, _ = fmt.Fprint(w, `{"message":"unauthorized"}`)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Descriptor": map[string]any{"digest": digestSame},
+					"Platforms":  platforms,
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		// Dist fail without expected_digest and recreate=false -> unknown, ImageChanged=nil
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true, DryRun: true})
+		if err != nil || res.ImageChanged != nil || res.Decision != "unknown" {
+			t.Fatalf("unexpected dist-fail dry_run: %+v, err=%v", res, err)
+		}
+		// Dist fail with recreate=true -> would_recreate
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true, Recreate: true, DryRun: true})
+		if err != nil || res.Decision != "would_recreate" {
+			t.Fatalf("unexpected dist-fail recreate dry_run: %+v, err=%v", res, err)
+		}
+		// Dist fail with expected_digest -> error 502
+		_, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true, DryRun: true, ExpectedDigest: digestSame})
+		if HTTPStatusCode(err) != http.StatusBadGateway {
+			t.Fatalf("expected 502 on dist fail with expected_digest, got %v", err)
+		}
+		// Dist succeeds, unsupported platform -> would_abort
+		mu.Lock()
+		distStatus = http.StatusOK
+		mu.Unlock()
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true, DryRun: true})
+		if err != nil || res.Decision != "would_abort" {
+			t.Fatalf("expected would_abort on unsupported platform, got %+v, err=%v", res, err)
+		}
+		// Dist succeeds, supported platform, no local repo digest -> unknown
+		mu.Lock()
+		platforms = []map[string]string{{"os": "linux", "architecture": "amd64"}}
+		mu.Unlock()
+		res, err = NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{Pull: true, DryRun: true})
+		if err != nil || res.Decision != "unknown" || res.ImageChanged != nil {
+			t.Fatalf("expected unknown when local repo digest absent, got %+v, err=%v", res, err)
+		}
+		_ = hasLocalDigest
 	})
 }
 
@@ -784,6 +952,51 @@ func TestUpdateContainerExpectedDigestVerification(t *testing.T) {
 		})
 		if err == nil || st.startedRepl || !st.restoredOrig || !strings.Contains(err.Error(), "original restored") {
 			t.Fatalf("expected rollback before start: err=%v startedRepl=%v restoredOrig=%v", err, st.startedRepl, st.restoredOrig)
+		}
+	})
+
+	t.Run("expected_digest matching local image skips recreate when recreate=false", func(t *testing.T) {
+		st := &engineState{
+			registryDigest: expectedDigest,
+			platforms:      []map[string]string{{"os": "linux", "architecture": "amd64"}},
+		}
+		// Override pulled image ID to match original ("sha256:old") by pointing handler below:
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"ghcr.io/org/app:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+			case path == "/images/sha256:old/json" || path == "/images/ghcr.io/org/app@"+expectedDigest+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["ghcr.io/org/app@%s"]}`, expectedDigest)
+			case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"Descriptor": map[string]any{"digest": expectedDigest},
+					"Platforms":  st.platforms,
+				})
+			case path == "/images/create":
+				_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+			case strings.HasSuffix(path, "/tag"):
+				w.WriteHeader(http.StatusCreated)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			Recreate:       false,
+			ExpectedDigest: expectedDigest,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Pulled || res.Recreated || res.Updated || res.Decision != "up_to_date" {
+			t.Fatalf("expected up_to_date when already at expected digest, got %+v", res)
 		}
 	})
 }

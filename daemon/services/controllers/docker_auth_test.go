@@ -246,4 +246,70 @@ func TestClassifyRegistryErrorNonAuth(t *testing.T) {
 	if !strings.Contains(PublicUpdateErrorMessage(err, ""), "ghcr.io") {
 		t.Fatalf("unexpected message: %s", PublicUpdateErrorMessage(err, ""))
 	}
+	// Already classified error passes through unchanged.
+	if same := classifyRegistryError(err, "other", "nginx:latest", nil); same != err {
+		t.Fatalf("expected existing DockerUpdateError to pass through")
+	}
+	if classifyRegistryError(nil, "pull", "nginx:latest", nil) != nil {
+		t.Fatal("expected nil for nil error")
+	}
+}
+
+func TestDockerAuthHelpersAndErrors(t *testing.T) {
+	t.Parallel()
+	if got := extractImageRegistry(""); got != "index.docker.io" {
+		t.Fatalf("empty image registry = %q", got)
+	}
+	if got := normalizeRegistryAuthority(""); got != "" {
+		t.Fatalf("empty authority = %q", got)
+	}
+	if got := normalizeRegistryAuthority("http://registry-1.docker.io/v2/"); got != "index.docker.io" {
+		t.Fatalf("registry-1 alias = %q", got)
+	}
+	if got := redactRegistrySecrets("", []string{"x"}); got != "" {
+		t.Fatalf("expected empty redaction, got %q", got)
+	}
+	if got := redactRegistrySecrets("hello", []string{"", "world"}); got != "hello" {
+		t.Fatalf("unexpected redaction: %q", got)
+	}
+
+	// URL-encoded basic auth & invalid/non-colon auth fallback
+	urlAuth := base64.URLEncoding.EncodeToString([]byte("u:p-1"))
+	if u, p, ok := decodeBasicAuth(urlAuth); !ok || u != "u" || p != "p-1" {
+		t.Fatalf("decodeBasicAuth URL failed: u=%q p=%q ok=%v", u, p, ok)
+	}
+	if _, _, ok := decodeBasicAuth("not-valid-base64!!!"); ok {
+		t.Fatal("expected invalid base64 to fail")
+	}
+	if _, _, ok := decodeBasicAuth(base64.StdEncoding.EncodeToString([]byte("nocolon"))); ok {
+		t.Fatal("expected missing colon to fail")
+	}
+	cfg, secrets := buildRegistryAuthConfig(dockerAuthConfigEntry{Auth: "opaque-token"}, "ghcr.io")
+	if cfg.Auth != "opaque-token" || len(secrets) != 1 {
+		t.Fatalf("unexpected opaque auth build: cfg=%+v secrets=%v", cfg, secrets)
+	}
+	if emptyCfg, _ := buildRegistryAuthConfig(dockerAuthConfigEntry{}, "ghcr.io"); emptyCfg.Username != "" {
+		t.Fatalf("expected empty auth config, got %+v", emptyCfg)
+	}
+
+	// DockerUpdateError methods & nil safety
+	var nilErr *DockerUpdateError
+	if nilErr.Error() != "" || nilErr.Unwrap() != nil {
+		t.Fatal("expected nil DockerUpdateError methods to return zero values")
+	}
+	inner := errors.New("boom")
+	pubOnly := &DockerUpdateError{Stage: "validate", StatusCode: http.StatusBadRequest, PublicMessage: "bad input"}
+	if pubOnly.Error() != "bad input" {
+		t.Fatalf("pubOnly.Error() = %q", pubOnly.Error())
+	}
+	wrapped := &DockerUpdateError{Stage: "pull", StatusCode: http.StatusBadGateway, PublicMessage: "pull failed", Err: inner}
+	if !errors.Is(wrapped, inner) || wrapped.Error() != "boom" {
+		t.Fatalf("wrapped error mismatch: %v", wrapped)
+	}
+	if HTTPStatusCode(inner) != http.StatusInternalServerError {
+		t.Fatalf("unclassified HTTPStatusCode = %d", HTTPStatusCode(inner))
+	}
+	if PublicUpdateErrorMessage(inner, "fallback") != "fallback" {
+		t.Fatal("expected fallback public message")
+	}
 }
