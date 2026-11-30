@@ -1026,3 +1026,117 @@ func TestPortConflictInspectWarningRateLimiting(t *testing.T) {
 		t.Fatal("expected warning after state cleared")
 	}
 }
+
+func TestPortConflictsWithFakeEngine(t *testing.T) {
+	clearPortConflictInspectWarn("bad111111111")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/json":
+			_, _ = fmt.Fprint(w, `[
+				{"Id":"run111111111","Names":["/app1"]},
+				{"Id":"run222222222","Names":["/app2"]},
+				{"Id":"stop33333333","Names":["/stopped"]},
+				{"Id":"bad111111111","Names":["/broken"]}
+			]`)
+		case path == "/containers/run111111111/json" || path == "/containers/run222222222/json":
+			_, _ = fmt.Fprint(w, `{"Id":"run","State":{"Running":true},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostPort":"8080"}]}}}`)
+		case path == "/containers/stop33333333/json":
+			_, _ = fmt.Fprint(w, `{"Id":"stop","State":{"Running":false},"HostConfig":{"PortBindings":{"8080/tcp":[{"HostPort":"8080"}]}}}`)
+		case path == "/containers/bad111111111/json":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = fmt.Fprint(w, `{"message":"corrupt layer"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	conflicts, err := NewDockerController().PortConflicts()
+	if err != nil {
+		t.Fatalf("PortConflicts failed: %v", err)
+	}
+	if len(conflicts) != 1 || conflicts[0].HostPort != 8080 || len(conflicts[0].Containers) != 2 {
+		t.Fatalf("unexpected conflicts: %+v", conflicts)
+	}
+	// Second run exercises suppressed duplicate warning path cleanly.
+	if _, err := NewDockerController().PortConflicts(); err != nil {
+		t.Fatalf("second PortConflicts failed: %v", err)
+	}
+	clearPortConflictInspectWarn("bad111111111")
+}
+
+func TestUpdateAllContainersMixedOutcomes(t *testing.T) {
+	const dOld = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	const dNew = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	var mu sync.Mutex
+	pulled := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/json":
+			_, _ = fmt.Fprint(w, `[
+				{"Id":"skip00000001","Names":["/skipme"],"Image":"skip:latest"},
+				{"Id":"fail00000002","Names":["/failme"],"Image":"fail:latest"},
+				{"Id":"good00000003","Names":["/goodme"],"Image":"good:latest"}
+			]`)
+		case path == "/containers/skip00000001/json":
+			_, _ = fmt.Fprint(w, `{"Id":"skip00000001","Name":"/skipme","Image":"sha256:skip","Config":{"Image":"skip:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/containers/fail00000002/json":
+			_, _ = fmt.Fprint(w, `{"Id":"fail00000002","Name":"/failme","Image":"sha256:fail","Config":{"Image":"fail:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/containers/good00000003/json":
+			_, _ = fmt.Fprint(w, `{"Id":"good00000003","Name":"/goodme","Image":"sha256:good-old","Config":{"Image":"good:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:skip/json":
+			_, _ = fmt.Fprintf(w, `{"Id":"sha256:skip","RepoDigests":["skip@%s"]}`, dOld)
+		case path == "/images/sha256:fail/json" || path == "/images/sha256:good-old/json":
+			_, _ = fmt.Fprintf(w, `{"Id":"sha256:good-old","RepoDigests":["good@%s"]}`, dOld)
+		case path == "/distribution/skip:latest/json":
+			_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, dOld)
+		case path == "/distribution/fail:latest/json" || path == "/distribution/good:latest/json":
+			_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, dNew)
+		case path == "/images/create":
+			if r.URL.Query().Get("fromImage") == "fail" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = fmt.Fprint(w, `{"message":"pull failure"}`)
+				return
+			}
+			pulled = true
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case path == "/images/good:latest/json":
+			id := "sha256:good-old"
+			if pulled {
+				id = "sha256:good-new"
+			}
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"RepoDigests":["good@%s"]}`, id, dNew)
+		case path == "/containers/good00000003/rename":
+			// ok
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0002"}`)
+		case r.Method == http.MethodDelete && path == "/containers/good00000003":
+			// ok
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	res, err := NewDockerController().UpdateAllContainers()
+	if err != nil {
+		t.Fatalf("UpdateAllContainers failed: %v", err)
+	}
+	if res.Succeeded != 1 || res.Failed != 1 || res.Skipped != 1 {
+		t.Fatalf("unexpected bulk result: %+v", res)
+	}
+}

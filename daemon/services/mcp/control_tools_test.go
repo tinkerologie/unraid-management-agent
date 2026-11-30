@@ -825,6 +825,16 @@ func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
 	if !parsed.DryRun || parsed.Decision != "would_recreate" {
 		t.Fatalf("unexpected dry_run output: %+v (%s)", parsed, text)
 	}
+
+	// Verify explicit pull=false skips registry calls cleanly when recreate=false
+	res2, text2 := callToolJSON(t, cs, "update_container", map[string]any{
+		"container_id": "dryapp",
+		"pull":         false,
+		"confirm":      true,
+	})
+	if res2 == nil || res2.IsError || !strings.Contains(text2, `"skipped"`) {
+		t.Fatalf("expected skipped result for pull=false recreate=false, got: %s", text2)
+	}
 }
 
 func TestToolCloneVM_Confirmed(t *testing.T) {
