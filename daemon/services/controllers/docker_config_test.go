@@ -23,6 +23,8 @@ func TestParseContainerEnv(t *testing.T) {
 		"UNSET_VAR",
 		"API_TOKEN=super-secret-value", // pragma: allowlist secret
 		"DB_PASSWORD=",                 // pragma: allowlist secret
+		"DATABASE_URL=postgres://app:mysecretpw@db:5432/prod", // pragma: allowlist secret
+		"PUBLIC_URL=https://example.com/api",
 	}
 
 	redacted := ParseContainerEnv(raw, false)
@@ -46,6 +48,12 @@ func TestParseContainerEnv(t *testing.T) {
 	}
 	if !redacted[5].Redacted || redacted[5].Value == nil || *redacted[5].Value != redactedEnvValue {
 		t.Fatalf("expected DB_PASSWORD redacted, got %+v", redacted[5])
+	}
+	if !redacted[6].Redacted || redacted[6].Value == nil || *redacted[6].Value != redactedEnvValue {
+		t.Fatalf("expected DATABASE_URL with password redacted, got %+v", redacted[6])
+	}
+	if redacted[7].Redacted || redacted[7].Value == nil || *redacted[7].Value != "https://example.com/api" {
+		t.Fatalf("expected non-secret PUBLIC_URL unredacted, got %+v", redacted[7])
 	}
 
 	// Verify JSON serialization distinguishes EMPTY_VAL ("value":"") from UNSET_VAR ("unset":true, no "value").

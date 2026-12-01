@@ -120,10 +120,7 @@ func (dc *DockerController) ComposeRecreate(ctx context.Context, containerRef st
 		return nil, fmt.Errorf("docker compose recreate failed for %s/%s: %w", meta.Project, meta.Service, err)
 	}
 
-	newContainerID := shortID(inspected.Container.ID)
-	if updatedInspect, inspectErr := dc.client.ContainerInspect(opCtx, containerName, client.ContainerInspectOptions{}); inspectErr == nil && updatedInspect.Container.ID != "" {
-		newContainerID = shortID(updatedInspect.Container.ID)
-	}
+	newContainerID := dc.resolveRecreatedComposeContainerID(opCtx, meta.Project, meta.Service, inspected.Container.ID, containerName)
 
 	return &dto.ComposeRecreateResult{
 		ContainerID:    shortID(inspected.Container.ID),
@@ -137,6 +134,27 @@ func (dc *DockerController) ComposeRecreate(ctx context.Context, containerRef st
 		Message:        fmt.Sprintf("Recreated compose service %q in project %q", meta.Service, meta.Project),
 		Timestamp:      time.Now(),
 	}, nil
+}
+
+func (dc *DockerController) resolveRecreatedComposeContainerID(ctx context.Context, project, service, oldID, oldName string) string {
+	listRes, err := dc.client.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err == nil {
+		for _, item := range listRes.Items {
+			m := lib.ExtractComposeMetadata(item.Labels)
+			if m != nil && m.Project == project && m.Service == service && item.ID != "" && item.ID != oldID {
+				return shortID(item.ID)
+			}
+		}
+	}
+	// Fallback when ContainerList is mocked or returns no list: inspect oldName ONLY if ID changed and Compose labels match.
+	if updatedInspect, inspectErr := dc.client.ContainerInspect(ctx, oldName, client.ContainerInspectOptions{}); inspectErr == nil &&
+		updatedInspect.Container.ID != "" && updatedInspect.Container.ID != oldID && updatedInspect.Container.Config != nil {
+		m := lib.ExtractComposeMetadata(updatedInspect.Container.Config.Labels)
+		if m != nil && m.Project == project && m.Service == service {
+			return shortID(updatedInspect.Container.ID)
+		}
+	}
+	return ""
 }
 
 func (dc *DockerController) inspectComposeTarget(ctx context.Context, containerRef string) (client.ContainerInspectResult, error) {
@@ -213,8 +231,8 @@ func validateAbsoluteRegularFile(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot stat file: %w", err)
 	}
-	if info.IsDir() {
-		return "", fmt.Errorf("expected regular file, got directory")
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("expected regular file, got mode %s", info.Mode().Type())
 	}
 	return cleaned, nil
 }

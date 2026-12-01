@@ -2232,9 +2232,9 @@ const docTemplate = `{
                 ],
                 "responses": {
                     "200": {
-                        "description": "Network attachment verified",
+                        "description": "Network attachment verified (data contains ContainerNetworkAttachResult)",
                         "schema": {
-                            "$ref": "#/definitions/dto.ContainerNetworkAttachResult"
+                            "$ref": "#/definitions/dto.Response"
                         }
                     },
                     "400": {
@@ -8146,53 +8146,6 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "network": {
-                    "type": "string"
-                }
-            }
-        },
-        "dto.ContainerNetworkAttachResult": {
-            "type": "object",
-            "properties": {
-                "container_id": {
-                    "type": "string"
-                },
-                "container_name": {
-                    "type": "string"
-                },
-                "engine_api_version": {
-                    "type": "string"
-                },
-                "gw_priority": {
-                    "type": "integer"
-                },
-                "ip_address": {
-                    "type": "string"
-                },
-                "ipv6_address": {
-                    "type": "string"
-                },
-                "mac_address": {
-                    "type": "string"
-                },
-                "message": {
-                    "type": "string"
-                },
-                "network_id": {
-                    "type": "string"
-                },
-                "network_name": {
-                    "type": "string"
-                },
-                "preserved_networks": {
-                    "type": "array",
-                    "items": {
-                        "type": "string"
-                    }
-                },
-                "started_at": {
-                    "type": "string"
-                },
-                "timestamp": {
                     "type": "string"
                 }
             }

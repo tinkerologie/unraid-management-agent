@@ -1423,7 +1423,7 @@ func (s *Server) registerNewMonitoringTools() {
 		Name:        "get_container_logs",
 		Description: "Get stdout/stderr logs from a specific Docker container. Supports legacy tail mode and forward time-window pagination via until, contains, cursor, and limit.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerLogsArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerLogsArgs) (*mcp.CallToolResult, any, error) {
 		if args.ContainerID == "" {
 			return textResult("container_id is required"), nil, nil
 		}
@@ -1432,7 +1432,7 @@ func (s *Server) registerNewMonitoringTools() {
 
 		if args.Until != "" || args.Contains != "" || args.Cursor != "" || args.Limit > 0 {
 			logger.Info("MCP: Getting windowed logs for container '%s' (since=%q until=%q limit=%d)", args.ContainerID, args.Since, args.Until, args.Limit)
-			result, err := dockerCtrl.ContainerLogsWindow(args.ContainerID, controllers.ContainerLogsWindowOptions{
+			result, err := dockerCtrl.ContainerLogsWindow(ctx, args.ContainerID, controllers.ContainerLogsWindowOptions{
 				Since:      args.Since,
 				Until:      args.Until,
 				Contains:   args.Contains,

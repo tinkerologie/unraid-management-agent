@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -19,10 +21,27 @@ import (
 
 const redactedEnvValue = "[REDACTED]"
 
+var urlCredentialsPattern = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@`)
+
+func hasSensitiveEnvValue(val string) bool {
+	if val == "" {
+		return false
+	}
+	if u, err := url.Parse(strings.TrimSpace(val)); err == nil && u.User != nil {
+		if _, hasPass := u.User.Password(); hasPass {
+			return true
+		}
+	}
+	if urlCredentialsPattern.MatchString(val) {
+		return true
+	}
+	return lib.Redact(val) != val
+}
+
 // ParseContainerEnv splits raw container Env strings strictly on the first "="
 // preserving declaration order, distinguishing empty string values ("KEY=")
-// from unset entries ("KEY" with no "="), and redacting sensitive keys unless
-// includeSecrets is true.
+// from unset entries ("KEY" with no "="), and redacting sensitive keys or
+// embedded connection/credential URLs unless includeSecrets is true.
 func ParseContainerEnv(raw []string, includeSecrets bool) []dto.ContainerEnvEntry {
 	entries := make([]dto.ContainerEnvEntry, 0, len(raw))
 	for _, item := range raw {
@@ -35,7 +54,7 @@ func ParseContainerEnv(raw []string, includeSecrets bool) []dto.ContainerEnvEntr
 			continue
 		}
 
-		if !includeSecrets && lib.IsSensitiveEnvKey(key) {
+		if !includeSecrets && (lib.IsSensitiveEnvKey(key) || hasSensitiveEnvValue(val)) {
 			redacted := redactedEnvValue
 			entries = append(entries, dto.ContainerEnvEntry{
 				Key:      key,

@@ -3747,7 +3747,7 @@ func (s *Server) handleDockerLogs(w http.ResponseWriter, r *http.Request) {
 			}
 			limit = v
 		}
-		result, err := controller.ContainerLogsWindow(containerRef, controllers.ContainerLogsWindowOptions{
+		result, err := controller.ContainerLogsWindow(r.Context(), containerRef, controllers.ContainerLogsWindowOptions{
 			Since:      since,
 			Until:      until,
 			Contains:   contains,
@@ -3808,7 +3808,7 @@ func (s *Server) handleDockerLogs(w http.ResponseWriter, r *http.Request) {
 //	@Produce		json
 //	@Param			id		path		string								true	"Container ID or name"
 //	@Param			request	body		dto.ContainerNetworkAttachRequest	true	"Target network, optional gw_priority, and confirm=true"
-//	@Success		200		{object}	dto.ContainerNetworkAttachResult	"Network attachment verified"
+//	@Success		200		{object}	dto.Response						"Network attachment verified (data contains ContainerNetworkAttachResult)"
 //	@Failure		400		{object}	dto.Response						"Invalid request, missing confirmation, or unsupported Docker API version"
 //	@Failure		404		{object}	dto.Response						"Container or network not found"
 //	@Failure		409		{object}	dto.Response						"Network already attached or operation in progress"
@@ -3874,7 +3874,12 @@ func (s *Server) handleDockerAttachNetwork(w http.ResponseWriter, r *http.Reques
 	}
 
 	s.TriggerDockerRefresh()
-	respondJSON(w, http.StatusOK, result)
+	respondJSON(w, http.StatusOK, dto.Response{
+		Success:   true,
+		Message:   result.Message,
+		Data:      result,
+		Timestamp: result.Timestamp,
+	})
 }
 
 func containsAnyFold(s string, substrs ...string) bool {

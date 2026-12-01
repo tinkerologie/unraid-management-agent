@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
@@ -17,6 +18,7 @@ import (
 
 type composeInspectEngine struct {
 	container container.InspectResponse
+	listItems []container.Summary
 	notFound  bool
 }
 
@@ -24,6 +26,10 @@ func (e *composeInspectEngine) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "application/json")
 	if strings.HasSuffix(r.URL.Path, "/_ping") || r.URL.Path == "/version" {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ApiVersion": "1.48"})
+		return
+	}
+	if r.URL.Path == "/containers/json" || strings.HasSuffix(r.URL.Path, "/containers/json") {
+		_ = json.NewEncoder(w).Encode(e.listItems)
 		return
 	}
 	if strings.Contains(r.URL.Path, "/containers/") && strings.HasSuffix(r.URL.Path, "/json") {
@@ -362,5 +368,43 @@ func TestComposeHelpersAndCLIDiscovery(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if _, _, err := ctrl.resolveComposeCLI(context.Background(), nil); err == nil {
 		t.Fatal("expected error when no compose binary in PATH")
+	}
+
+	// Special file (FIFO) must be rejected so Compose cannot block on it.
+	fifoPath := filepath.Join(t.TempDir(), "compose.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validateAbsoluteRegularFile(fifoPath); err == nil {
+		t.Fatal("expected validateAbsoluteRegularFile to reject FIFO")
+	}
+
+	// Replacement resolution: empty when inspect fails or ID unchanged; resolves renamed service via labels.
+	origID := "1111111111111111111111111111111111111111111111111111111111111111"
+	renamedNewID := "4444444444444444444444444444444444444444444444444444444444444444"
+	renameEngine := &composeInspectEngine{
+		notFound: true,
+		listItems: []container.Summary{
+			{
+				ID:     renamedNewID,
+				Labels: map[string]string{"com.docker.compose.project": "media", "com.docker.compose.service": "web"},
+			},
+		},
+	}
+	srv := httptest.NewServer(renameEngine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_HOST", srv.URL)
+	ctrl2 := NewDockerController()
+	if err := ctrl2.initClient(); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", origID, "old-name"); got != renamedNewID[:12] {
+		t.Fatalf("expected renamed replacement ID %q via Compose labels, got %q", renamedNewID[:12], got)
+	}
+	renameEngine.listItems = nil
+	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", origID, "old-name"); got != "" {
+		t.Fatalf("expected empty NewContainerID when replacement cannot be verified, got %q", got)
 	}
 }

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -84,7 +85,7 @@ func TestContainerLogsWindowPaginationAndFiltering(t *testing.T) {
 	}
 
 	// Page 1: lines 1 and 2
-	page1, err := dc.ContainerLogsWindow("logger", baseOpts)
+	page1, err := dc.ContainerLogsWindow(context.Background(), "logger", baseOpts)
 	if err != nil {
 		t.Fatalf("page1 failed: %v", err)
 	}
@@ -100,7 +101,7 @@ func TestContainerLogsWindowPaginationAndFiltering(t *testing.T) {
 	p2Opts := baseOpts
 	p2Opts.Cursor = page1.NextCursor
 	p2Opts.Timestamps = true
-	page2, err := dc.ContainerLogsWindow("logger", p2Opts)
+	page2, err := dc.ContainerLogsWindow(context.Background(), "logger", p2Opts)
 	if err != nil {
 		t.Fatalf("page2 failed: %v", err)
 	}
@@ -119,9 +120,53 @@ func TestContainerLogsWindowPaginationAndFiltering(t *testing.T) {
 	}
 	pastOpts := baseOpts
 	pastOpts.Cursor = pastCursor
-	emptyPage, err := dc.ContainerLogsWindow("logger", pastOpts)
+	emptyPage, err := dc.ContainerLogsWindow(context.Background(), "logger", pastOpts)
 	if err != nil || emptyPage.LineCount != 0 || emptyPage.Logs != "" {
 		t.Fatalf("expected empty page for cursor > until, got %+v err=%v", emptyPage, err)
+	}
+}
+
+func TestContainerLogsWindowReadCapPreservesCursorAndExcludesPartialLine(t *testing.T) {
+	fullPayload := "2026-05-01T10:00:01Z first other\n" +
+		"2026-05-01T10:00:02Z needle match\n" +
+		"2026-05-01T10:00:03Z incomplete-needle-line\n"
+	// Set cap so it cuts inside the 3rd line after line 2's newline.
+	cutAt := int64(strings.Index(fullPayload, "2026-05-01T10:00:03Z") + 10)
+
+	engine := &fakeLogsEngine{tty: true, rawPayload: []byte(fullPayload)}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	dc.logWindowMaxBytes = cutAt
+
+	res, err := dc.ContainerLogsWindow(context.Background(), "logger", ContainerLogsWindowOptions{
+		Contains: "needle",
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("ContainerLogsWindow failed: %v", err)
+	}
+	if !res.Truncated || res.NextCursor == "" {
+		t.Fatalf("expected Truncated=true and non-empty NextCursor when read cap hit, got %+v", res)
+	}
+	if res.LineCount != 1 || res.Logs != "needle match\n" {
+		t.Fatalf("partial clipped line should be excluded, got %+v", res)
+	}
+}
+
+func TestContainerLogsWindowCancelledContext(t *testing.T) {
+	engine := &fakeLogsEngine{tty: true, rawPayload: []byte("2026-05-01T10:00:01Z ok\n")}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := NewDockerController().ContainerLogsWindow(ctx, "logger", ContainerLogsWindowOptions{Limit: 10}); err == nil {
+		t.Fatal("expected error for canceled context")
 	}
 }
 
@@ -133,7 +178,7 @@ func TestContainerLogsWindowTTYAndEdgeValidation(t *testing.T) {
 	t.Setenv("DOCKER_HOST", srv.URL)
 
 	dc := NewDockerController()
-	res, err := dc.ContainerLogsWindow("logger", ContainerLogsWindowOptions{Limit: 99999})
+	res, err := dc.ContainerLogsWindow(context.Background(), "logger", ContainerLogsWindowOptions{Limit: 99999})
 	if err != nil {
 		t.Fatalf("TTY logs failed: %v", err)
 	}
@@ -153,13 +198,13 @@ func TestContainerLogsWindowTTYAndEdgeValidation(t *testing.T) {
 		{"logger", ContainerLogsWindowOptions{Cursor: "%%%bad-base64%%%"}},
 	}
 	for _, tc := range badCases {
-		if _, err := dc.ContainerLogsWindow(tc.ref, tc.opts); err == nil {
+		if _, err := dc.ContainerLogsWindow(context.Background(), tc.ref, tc.opts); err == nil {
 			t.Errorf("expected validation error for ref=%q opts=%+v", tc.ref, tc.opts)
 		}
 	}
 
 	engine.notFound = true
-	if _, err := dc.ContainerLogsWindow("missing", ContainerLogsWindowOptions{Limit: 10}); err == nil || !strings.Contains(err.Error(), "not found") {
+	if _, err := dc.ContainerLogsWindow(context.Background(), "missing", ContainerLogsWindowOptions{Limit: 10}); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected not found error, got %v", err)
 	}
 

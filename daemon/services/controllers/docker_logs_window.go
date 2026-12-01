@@ -103,7 +103,7 @@ func parseLogTimestamp(raw string) (time.Time, error) {
 // ContainerLogsWindow reads Docker logs in forward chronological order within
 // an optional [Since, Until] time window, applies an optional case-sensitive
 // substring filter server-side, and paginates deterministically with cursors.
-func (dc *DockerController) ContainerLogsWindow(containerRef string, opts ContainerLogsWindowOptions) (*dto.ContainerLogs, error) {
+func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRef string, opts ContainerLogsWindowOptions) (*dto.ContainerLogs, error) {
 	if err := lib.ValidateContainerRef(containerRef); err != nil {
 		return nil, fmt.Errorf("invalid container reference: %w", err)
 	}
@@ -140,10 +140,13 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 		return nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	inspectResult, err := dc.client.ContainerInspect(ctx, containerRef, client.ContainerInspectOptions{})
+	inspectResult, err := dc.client.ContainerInspect(opCtx, containerRef, client.ContainerInspectOptions{})
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return nil, fmt.Errorf("container %q not found: %w", containerRef, err)
@@ -192,19 +195,20 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 		logOptions.Until = opts.Until
 	}
 
-	reader, err := dc.client.ContainerLogs(ctx, containerInfo.ID, logOptions)
+	reader, err := dc.client.ContainerLogs(opCtx, containerInfo.ID, logOptions)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get logs for container %s: %w", containerRef, err)
 	}
 	defer func() { _ = reader.Close() }()
 
-	rawBytes, err := io.ReadAll(io.LimitReader(reader, maxWindowReadBytes+1))
+	readCap := dc.windowReadCap()
+	rawBytes, err := io.ReadAll(io.LimitReader(reader, readCap+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read log stream for container %s: %w", containerRef, err)
 	}
-	readCapHit := len(rawBytes) > maxWindowReadBytes
+	readCapHit := len(rawBytes) > int(readCap)
 	if readCapHit {
-		rawBytes = rawBytes[:maxWindowReadBytes]
+		rawBytes = rawBytes[:int(readCap)]
 	}
 
 	var decoded string
@@ -214,12 +218,29 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 		decoded = stripDockerStreamHeaders(rawBytes)
 	}
 
+	// Exclude a partial trailing line when truncated at readCap so callers never
+	// receive a clipped record or advance the cursor past a half-read line.
+	if readCapHit && decoded != "" && !strings.HasSuffix(decoded, "\n") {
+		if lastNL := strings.LastIndexByte(decoded, '\n'); lastNL >= 0 {
+			decoded = decoded[:lastNL+1]
+		} else {
+			decoded = ""
+		}
+	}
+
 	lines := parseWindowLines(decoded)
 	selected := make([]parsedWindowLogLine, 0, min(defaultWindowLogLimit, len(lines)))
 	hasMore := false
 	skippedAtCursorTS := 0
 
+	var lastCompleteTS time.Time
+	matchedAtLastTS := 0
+
 	for _, line := range lines {
+		if !line.ts.IsZero() && !line.ts.Equal(lastCompleteTS) {
+			lastCompleteTS = line.ts
+			matchedAtLastTS = 0
+		}
 		if !sinceTime.IsZero() && line.ts.Before(sinceTime) {
 			continue
 		}
@@ -235,6 +256,7 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 			}
 			if line.ts.Equal(cursorTS) && skippedAtCursorTS < cursorSkip {
 				skippedAtCursorTS++
+				matchedAtLastTS++
 				continue
 			}
 		}
@@ -244,6 +266,7 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 			break
 		}
 		selected = append(selected, line)
+		matchedAtLastTS++
 	}
 
 	var out strings.Builder
@@ -257,7 +280,8 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 	}
 
 	var nextCursor string
-	if hasMore && len(selected) > 0 {
+	switch {
+	case hasMore && len(selected) > 0:
 		lastTS := selected[len(selected)-1].ts
 		sameAtLastTS := 0
 		for i := len(selected) - 1; i >= 0; i-- {
@@ -272,6 +296,13 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 			totalSkip += cursorSkip
 		}
 		nextCursor, err = encodeLogCursor(lastTS, totalSkip)
+		if err != nil {
+			return nil, err
+		}
+	case readCapHit && !lastCompleteTS.IsZero():
+		// Preserve a deterministic resume cursor even when fewer than limit+1 matches
+		// were found before the stream read cap so subsequent pages remain reachable.
+		nextCursor, err = encodeLogCursor(lastCompleteTS, matchedAtLastTS)
 		if err != nil {
 			return nil, err
 		}
@@ -291,6 +322,13 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 		Truncated:     hasMore || readCapHit,
 		Timestamp:     time.Now(),
 	}, nil
+}
+
+func (dc *DockerController) windowReadCap() int64 {
+	if dc != nil && dc.logWindowMaxBytes > 0 {
+		return dc.logWindowMaxBytes
+	}
+	return maxWindowReadBytes
 }
 
 func parseWindowLines(decoded string) []parsedWindowLogLine {

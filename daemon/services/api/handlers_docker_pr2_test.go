@@ -212,12 +212,16 @@ func TestHandleDockerAttachNetworkAndTriggerRefresh(t *testing.T) {
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", rr.Code, rr.Body.String())
 	}
-	var attachRes dto.ContainerNetworkAttachResult
-	if err := json.Unmarshal(rr.Body.Bytes(), &attachRes); err != nil {
+	var respEnvelope struct {
+		Success bool                             `json:"success"`
+		Message string                           `json:"message"`
+		Data    dto.ContainerNetworkAttachResult `json:"data"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &respEnvelope); err != nil {
 		t.Fatal(err)
 	}
-	if attachRes.NetworkName != "proxynet" || attachRes.GwPriority != -1 || !slices.Equal(attachRes.PreservedNetworks, []string{"br0"}) {
-		t.Fatalf("unexpected attach response: %+v", attachRes)
+	if !respEnvelope.Success || respEnvelope.Data.NetworkName != "proxynet" || respEnvelope.Data.GwPriority != -1 || !slices.Equal(respEnvelope.Data.PreservedNetworks, []string{"br0"}) {
+		t.Fatalf("unexpected attach response: %+v", respEnvelope)
 	}
 
 	// Repeat attach -> 409 Conflict
