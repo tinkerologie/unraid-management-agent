@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.01] - 2026-12-01
+
 ### Added
 
 - Add a read-only `get_user_script` MCP tool returning bounded raw script contents (`256 KiB` cap with truncation indicator), byte size, SHA-256 hash, `executable` flag, `last_modified` timestamp, and optional `last_run` time using strict CWE-22 validation and symlink-containment checks (#371).
