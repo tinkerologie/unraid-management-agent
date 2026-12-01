@@ -250,6 +250,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/docker/{id}/unpause", s.handleDockerUnpause).Methods("POST")
 	api.HandleFunc("/docker/{id}/remove", s.handleDockerRemove).Methods("POST")
 	api.HandleFunc("/docker/{id}/autostart", s.handleDockerAutostart).Methods("POST")
+	api.HandleFunc("/docker/{id}/networks/attach", s.handleDockerAttachNetwork).Methods("POST")
 
 	api.HandleFunc("/vm/{name}/start", s.handleVMStart).Methods("POST")
 	api.HandleFunc("/vm/{name}/stop", s.handleVMStop).Methods("POST")
@@ -627,6 +628,16 @@ func (s *Server) TriggerDockerUpdatesRefresh() {
 			s.dockerUpdatesRefreshMu.Unlock()
 		}
 	}()
+}
+
+// TriggerDockerRefresh requests an immediate refresh of the Docker container and
+// network collectors when dynamic collection orchestration is active.
+func (s *Server) TriggerDockerRefresh() {
+	if s == nil || s.dynamic == nil {
+		return
+	}
+	s.dynamic.RequestRefresh("docker")
+	s.dynamic.RequestRefresh("docker_networks")
 }
 
 func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup) {

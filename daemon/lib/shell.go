@@ -138,6 +138,26 @@ func ExecCommandOutputWithContext(ctx context.Context, command string, args ...s
 	return string(output), nil
 }
 
+// ExecCommandWithEnvAndDir executes a command directly without shell expansion
+// using an explicit working directory (when non-empty) and explicit allowlisted
+// environment slice, returning combined stdout and stderr verbatim.
+func ExecCommandWithEnvAndDir(ctx context.Context, dir string, env []string, command string, args ...string) (string, error) {
+	cmd := execCommand(ctx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	cancelProcessGroup(cmd)
+	cmd.WaitDelay = time.Second
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(output), fmt.Errorf("command failed: %w", err)
+	}
+	return string(output), nil
+}
+
 // ExecCommandStdout executes a command and returns only stdout, discarding
 // stderr. Use this instead of ExecCommandOutput when the output is
 // machine-parsed (e.g. JSON) and stderr warnings could contaminate results.

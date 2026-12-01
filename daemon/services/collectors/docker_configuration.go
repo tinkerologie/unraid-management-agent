@@ -9,6 +9,7 @@ import (
 	"github.com/moby/moby/api/types/container"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 // DockerContainerInfoFromInspect supplies configuration before the collector
@@ -56,6 +57,9 @@ func dockerImageVersion(image string) string {
 }
 
 func populateDockerConfiguration(info *dto.ContainerInfo, inspected container.InspectResponse) {
+	if inspected.Config != nil {
+		lib.ApplyComposeMetadata(info, inspected.Config.Labels)
+	}
 	if inspected.HostConfig != nil {
 		info.NetworkMode = string(inspected.HostConfig.NetworkMode)
 		info.PortMappings = []string{}

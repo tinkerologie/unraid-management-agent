@@ -38,7 +38,9 @@ const (
 // DockerController provides control operations for Docker containers using the Docker SDK.
 // It handles container lifecycle operations including start, stop, restart, pause, and unpause.
 type DockerController struct {
-	client *client.Client
+	client           *client.Client
+	composeExecFn    composeExecFunc
+	composeResolveFn composeResolveFunc
 }
 
 // NewDockerController creates a new Docker controller with SDK client.

@@ -51,6 +51,7 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	if info.ID == "" {
 		info = collectors.DockerContainerInfoFromInspect(inspected)
 	}
+	lib.ApplyComposeMetadata(&info, inspected.Config.Labels)
 
 	detail := &dto.ContainerDetail{ContainerInfo: info}
 	// Native user templates describe containers on this host.

@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -150,6 +151,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 
 		// Extract version from image tag
 		cont.Version = dockerImageVersion(apiContainer.Image)
+		lib.ApplyComposeMetadata(cont, apiContainer.Labels)
 
 		containers = append(containers, cont)
 		containerMap[apiContainer.ID] = cont

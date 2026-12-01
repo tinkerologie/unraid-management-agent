@@ -20,7 +20,7 @@ func buildNetworkAttachments(endpoints map[string]*network.EndpointSettings) []d
 			continue
 		}
 		attachment := dto.ContainerNetworkAttachment{
-			Network: name, NetworkID: endpoint.NetworkID, MACAddress: endpoint.MacAddress.String(),
+			Network: name, NetworkID: endpoint.NetworkID, MACAddress: endpoint.MacAddress.String(), GwPriority: endpoint.GwPriority,
 		}
 		if endpoint.IPAddress.Is4() {
 			attachment.IPAddress = endpoint.IPAddress.String()

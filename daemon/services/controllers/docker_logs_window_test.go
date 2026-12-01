@@ -1,0 +1,178 @@
+package controllers
+
+import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/moby/moby/api/types/container"
+)
+
+func encodeDockerLogFrame(streamType byte, payload string) []byte {
+	hdr := make([]byte, 8)
+	hdr[0] = streamType
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(len(payload)))
+	return append(hdr, []byte(payload)...)
+}
+
+type fakeLogsEngine struct {
+	tty        bool
+	notFound   bool
+	rawPayload []byte
+	lastQuery  string
+}
+
+func (e *fakeLogsEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/_ping") || r.URL.Path == "/version" {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ApiVersion": "1.48"})
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/json") {
+		w.Header().Set("Content-Type", "application/json")
+		if e.notFound {
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(container.InspectResponse{
+			ID:     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+			Name:   "/logger",
+			Config: &container.Config{Tty: e.tty},
+		})
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/logs") {
+		e.lastQuery = r.URL.RawQuery
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(e.rawPayload)
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func TestContainerLogsWindowPaginationAndFiltering(t *testing.T) {
+	lines := []string{
+		"2026-05-01T10:00:00.000000000Z early ignored",
+		"2026-05-01T10:00:01.000000001Z req=abc first match",
+		"2026-05-01T10:00:01.000000001Z req=zzz non match",
+		"2026-05-01T10:00:01.000000001Z req=abc second same-ns match",
+		"2026-05-01T10:00:01.000000001Z req=abc third same-ns match",
+		"2026-05-01T10:00:02.500000000Z req=abc fourth match",
+		"2026-05-01T10:00:05.000000000Z req=abc outside until",
+	}
+	var stream []byte
+	for _, l := range lines {
+		stream = append(stream, encodeDockerLogFrame(1, l+"\n")...)
+	}
+
+	engine := &fakeLogsEngine{rawPayload: stream}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	baseOpts := ContainerLogsWindowOptions{
+		Since:    "2026-05-01T10:00:00.500Z",
+		Until:    "2026-05-01T10:00:03Z",
+		Contains: "req=abc",
+		Limit:    2,
+	}
+
+	// Page 1: lines 1 and 2
+	page1, err := dc.ContainerLogsWindow("logger", baseOpts)
+	if err != nil {
+		t.Fatalf("page1 failed: %v", err)
+	}
+	if !page1.Truncated || page1.NextCursor == "" || page1.LineCount != 2 {
+		t.Fatalf("unexpected page1 metadata: %+v", page1)
+	}
+	wantP1 := "req=abc first match\nreq=abc second same-ns match\n"
+	if page1.Logs != wantP1 {
+		t.Fatalf("page1.Logs = %q, want %q", page1.Logs, wantP1)
+	}
+
+	// Page 2: continues on exact same nanosecond timestamp without duplicate or gap
+	p2Opts := baseOpts
+	p2Opts.Cursor = page1.NextCursor
+	p2Opts.Timestamps = true
+	page2, err := dc.ContainerLogsWindow("logger", p2Opts)
+	if err != nil {
+		t.Fatalf("page2 failed: %v", err)
+	}
+	if page2.Truncated || page2.NextCursor != "" || page2.LineCount != 2 {
+		t.Fatalf("unexpected page2 metadata: %+v", page2)
+	}
+	wantP2 := "2026-05-01T10:00:01.000000001Z req=abc third same-ns match\n2026-05-01T10:00:02.500000000Z req=abc fourth match\n"
+	if page2.Logs != wantP2 {
+		t.Fatalf("page2.Logs = %q, want %q", page2.Logs, wantP2)
+	}
+
+	// Cursor strictly after until returns empty cleanly
+	pastCursor, err := encodeLogCursor(page2.Timestamp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastOpts := baseOpts
+	pastOpts.Cursor = pastCursor
+	emptyPage, err := dc.ContainerLogsWindow("logger", pastOpts)
+	if err != nil || emptyPage.LineCount != 0 || emptyPage.Logs != "" {
+		t.Fatalf("expected empty page for cursor > until, got %+v err=%v", emptyPage, err)
+	}
+}
+
+func TestContainerLogsWindowTTYAndEdgeValidation(t *testing.T) {
+	ttyPayload := "2026-05-01T10:00:01Z line1\ncontinuation\n"
+	engine := &fakeLogsEngine{tty: true, rawPayload: []byte(ttyPayload)}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	res, err := dc.ContainerLogsWindow("logger", ContainerLogsWindowOptions{Limit: 99999})
+	if err != nil {
+		t.Fatalf("TTY logs failed: %v", err)
+	}
+	if res.LineCount != 2 || res.Logs != "line1\ncontinuation\n" {
+		t.Fatalf("unexpected TTY result: %+v", res)
+	}
+
+	badCases := []struct {
+		ref  string
+		opts ContainerLogsWindowOptions
+	}{
+		{"../bad", ContainerLogsWindowOptions{Limit: 10}},
+		{"logger", ContainerLogsWindowOptions{Contains: strings.Repeat("x", 513)}},
+		{"logger", ContainerLogsWindowOptions{Since: "not-a-timestamp"}},
+		{"logger", ContainerLogsWindowOptions{Until: "not-a-timestamp"}},
+		{"logger", ContainerLogsWindowOptions{Since: "2026-05-01T12:00:00Z", Until: "2026-05-01T11:00:00Z"}},
+		{"logger", ContainerLogsWindowOptions{Cursor: "%%%bad-base64%%%"}},
+	}
+	for _, tc := range badCases {
+		if _, err := dc.ContainerLogsWindow(tc.ref, tc.opts); err == nil {
+			t.Errorf("expected validation error for ref=%q opts=%+v", tc.ref, tc.opts)
+		}
+	}
+
+	engine.notFound = true
+	if _, err := dc.ContainerLogsWindow("missing", ContainerLogsWindowOptions{Limit: 10}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected not found error, got %v", err)
+	}
+
+	badCursors := []string{
+		strings.Repeat("a", 513),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"ts":"2026-05-01T10:00:00Z","skip":0,"extra":1}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"ts":"2026-05-01T10:00:00Z","skip":0}{}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"ts":"","skip":-1}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"ts":"not-a-ts","skip":0}`)),
+	}
+	for _, c := range badCursors {
+		if _, _, err := decodeLogCursor(c); err == nil {
+			t.Errorf("decodeLogCursor(%q) expected error", c)
+		}
+	}
+}

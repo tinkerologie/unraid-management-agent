@@ -209,6 +209,7 @@ var toolsWithoutCollectors = map[string]bool{
 	"get_alert_rule":           true,
 	"get_alert_status":         true,
 	"get_collector_status":     true,
+	"get_container_config":     true,
 	"get_container_logs":       true,
 	"get_container_size":       true,
 	"get_disk_settings":        true,
