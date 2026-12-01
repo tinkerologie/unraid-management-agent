@@ -384,3 +384,51 @@ func TestExecCommandOutputWithTimeoutKillsSlowCommand(t *testing.T) {
 		t.Errorf("call returned after %v, want well under the 30 s sleep", elapsed)
 	}
 }
+
+func TestExecCommandBackground(t *testing.T) {
+	t.Run("success returns positive pid and nil completion error", func(t *testing.T) {
+		pid, done, err := ExecCommandBackground("/bin/sh", "-c", "exit 0")
+		if err != nil {
+			t.Fatalf("ExecCommandBackground unexpected error: %v", err)
+		}
+		if pid <= 0 {
+			t.Fatalf("expected positive pid, got %d", pid)
+		}
+		select {
+		case waitErr := <-done:
+			if waitErr != nil {
+				t.Fatalf("expected nil completion error, got %v", waitErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for background process")
+		}
+	})
+
+	t.Run("non-zero exit reports error on done channel", func(t *testing.T) {
+		pid, done, err := ExecCommandBackground("/bin/sh", "-c", "exit 4")
+		if err != nil {
+			t.Fatalf("ExecCommandBackground start error: %v", err)
+		}
+		if pid <= 0 {
+			t.Fatalf("expected positive pid, got %d", pid)
+		}
+		select {
+		case waitErr := <-done:
+			if waitErr == nil {
+				t.Fatal("expected non-nil wait error for exit 4")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for failing background process")
+		}
+	})
+
+	t.Run("missing binary returns start error immediately", func(t *testing.T) {
+		pid, done, err := ExecCommandBackground("/nonexistent-binary-uma-test")
+		if err == nil {
+			t.Fatal("expected start error for missing binary")
+		}
+		if pid != 0 || done != nil {
+			t.Fatalf("expected pid=0 and done=nil on start error, got pid=%d done=%v", pid, done)
+		}
+	})
+}

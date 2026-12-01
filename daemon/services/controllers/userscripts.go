@@ -261,36 +261,15 @@ func resolveUserScriptFile(baseDir, scriptName, filename string) (string, os.Fil
 }
 
 // executeScriptBackground executes a script in the background without waiting
-// for completion. It uses os.StartProcess with direct arguments to avoid shell
-// interpolation (CWE-78 prevention) and redirects stdio to /dev/null so the
-// API request is not blocked.
+// for completion. It runs /bin/bash directly with validated arguments via
+// lib.ExecCommandBackground to avoid shell interpolation (CWE-78 prevention)
+// and reaps the child asynchronously.
 func executeScriptBackground(scriptPath string, scriptName string, args []string) (*dto.UserScriptExecuteResponse, error) {
-	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
-	if err != nil {
-		err = fmt.Errorf("open %s: %w", os.DevNull, err)
-		logger.Error("Failed to prepare background execution for user script %s: %v", scriptName, err)
-		return &dto.UserScriptExecuteResponse{
-			Success:    false,
-			ScriptName: scriptName,
-			Args:       args,
-			Error:      fmt.Sprintf("Failed to execute script: %v", err),
-		}, err
-	}
-	defer func() {
-		if closeErr := devNull.Close(); closeErr != nil {
-			logger.Error("Failed to close %s for user script %s: %v", os.DevNull, scriptName, closeErr)
-		}
-	}()
+	cmdArgs := make([]string, 0, 1+len(args))
+	cmdArgs = append(cmdArgs, scriptPath)
+	cmdArgs = append(cmdArgs, args...)
 
-	procAttr := &os.ProcAttr{
-		Files: []*os.File{devNull, devNull, devNull},
-	}
-
-	argv := make([]string, 0, 2+len(args))
-	argv = append(argv, "bash", scriptPath)
-	argv = append(argv, args...)
-
-	proc, err := os.StartProcess("/bin/bash", argv, procAttr)
+	pid, done, err := lib.ExecCommandBackground("/bin/bash", cmdArgs...)
 	if err != nil {
 		err = fmt.Errorf("start background script %s: %w", scriptName, err)
 		logger.Error("Failed to execute user script %s in background: %v", scriptName, err)
@@ -302,19 +281,19 @@ func executeScriptBackground(scriptPath string, scriptName string, args []string
 		}, err
 	}
 
-	// Reap the child in a background goroutine to prevent zombie processes.
+	// Drain the completion channel so the logging goroutine waits cleanly.
 	go func() {
-		if _, err := proc.Wait(); err != nil {
-			logger.Warning("Background script %s exited with error: %v", scriptName, err)
+		if waitErr := <-done; waitErr != nil {
+			logger.Warning("Background script %s exited with error: %v", scriptName, waitErr)
 		}
 	}()
 
-	logger.Info("User script %s started in background (pid=%d, args=%d)", scriptName, proc.Pid, len(args))
+	logger.Info("User script %s started in background (pid=%d, args=%d)", scriptName, pid, len(args))
 	return &dto.UserScriptExecuteResponse{
 		Success:    true,
 		ScriptName: scriptName,
 		Args:       args,
-		PID:        proc.Pid,
+		PID:        pid,
 		Message:    fmt.Sprintf("Script %s started in background", scriptName),
 	}, nil
 }

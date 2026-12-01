@@ -275,6 +275,29 @@ func TestExecuteUserScriptWithArgsWaitAndBackground(t *testing.T) {
 		}
 	})
 
+	t.Run("wait mode handles nil caller context", func(t *testing.T) {
+		//nolint:staticcheck // intentionally verify nil context fallback in executeScriptWait
+		resp, err := ExecuteUserScriptWithArgs(nil, "echo-args", false, true, []string{"nilctx"})
+		if err != nil || !resp.Success || resp.ExitCode == nil || *resp.ExitCode != 0 {
+			t.Fatalf("expected nil context wait execution to succeed, got resp=%+v err=%v", resp, err)
+		}
+	})
+
+	t.Run("background mode handles non-zero exit without panic", func(t *testing.T) {
+		bgFailDir := filepath.Join(scriptsRoot, "bg-fail")
+		if err := os.MkdirAll(bgFailDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bgFailDir, "script"), []byte("#!/bin/bash\nexit 5\n"), 0o750); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+		resp, err := ExecuteUserScriptWithArgs(context.Background(), "bg-fail", true, false, nil)
+		if err != nil || !resp.Success || resp.PID <= 0 {
+			t.Fatalf("expected background launch to succeed, got resp=%+v err=%v", resp, err)
+		}
+		time.Sleep(150 * time.Millisecond)
+	})
+
 	t.Run("invalid argument fails before execution", func(t *testing.T) {
 		if _, err := ExecuteUserScriptWithArgs(context.Background(), "echo-args", false, true, []string{"bad\x00"}); !errors.Is(err, ErrInvalidUserScriptTarget) {
 			t.Fatalf("expected ErrInvalidUserScriptTarget for bad arg, got %v", err)

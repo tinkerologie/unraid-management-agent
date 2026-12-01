@@ -87,3 +87,10 @@ func TestHandleUserScriptExecuteValidationFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeUserScriptExecuteRequestOversizedDirect(t *testing.T) {
+	oversized := bytes.Repeat([]byte("a"), maxUserScriptRequestBodyBytes+1)
+	if _, err := decodeUserScriptExecuteRequest(bytes.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected oversized body error, got %v", err)
+	}
+}
