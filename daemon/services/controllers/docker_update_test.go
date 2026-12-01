@@ -653,6 +653,63 @@ func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
 		if res.Pulled || !res.Recreated || !res.Updated || res.TargetImageID != "sha256:local-moved" || creates != 1 {
 			t.Fatalf("unexpected moved-tag recreate result=%+v creates=%d", res, creates)
 		}
+
+		// Dry run with pull=false, recreate=true must also inspect the moved local tag and match expected_digest against it.
+		dryRes, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           false,
+			Recreate:       true,
+			DryRun:         true,
+			ExpectedDigest: digestNew,
+		})
+		if err != nil {
+			t.Fatalf("unexpected dry_run error: %v", err)
+		}
+		if dryRes.Decision != "would_recreate" || dryRes.TargetImageID != "sha256:local-moved" || dryRes.ImageChanged == nil || !*dryRes.ImageChanged {
+			t.Fatalf("dry_run did not inspect moved local tag: %+v", dryRes)
+		}
+
+		// If the moved local image has NO RepoDigests, it must NOT inherit the old image's digest.
+		mu.Lock()
+		inspectedID = "sha256:local-no-repodigests"
+		mu.Unlock()
+		srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json" || path == "/containers/"+updateOriginalID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"fixture:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+			case path == "/images/sha256:old/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, digestSame)
+			case path == "/images/fixture:latest/json":
+				_, _ = fmt.Fprint(w, `{"Id":"sha256:local-no-repodigests","Os":"linux","Architecture":"amd64","RepoDigests":[]}`)
+			case path == "/containers/"+updateOriginalID+"/rename":
+				// ok
+			case path == "/containers/create":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"Id":%q}`, updateReplacementID)
+			case path == "/containers/"+updateReplacementID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Image":"sha256:local-no-repodigests"}`, updateReplacementID)
+			case r.Method == http.MethodDelete && path == "/containers/"+updateOriginalID:
+				// ok
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv2.Close()
+		t.Setenv("DOCKER_HOST", srv2.URL)
+
+		resNoDigest, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     false,
+			Recreate: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if resNoDigest.ResolvedDigest != "" {
+			t.Fatalf("expected empty ResolvedDigest when moved local image has no RepoDigests, got %q", resNoDigest.ResolvedDigest)
+		}
 	})
 
 	t.Run("dry_run=true inspects registry without pulling or recreating", func(t *testing.T) {

@@ -811,7 +811,7 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 		}
 		targetImageID := targetImage.ID
 		targetDigest := extractDigestForImage(targetImage.RepoDigests, imageName)
-		if targetDigest == "" {
+		if targetDigest == "" && targetImageID == previousImageID {
 			targetDigest = localDigest
 		}
 		if expectedDigest != "" && !repoDigestsContainDigest(targetImage.RepoDigests, expectedDigest) {
@@ -1065,23 +1065,53 @@ func (dc *DockerController) dryRunContainerUpdate(
 	}
 
 	if !opts.Pull {
-		unchanged := false
-		result.ImageChanged = &unchanged
-		if expectedDigest != "" && (!hasLocalImage || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest)) {
+		if !opts.Recreate {
+			unchanged := false
+			result.ImageChanged = &unchanged
+			if expectedDigest != "" && (!hasLocalImage || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest)) {
+				result.Decision = "would_abort"
+				result.Reason = fmt.Sprintf("local image does not match expected digest %s and pull=false", expectedDigest)
+				result.Message = "Dry run: update would abort due to expected_digest mismatch"
+				return result, nil
+			}
+			result.Decision = "would_skip"
+			result.Reason = "pull=false and recreate=false"
+			result.Message = "Dry run: no pull or recreate would occur"
+			return result, nil
+		}
+
+		targetImage, err := dc.client.ImageInspect(ctx, imageName)
+		if err != nil {
+			result.TargetImageID = ""
+			result.ResolvedDigest = ""
+			result.ImageChanged = nil
+			result.Decision = "would_abort"
+			result.Reason = fmt.Sprintf("local target image %q could not be inspected: %v", imageName, err)
+			result.Message = "Dry run: update would abort because local target image is unavailable"
+			return result, nil
+		}
+		targetImageID := targetImage.ID
+		targetDigest := extractDigestForImage(targetImage.RepoDigests, imageName)
+		if targetDigest == "" && targetImageID == previousImageID {
+			targetDigest = localDigest
+		}
+		imageChanged := previousImageID != targetImageID
+		result.TargetImageID = targetImageID
+		result.ResolvedDigest = targetDigest
+		result.ImageChanged = &imageChanged
+		if expectedDigest != "" && !repoDigestsContainDigest(targetImage.RepoDigests, expectedDigest) {
 			result.Decision = "would_abort"
 			result.Reason = fmt.Sprintf("local image does not match expected digest %s and pull=false", expectedDigest)
 			result.Message = "Dry run: update would abort due to expected_digest mismatch"
 			return result, nil
 		}
-		if opts.Recreate {
-			result.Decision = "would_recreate"
-			result.Reason = "pull=false and recreate=true"
-			result.Message = "Dry run: container would be recreated from existing local image"
+		result.Decision = "would_recreate"
+		if imageChanged {
+			result.Reason = "pull=false and recreate=true (local tag points to different image ID)"
 		} else {
-			result.Decision = "would_skip"
-			result.Reason = "pull=false and recreate=false"
-			result.Message = "Dry run: no pull or recreate would occur"
+			result.Reason = "pull=false and recreate=true"
 		}
+		result.Message = "Dry run: container would be recreated from existing local image"
 		return result, nil
 	}
 
