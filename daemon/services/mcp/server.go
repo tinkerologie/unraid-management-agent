@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1930,21 +1931,37 @@ func (s *Server) registerNewControlTools() {
 	// Update single container
 	addWriteTool(s, &mcp.Tool{
 		Name:        "update_container",
-		Description: "Pull the latest Docker image and replace the container with the same configuration. Preserve whether it was running. Retain the original until the replacement succeeds.",
+		Description: "Pull and/or recreate a Docker container with its existing configuration. Supports separate pull (default true), recreate (default false), force (alias for recreate), expected_digest verification, and dry_run preview.",
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: new(true),
 			IdempotentHint:  true,
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerUpdateArgs) (*mcp.CallToolResult, any, error) {
-		if !args.Confirm {
-			return textResult("Container update requires confirm=true. Updating replaces the container with one using the latest image and can interrupt a running workload."), nil, nil
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerSingleUpdateArgs) (*mcp.CallToolResult, any, error) {
+		if !args.DryRun && !args.Confirm {
+			return textResult("Container update requires confirm=true (or set dry_run=true to preview without mutating). Updating replaces the container and can interrupt a running workload."), nil, nil
 		}
-		logger.Info("MCP: Updating container '%s'", args.ContainerID)
+		pull := true
+		if args.Pull != nil {
+			pull = *args.Pull
+		}
+		recreate := args.Recreate || args.Force
+		logger.Info("MCP: Updating container '%s' (pull=%v, recreate=%v, dry_run=%v)", args.ContainerID, pull, recreate, args.DryRun)
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
-		result, err := dockerCtrl.UpdateContainer(args.ContainerID, args.Force)
+		result, err := dockerCtrl.UpdateContainerWithOptions(ctx, args.ContainerID, controllers.DockerUpdateOptions{
+			Pull:           pull,
+			Recreate:       recreate,
+			DryRun:         args.DryRun,
+			ExpectedDigest: args.ExpectedDigest,
+		})
 		if err != nil {
-			return textResult(fmt.Sprintf("Failed to update container: %v", err)), nil, nil
+			msg := controllers.PublicUpdateErrorMessage(err, err.Error())
+			return textResult(fmt.Sprintf("Failed to update container: %s", msg)), nil, nil
+		}
+		if !args.DryRun && result != nil && (result.Recreated || result.Updated || result.Pulled) {
+			if apiServer, ok := s.cacheProvider.(*api.Server); ok {
+				apiServer.TriggerDockerUpdatesRefresh()
+			}
 		}
 		return jsonResult(result)
 	})
@@ -1966,6 +1983,11 @@ func (s *Server) registerNewControlTools() {
 		result, err := dockerCtrl.UpdateAllContainers()
 		if err != nil {
 			return textResult(fmt.Sprintf("Failed to update containers: %v", err)), nil, nil
+		}
+		if result != nil && (result.Succeeded > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool { return r.Pulled })) {
+			if apiServer, ok := s.cacheProvider.(*api.Server); ok {
+				apiServer.TriggerDockerUpdatesRefresh()
+			}
 		}
 		return jsonResult(result)
 	})

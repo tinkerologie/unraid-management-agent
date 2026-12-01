@@ -454,29 +454,29 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Control Tools (Require Confirmation)
 
-| Tool                        | Description                                       | Actions                                                    |
-| --------------------------- | ------------------------------------------------- | ---------------------------------------------------------- |
-| `container_action`          | Docker container control                          | start, stop, restart, pause, unpause                       |
-| `update_container`          | Pull latest image and recreate a container        | Requires `confirm: true`                                   |
-| `update_all_containers`     | Update all containers with available updates      | Requires `confirm: true`                                   |
-| `vm_action`                 | Virtual machine control                           | start, stop, restart, pause, resume, hibernate, force-stop |
-| `create_vm_snapshot`        | Create a snapshot of a VM                         | Requires `confirm: true`                                   |
-| `delete_vm_snapshot`        | Delete a VM snapshot                              | Requires `confirm: true`                                   |
-| `restore_vm_snapshot`       | Restore a VM snapshot                             | Requires `confirm: true`                                   |
-| `clone_vm`                  | Clone a VM to a new name                          | Requires `confirm: true`                                   |
-| `array_action`              | Array control (**use with caution**)              | start, stop                                                |
-| `parity_check_action`       | Start parity check                                | correcting or non-correcting                               |
-| `parity_check_stop`         | Stop a running parity check                       | -                                                          |
-| `parity_check_pause`        | Pause a running parity check                      | -                                                          |
-| `parity_check_resume`       | Resume a paused parity check                      | -                                                          |
-| `disk_spin_down`            | Spin down a specific disk                         | -                                                          |
-| `disk_spin_up`              | Spin up a specific disk                           | -                                                          |
-| `service_action`            | Start, stop, or restart a system service          | start, stop, restart — requires `confirm: true`            |
-| `execute_user_script`       | Execute a user script (**requires confirmation**) | -                                                          |
-| `collector_action`          | Enable or disable a data collector                | enable, disable                                            |
-| `update_collector_interval` | Update a collector's polling interval             | -                                                          |
-| `system_reboot`             | Reboot the server (**requires confirmation**)     | -                                                          |
-| `system_shutdown`           | Shutdown the server (**requires confirmation**)   | -                                                          |
+| Tool                        | Description                                                                         | Actions                                                    |
+| --------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `container_action`          | Docker container control                                                            | start, stop, restart, pause, unpause                       |
+| `update_container`          | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`) | Requires `confirm: true` (unless `dry_run: true`)          |
+| `update_all_containers`     | Update all containers with available updates                                        | Requires `confirm: true`                                   |
+| `vm_action`                 | Virtual machine control                                                             | start, stop, restart, pause, resume, hibernate, force-stop |
+| `create_vm_snapshot`        | Create a snapshot of a VM                                                           | Requires `confirm: true`                                   |
+| `delete_vm_snapshot`        | Delete a VM snapshot                                                                | Requires `confirm: true`                                   |
+| `restore_vm_snapshot`       | Restore a VM snapshot                                                               | Requires `confirm: true`                                   |
+| `clone_vm`                  | Clone a VM to a new name                                                            | Requires `confirm: true`                                   |
+| `array_action`              | Array control (**use with caution**)                                                | start, stop                                                |
+| `parity_check_action`       | Start parity check                                                                  | correcting or non-correcting                               |
+| `parity_check_stop`         | Stop a running parity check                                                         | -                                                          |
+| `parity_check_pause`        | Pause a running parity check                                                        | -                                                          |
+| `parity_check_resume`       | Resume a paused parity check                                                        | -                                                          |
+| `disk_spin_down`            | Spin down a specific disk                                                           | -                                                          |
+| `disk_spin_up`              | Spin up a specific disk                                                             | -                                                          |
+| `service_action`            | Start, stop, or restart a system service                                            | start, stop, restart — requires `confirm: true`            |
+| `execute_user_script`       | Execute a user script (**requires confirmation**)                                   | -                                                          |
+| `collector_action`          | Enable or disable a data collector                                                  | enable, disable                                            |
+| `update_collector_interval` | Update a collector's polling interval                                               | -                                                          |
+| `system_reboot`             | Reboot the server (**requires confirmation**)                                       | -                                                          |
+| `system_shutdown`           | Shutdown the server (**requires confirmation**)                                     | -                                                          |
 
 > **⚠️ Warning:** Destructive actions (array stop, reboot, shutdown, user scripts) require `confirm: true`.
 
@@ -547,29 +547,29 @@ list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 
 These tools make changes that may be difficult or impossible to reverse:
 
-| Tool                    | Additional Hints       | Confirmation Required                  |
-| ----------------------- | ---------------------- | -------------------------------------- |
-| `container_action`      | `idempotentHint: true` | No                                     |
-| `update_container`      | —                      | Yes (`confirm: true`)                  |
-| `update_all_containers` | —                      | Yes (`confirm: true`)                  |
-| `vm_action`             | `idempotentHint: true` | No                                     |
-| `create_vm_snapshot`    | —                      | Yes (`confirm: true`)                  |
-| `delete_vm_snapshot`    | —                      | Yes (`confirm: true`)                  |
-| `restore_vm_snapshot`   | —                      | Yes (`confirm: true`)                  |
-| `clone_vm`              | —                      | Yes (`confirm: true`)                  |
-| `array_action`          | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `service_action`        | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `execute_user_script`   | —                      | Yes (`confirm: true`)                  |
-| `system_reboot`         | —                      | Yes (`confirm: true`)                  |
-| `system_shutdown`       | —                      | Yes (`confirm: true`)                  |
-| `system_health_report`  | —                      | Yes (`confirm: true` + `actions` list) |
-| `run_runbook`           | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `set_fan_speed`         | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `set_fan_mode`          | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `set_fan_profile`       | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `create_fan_profile`    | —                      | Yes (`confirm: true`)                  |
-| `restore_fan_defaults`  | `idempotentHint: true` | Yes (`confirm: true`)                  |
-| `remote_share_action`   | `idempotentHint: true` | Yes (`confirm: true`)                  |
+| Tool                    | Additional Hints       | Confirmation Required                               |
+| ----------------------- | ---------------------- | --------------------------------------------------- |
+| `container_action`      | `idempotentHint: true` | No                                                  |
+| `update_container`      | `idempotentHint: true` | Yes (`confirm: true`, optional for `dry_run: true`) |
+| `update_all_containers` | —                      | Yes (`confirm: true`)                               |
+| `vm_action`             | `idempotentHint: true` | No                                                  |
+| `create_vm_snapshot`    | —                      | Yes (`confirm: true`)                               |
+| `delete_vm_snapshot`    | —                      | Yes (`confirm: true`)                               |
+| `restore_vm_snapshot`   | —                      | Yes (`confirm: true`)                               |
+| `clone_vm`              | —                      | Yes (`confirm: true`)                               |
+| `array_action`          | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `service_action`        | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `execute_user_script`   | —                      | Yes (`confirm: true`)                               |
+| `system_reboot`         | —                      | Yes (`confirm: true`)                               |
+| `system_shutdown`       | —                      | Yes (`confirm: true`)                               |
+| `system_health_report`  | —                      | Yes (`confirm: true` + `actions` list)              |
+| `run_runbook`           | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_speed`         | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_mode`          | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_profile`       | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `create_fan_profile`    | —                      | Yes (`confirm: true`)                               |
+| `restore_fan_defaults`  | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `remote_share_action`   | `idempotentHint: true` | Yes (`confirm: true`)                               |
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 

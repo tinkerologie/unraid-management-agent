@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
@@ -28,11 +30,21 @@ var dockerUpdatesInProgress sync.Map
 func reserveDockerUpdate(id, name string) (func(), error) {
 	idKey, nameKey := "id:"+id, "name:"+name
 	if _, busy := dockerUpdatesInProgress.LoadOrStore(idKey, struct{}{}); busy {
-		return nil, fmt.Errorf("an update is already in progress for container %q", name)
+		return nil, &DockerUpdateError{
+			Stage:         "conflict",
+			StatusCode:    http.StatusConflict,
+			PublicMessage: fmt.Sprintf("An update is already in progress for container %q", name),
+			Err:           fmt.Errorf("an update is already in progress for container %q", name),
+		}
 	}
 	if _, busy := dockerUpdatesInProgress.LoadOrStore(nameKey, struct{}{}); busy {
 		dockerUpdatesInProgress.Delete(idKey)
-		return nil, fmt.Errorf("an update is already in progress for container %q", name)
+		return nil, &DockerUpdateError{
+			Stage:         "conflict",
+			StatusCode:    http.StatusConflict,
+			PublicMessage: fmt.Sprintf("An update is already in progress for container %q", name),
+			Err:           fmt.Errorf("an update is already in progress for container %q", name),
+		}
 	}
 	return func() {
 		dockerUpdatesInProgress.Delete(nameKey)
@@ -50,7 +62,12 @@ type dockerReplacement struct {
 	restartPolicy container.RestartPolicy
 }
 
-func (dc *DockerController) recreateDockerContainer(ctx context.Context, original container.InspectResponse) (id, message string, err error) {
+func (dc *DockerController) recreateDockerContainerWithOptions(
+	ctx context.Context,
+	original container.InspectResponse,
+	platform *ocispec.Platform,
+	expectedImageID string,
+) (id, message string, err error) {
 	macs, err := dc.configuredDockerMACs(ctx, original)
 	if err != nil {
 		return "", "", fmt.Errorf("read configured Docker MAC addresses: %w", err)
@@ -91,6 +108,7 @@ func (dc *DockerController) recreateDockerContainer(ctx context.Context, origina
 	result, err := dc.client.ContainerCreate(ctx, client.ContainerCreateOptions{
 		Config: &cfg, HostConfig: dockerReplacementHostConfig(original), Name: change.name,
 		NetworkingConfig: dockerReplacementNetworks(original.NetworkSettings, shortID(original.ID), macs),
+		Platform:         platform,
 	})
 	if err != nil {
 		return "", "", dc.recoverDockerUpdate(change, "create replacement", err)
@@ -99,6 +117,17 @@ func (dc *DockerController) recreateDockerContainer(ctx context.Context, origina
 		return "", "", dc.recoverDockerUpdate(change, "create replacement", fmt.Errorf("invalid replacement ID from Docker"))
 	}
 	change.replacementID = result.ID
+
+	if expectedImageID != "" {
+		replacementInspect, err := dc.client.ContainerInspect(ctx, result.ID, client.ContainerInspectOptions{})
+		if err != nil {
+			return "", "", dc.recoverDockerUpdate(change, "verify replacement image", err)
+		}
+		if replacementInspect.Container.Image != expectedImageID {
+			return "", "", dc.recoverDockerUpdate(change, "verify replacement image",
+				fmt.Errorf("replacement container uses image %s, expected %s", replacementInspect.Container.Image, expectedImageID))
+		}
+	}
 
 	if change.wasRunning {
 		if _, err := dc.client.ContainerStart(ctx, result.ID, client.ContainerStartOptions{}); err != nil {
