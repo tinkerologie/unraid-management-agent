@@ -23,8 +23,9 @@ const (
 	// UserScriptsBasePath is the base directory for user scripts
 	UserScriptsBasePath = "/boot/config/plugins/user.scripts/scripts"
 
-	maxUserScriptReadBytes = 256 * 1024      // 256 KiB script body preview cap
-	maxUserScriptHashBytes = 8 * 1024 * 1024 // 8 MiB file hash cap
+	maxUserScriptReadBytes        = 256 * 1024      // 256 KiB script body preview cap
+	maxUserScriptHashBytes        = 8 * 1024 * 1024 // 8 MiB file hash cap
+	maxUserScriptDescriptionBytes = 16 * 1024       // 16 KiB description cap
 )
 
 var (
@@ -143,8 +144,11 @@ func GetUserScript(scriptName string) (*dto.UserScriptDetail, error) {
 	description := ""
 	if descPath, _, descErr := resolveUserScriptFile(userScriptsBasePath, scriptName, "description"); descErr == nil {
 		// #nosec G304 -- descPath validated and symlink-contained inside userScriptsBasePath.
-		if descData, readErr := os.ReadFile(descPath); readErr == nil {
-			description = strings.TrimSpace(string(descData))
+		if descFile, openErr := os.Open(descPath); openErr == nil {
+			defer func() { _ = descFile.Close() }()
+			if descData, readErr := io.ReadAll(io.LimitReader(descFile, maxUserScriptDescriptionBytes)); readErr == nil {
+				description = strings.TrimSpace(string(descData))
+			}
 		}
 	}
 

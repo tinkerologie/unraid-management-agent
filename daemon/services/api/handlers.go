@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -1623,44 +1624,8 @@ func (s *Server) handleUserScriptExecute(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	req := dto.UserScriptExecuteRequest{
-		Background: true,
-		Wait:       false,
-	}
-
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	req, err := decodeUserScriptExecuteRequest(r.Body)
 	if err != nil {
-		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
-			Success:    false,
-			ScriptName: scriptName,
-			Error:      fmt.Sprintf("Failed to read request body: %v", err),
-		})
-		return
-	}
-	if len(bytes.TrimSpace(rawBody)) > 0 {
-		req = dto.UserScriptExecuteRequest{}
-		dec := json.NewDecoder(bytes.NewReader(rawBody))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
-			respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
-				Success:    false,
-				ScriptName: scriptName,
-				Error:      fmt.Sprintf("Invalid request body: %v", err),
-			})
-			return
-		}
-		var extra any
-		if err := dec.Decode(&extra); err != io.EOF {
-			respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
-				Success:    false,
-				ScriptName: scriptName,
-				Error:      "Invalid request body: unexpected trailing data",
-			})
-			return
-		}
-	}
-
-	if err := lib.ValidateUserScriptArgs(req.Args); err != nil {
 		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
 			Success:    false,
 			ScriptName: scriptName,
@@ -1681,6 +1646,65 @@ func (s *Server) handleUserScriptExecute(w http.ResponseWriter, r *http.Request)
 	}
 
 	respondJSON(w, http.StatusOK, response)
+}
+
+const maxUserScriptRequestBodyBytes = 1 << 20
+
+func decodeUserScriptExecuteRequest(body io.Reader) (dto.UserScriptExecuteRequest, error) {
+	rawBody, err := io.ReadAll(io.LimitReader(body, maxUserScriptRequestBodyBytes+1))
+	if err != nil {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("failed to read request body: %w", err)
+	}
+	if len(rawBody) > maxUserScriptRequestBodyBytes {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("request body exceeds maximum allowed size")
+	}
+	if !utf8.Valid(rawBody) {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("request body must be valid UTF-8")
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return dto.UserScriptExecuteRequest{Background: true, Wait: false}, nil
+	}
+
+	var rawReq struct {
+		Background bool              `json:"background"`
+		Wait       bool              `json:"wait"`
+		Args       []json.RawMessage `json:"args,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rawReq); err != nil {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid request body: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid request body: unexpected trailing data")
+	}
+
+	var parsedArgs []string
+	if rawReq.Args != nil {
+		parsedArgs = make([]string, 0, len(rawReq.Args))
+		for i, rawElem := range rawReq.Args {
+			trimmed := bytes.TrimSpace(rawElem)
+			if len(trimmed) == 0 || trimmed[0] != '"' {
+				return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid script arguments: args[%d] must be a string", i)
+			}
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid script arguments: args[%d]: %w", i, err)
+			}
+			parsedArgs = append(parsedArgs, s)
+		}
+	}
+
+	if err := lib.ValidateUserScriptArgs(parsedArgs); err != nil {
+		return dto.UserScriptExecuteRequest{}, err
+	}
+
+	return dto.UserScriptExecuteRequest{
+		Background: rawReq.Background,
+		Wait:       rawReq.Wait,
+		Args:       parsedArgs,
+	}, nil
 }
 
 // handleHardwareFull godoc
