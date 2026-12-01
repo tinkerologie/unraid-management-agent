@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/mux"
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -1599,36 +1601,110 @@ func (s *Server) handleUserScripts(w http.ResponseWriter, _ *http.Request) {
 // handleUserScriptExecute godoc
 //
 //	@Summary		Execute user script
-//	@Description	Run a user script by name
+//	@Description	Run a user script by name with optional execution mode and positional arguments passed directly via argv without shell interpolation
 //	@Tags			User Scripts
 //	@Accept			json
 //	@Produce		json
 //	@Param			name	path		string							true	"Script name"
-//	@Param			options	body		dto.UserScriptExecuteRequest	false	"Execution options"
+//	@Param			options	body		dto.UserScriptExecuteRequest	false	"Execution options and optional positional args"
 //	@Success		200		{object}	dto.UserScriptExecuteResponse	"Execution result"
+//	@Failure		400		{object}	dto.UserScriptExecuteResponse	"Invalid script name, malformed body, unknown fields, or invalid args"
 //	@Failure		500		{object}	dto.UserScriptExecuteResponse	"Failed to execute"
 //	@Router			/user-scripts/{name}/execute [post]
 func (s *Server) handleUserScriptExecute(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	scriptName := vars["name"]
 
-	// Parse request body for execution options
-	var req dto.UserScriptExecuteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		// Use defaults if no body provided
-		req.Background = true
-		req.Wait = false
+	if err := lib.ValidateUserScriptName(scriptName); err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+			Success:    false,
+			ScriptName: scriptName,
+			Error:      err.Error(),
+		})
+		return
 	}
 
-	// Execute the script
-	response, err := controllers.ExecuteUserScript(scriptName, req.Background, req.Wait)
+	req, err := decodeUserScriptExecuteRequest(r.Body)
 	if err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+			Success:    false,
+			ScriptName: scriptName,
+			Error:      err.Error(),
+		})
+		return
+	}
+
+	response, err := controllers.ExecuteUserScriptWithArgs(r.Context(), scriptName, req.Background, req.Wait, req.Args)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, controllers.ErrInvalidUserScriptTarget) {
+			status = http.StatusBadRequest
+		}
 		logger.Error("API: Failed to execute user script %s: %v", scriptName, err)
-		respondJSON(w, http.StatusInternalServerError, response)
+		respondJSON(w, status, response)
 		return
 	}
 
 	respondJSON(w, http.StatusOK, response)
+}
+
+const maxUserScriptRequestBodyBytes = 1 << 20
+
+func decodeUserScriptExecuteRequest(body io.Reader) (dto.UserScriptExecuteRequest, error) {
+	rawBody, err := io.ReadAll(io.LimitReader(body, maxUserScriptRequestBodyBytes+1))
+	if err != nil {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("failed to read request body: %w", err)
+	}
+	if len(rawBody) > maxUserScriptRequestBodyBytes {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("request body exceeds maximum allowed size")
+	}
+	if !utf8.Valid(rawBody) {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("request body must be valid UTF-8")
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		return dto.UserScriptExecuteRequest{Background: true, Wait: false}, nil
+	}
+
+	var rawReq struct {
+		Background bool              `json:"background"`
+		Wait       bool              `json:"wait"`
+		Args       []json.RawMessage `json:"args,omitempty"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rawReq); err != nil {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid request body: %w", err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid request body: unexpected trailing data")
+	}
+
+	var parsedArgs []string
+	if rawReq.Args != nil {
+		parsedArgs = make([]string, 0, len(rawReq.Args))
+		for i, rawElem := range rawReq.Args {
+			trimmed := bytes.TrimSpace(rawElem)
+			if len(trimmed) == 0 || trimmed[0] != '"' {
+				return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid script arguments: args[%d] must be a string", i)
+			}
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err != nil {
+				return dto.UserScriptExecuteRequest{}, fmt.Errorf("invalid script arguments: args[%d]: %w", i, err)
+			}
+			parsedArgs = append(parsedArgs, s)
+		}
+	}
+
+	if err := lib.ValidateUserScriptArgs(parsedArgs); err != nil {
+		return dto.UserScriptExecuteRequest{}, err
+	}
+
+	return dto.UserScriptExecuteRequest{
+		Background: rawReq.Background,
+		Wait:       rawReq.Wait,
+		Args:       parsedArgs,
+	}, nil
 }
 
 // handleHardwareFull godoc

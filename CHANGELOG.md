@@ -9,8 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.01] - 2026-12-01
+
 ### Added
 
+- Add a read-only `get_user_script` MCP tool returning bounded raw script contents (`256 KiB` cap with truncation indicator), byte size, SHA-256 hash, `executable` flag, `last_modified` timestamp, and optional `last_run` time using strict CWE-22 validation and symlink-containment checks (#371).
+- Support optional ordered positional `args` on `POST /api/v1/user-scripts/{name}/execute` and MCP `execute_user_script` passed directly as `argv` entries with zero shell interpolation in both foreground/wait and background execution modes, shared argument validation (count, item/total bytes, UTF-8, NUL-byte checks), fail-closed JSON decoding on REST while preserving empty-body defaults, and `script_name`, `args`, `pid`, and `exit_code` response fields (#382).
 - Extract Docker Compose metadata (`compose_project`, `compose_service`, `compose_working_dir`, `compose_config_files`) consistently across container collection, inspect, and detail paths via a shared label parser, add exact `compose_project` filtering and `group_by_compose` grouping to `list_containers`, and add a read-only `list_compose_projects` MCP tool (#373).
 - Add a guarded `docker_compose_recreate` MCP write tool that derives project, service, and config files strictly from `com.docker.compose.*` container labels, runs non-mutating `config -q` and `config --services` preflight checks with an allowlisted environment and pinned Docker socket, and recreates only the target service (`--no-deps`) under write-policy and confirmation guardrails (#368).
 - Add a read-only `get_container_config` MCP tool projecting live `ContainerInspect` configuration (`env`, `labels`, `cmd`, `entrypoint`, `user`, `working_dir`, `mounts`, `networks`, `restart_policy`, `healthcheck`, `compose`) for running and stopped containers, splitting `Env` on the first `=` to preserve empty vs unset entries, with default redaction of sensitive keys overridable via `include_secrets=true` (#369).

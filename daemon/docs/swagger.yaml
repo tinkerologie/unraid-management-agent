@@ -5719,6 +5719,10 @@ definitions:
     type: object
   dto.UserScriptExecuteRequest:
     properties:
+      args:
+        items:
+          type: string
+        type: array
       background:
         type: boolean
       wait:
@@ -5726,14 +5730,22 @@ definitions:
     type: object
   dto.UserScriptExecuteResponse:
     properties:
+      args:
+        items:
+          type: string
+        type: array
       error:
         type: string
+      exit_code:
+        type: integer
       message:
         type: string
       output:
         type: string
       pid:
         type: integer
+      script_name:
+        type: string
       success:
         type: boolean
     type: object
@@ -10080,14 +10092,15 @@ paths:
     post:
       consumes:
       - application/json
-      description: Run a user script by name
+      description: Run a user script by name with optional execution mode and positional
+        arguments passed directly via argv without shell interpolation
       parameters:
       - description: Script name
         in: path
         name: name
         required: true
         type: string
-      - description: Execution options
+      - description: Execution options and optional positional args
         in: body
         name: options
         schema:
@@ -10097,6 +10110,11 @@ paths:
       responses:
         "200":
           description: Execution result
+          schema:
+            $ref: '#/definitions/dto.UserScriptExecuteResponse'
+        "400":
+          description: Invalid script name, malformed body, unknown fields, or invalid
+            args
           schema:
             $ref: '#/definitions/dto.UserScriptExecuteResponse'
         "500":

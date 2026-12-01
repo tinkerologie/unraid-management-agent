@@ -821,6 +821,22 @@ func (s *Server) registerMonitoringTools() {
 		return jsonResult(scripts)
 	})
 
+	// User script inspect tool
+	addToolDirect(s, &mcp.Tool{
+		Name:        "get_user_script",
+		Description: "Inspect a registered user script's raw body (bounded), byte size, SHA-256 hash, executable flag, last_modified timestamp, and optional last_run time without executing it",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPUserScriptGetArgs) (*mcp.CallToolResult, any, error) {
+		if args.ScriptName == "" {
+			return textResult("script_name is required"), nil, nil
+		}
+		detail, err := controllers.GetUserScript(args.ScriptName)
+		if err != nil {
+			return textResult(fmt.Sprintf("Failed to get user script: %v", err)), nil, nil
+		}
+		return jsonResult(detail)
+	})
+
 	// Parity history tool
 	addReadTool[dto.MCPEmptyArgs](s,
 		"get_parity_history",
@@ -1885,11 +1901,11 @@ func (s *Server) registerControlTools() {
 	// Execute user script tool
 	addWriteTool(s, &mcp.Tool{
 		Name:        "execute_user_script",
-		Description: "Execute a user script from the User Scripts plugin. Requires confirmation for safety.",
+		Description: "Execute a user script from the User Scripts plugin with optional ordered positional args passed directly without shell interpolation. Requires confirmation for safety.",
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: new(true),
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPUserScriptArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPUserScriptArgs) (*mcp.CallToolResult, any, error) {
 		if !args.Confirm {
 			return textResult("Script execution not confirmed. Set 'confirm' to true to execute."), nil, nil
 		}
@@ -1898,9 +1914,13 @@ func (s *Server) registerControlTools() {
 			return textResult("script_name is required"), nil, nil
 		}
 
-		logger.Info("MCP: User script execution requested for '%s' (confirmed)", args.ScriptName)
+		if err := lib.ValidateUserScriptArgs(args.Args); err != nil {
+			return textResult(fmt.Sprintf("Invalid script arguments: %v", err)), nil, nil
+		}
 
-		response, err := controllers.ExecuteUserScript(args.ScriptName, false, true)
+		logger.Info("MCP: User script execution requested for '%s' (confirmed, args=%d)", args.ScriptName, len(args.Args))
+
+		response, err := controllers.ExecuteUserScriptWithArgs(ctx, args.ScriptName, false, true, args.Args)
 		if err != nil {
 			logger.Error("MCP: User script execution failed: %v", err)
 			return textResult(fmt.Sprintf("Failed to execute script: %v", err)), nil, nil

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -215,6 +216,42 @@ func ValidateUserScriptName(name string) error {
 
 	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
 		return errors.New("invalid user script name: cannot start or end with dot")
+	}
+
+	return nil
+}
+
+const (
+	// MaxUserScriptArgCount caps the number of positional arguments passed to a user script.
+	MaxUserScriptArgCount = 64
+	// MaxUserScriptArgBytes caps the byte length of any single user script argument.
+	MaxUserScriptArgBytes = 4096
+	// MaxUserScriptTotalArgsBytes caps the total bytes across all positional arguments.
+	MaxUserScriptTotalArgsBytes = 32768
+)
+
+// ValidateUserScriptArgs validates optional ordered positional arguments for
+// user script execution without shell interpolation.
+func ValidateUserScriptArgs(args []string) error {
+	if len(args) > MaxUserScriptArgCount {
+		return fmt.Errorf("too many user script arguments: %d exceeds maximum %d", len(args), MaxUserScriptArgCount)
+	}
+
+	totalBytes := 0
+	for i, arg := range args {
+		if len(arg) > MaxUserScriptArgBytes {
+			return fmt.Errorf("user script argument[%d] too long: %d bytes exceeds maximum %d", i, len(arg), MaxUserScriptArgBytes)
+		}
+		if strings.ContainsRune(arg, '\x00') {
+			return fmt.Errorf("user script argument[%d] cannot contain null bytes", i)
+		}
+		if !utf8.ValidString(arg) {
+			return fmt.Errorf("user script argument[%d] must be valid UTF-8", i)
+		}
+		totalBytes += len(arg)
+		if totalBytes > MaxUserScriptTotalArgsBytes {
+			return fmt.Errorf("total user script argument bytes exceed maximum %d", MaxUserScriptTotalArgsBytes)
+		}
 	}
 
 	return nil

@@ -218,6 +218,24 @@ func ExecCommandStdoutGuarded(ctx context.Context, timeout time.Duration, comman
 	return stdout.String(), done, nil
 }
 
+// ExecCommandBackground starts a command directly without shell expansion,
+// connecting stdin/stdout/stderr to os.DevNull (default nil exec.Cmd stdio) and
+// reaping the child process in a background goroutine. It returns the child PID
+// and a buffered channel that receives the exit error (or nil) once the process completes.
+func ExecCommandBackground(command string, args ...string) (int, <-chan error, error) {
+	cmd := exec.Command(command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	if err := cmd.Start(); err != nil {
+		return 0, nil, fmt.Errorf("failed to start command: %w", err)
+	}
+	done := make(chan error, 1)
+	pid := cmd.Process.Pid
+	go func() {
+		done <- cmd.Wait()
+		close(done)
+	}()
+	return pid, done, nil
+}
+
 // CommandExists checks if a command exists in PATH
 func CommandExists(command string) bool {
 	_, err := exec.LookPath(command)
