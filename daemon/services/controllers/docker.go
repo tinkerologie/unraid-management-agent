@@ -38,7 +38,10 @@ const (
 // DockerController provides control operations for Docker containers using the Docker SDK.
 // It handles container lifecycle operations including start, stop, restart, pause, and unpause.
 type DockerController struct {
-	client *client.Client
+	client            *client.Client
+	composeExecFn     composeExecFunc
+	composeResolveFn  composeResolveFunc
+	logWindowMaxBytes int64
 }
 
 // NewDockerController creates a new Docker controller with SDK client.
@@ -758,6 +761,27 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 		return nil, err
 	}
 	defer release()
+
+	// Re-inspect under reservation so concurrent operations (such as AttachNetwork)
+	// that finished right before reserveDockerUpdate cannot have their NetworkSettings discarded.
+	if freshResult, freshErr := dc.client.ContainerInspect(ctx, containerRef, client.ContainerInspectOptions{}); freshErr != nil {
+		status := http.StatusInternalServerError
+		msg := "Failed to re-inspect reserved container"
+		if errdefs.IsNotFound(freshErr) {
+			status = http.StatusNotFound
+			msg = fmt.Sprintf("Container %q not found", containerRef)
+		}
+		return nil, &DockerUpdateError{
+			Stage:         "inspect",
+			StatusCode:    status,
+			PublicMessage: msg,
+			Err:           fmt.Errorf("failed to re-inspect container: %w", freshErr),
+		}
+	} else if freshResult.Container.Config != nil && freshResult.Container.HostConfig != nil && freshResult.Container.ID == containerInfo.ID {
+		containerInfo = freshResult.Container
+		imageName = containerInfo.Config.Image
+		previousImageID = containerInfo.Image
+	}
 
 	if !opts.Pull {
 		if !opts.Recreate {

@@ -2118,7 +2118,7 @@ const docTemplate = `{
         },
         "/docker/{id}/logs": {
             "get": {
-                "description": "Read stdout/stderr logs from a specific Docker container (equivalent to docker logs)",
+                "description": "Read stdout/stderr logs from a specific Docker container. Supports legacy tail mode and forward-window pagination via until, contains, cursor, and limit.",
                 "produces": [
                     "application/json"
                 ],
@@ -2136,14 +2136,38 @@ const docTemplate = `{
                     },
                     {
                         "type": "integer",
-                        "description": "Number of recent lines (default: 100, max: 5000)",
+                        "description": "Number of recent lines in legacy tail mode (default: 100, max: 5000)",
                         "name": "tail",
                         "in": "query"
                     },
                     {
                         "type": "string",
-                        "description": "Only logs since this timestamp (RFC3339)",
+                        "description": "Only logs since this timestamp (RFC3339/RFC3339Nano)",
                         "name": "since",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Forward window end timestamp (RFC3339/RFC3339Nano); enables window mode",
+                        "name": "until",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Case-sensitive substring filter in forward window mode",
+                        "name": "contains",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Pagination cursor from previous response next_cursor; enables window mode",
+                        "name": "cursor",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Maximum matching lines in forward window mode (default: 100, max: 5000)",
+                        "name": "limit",
                         "in": "query"
                     },
                     {
@@ -2161,13 +2185,78 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Invalid container reference",
+                        "description": "Invalid container reference or window parameter",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
                     "500": {
                         "description": "Failed to get logs",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/docker/{id}/networks/attach": {
+            "post": {
+                "description": "Connect an existing Docker container to an existing Docker network with optional gateway priority (nonzero requires Docker Engine API \u003e= 1.48). Requires confirm=true.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Docker"
+                ],
+                "summary": "Attach a container to an existing Docker network",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Container ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Target network, optional gw_priority, and confirm=true",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.ContainerNetworkAttachRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Network attachment verified (data contains ContainerNetworkAttachResult)",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request, missing confirmation, or unsupported Docker API version",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Container or network not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Network already attached or operation in progress",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to attach network",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -7688,6 +7777,25 @@ const docTemplate = `{
                     "type": "string",
                     "example": "https://example.com/templates/plex.xml"
                 },
+                "compose_config_files": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "compose_project": {
+                    "description": "Compose metadata — populated exclusively from com.docker.compose.* labels.",
+                    "type": "string",
+                    "example": "media"
+                },
+                "compose_service": {
+                    "type": "string",
+                    "example": "plex"
+                },
+                "compose_working_dir": {
+                    "type": "string",
+                    "example": "/boot/config/plugins/compose.manager/projects/media"
+                },
                 "configured_memory_limit_bytes": {
                     "description": "ConfiguredMemoryLimit is the Docker hard cap in bytes. Zero means unlimited.\nOmitted means unavailable. MemoryLimit remains the live statistics denominator.",
                     "type": "integer",
@@ -7830,6 +7938,25 @@ const docTemplate = `{
         "dto.ContainerInfo": {
             "type": "object",
             "properties": {
+                "compose_config_files": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "compose_project": {
+                    "description": "Compose metadata — populated exclusively from com.docker.compose.* labels.",
+                    "type": "string",
+                    "example": "media"
+                },
+                "compose_service": {
+                    "type": "string",
+                    "example": "plex"
+                },
+                "compose_working_dir": {
+                    "type": "string",
+                    "example": "/boot/config/plugins/compose.manager/projects/media"
+                },
                 "configured_memory_limit_bytes": {
                     "description": "ConfiguredMemoryLimit is the Docker hard cap in bytes. Zero means unlimited.\nOmitted means unavailable. MemoryLimit remains the live statistics denominator.",
                     "type": "integer",
@@ -7980,11 +8107,17 @@ const docTemplate = `{
                     "type": "string",
                     "example": "plex"
                 },
+                "contains": {
+                    "type": "string"
+                },
                 "line_count": {
                     "type": "integer",
                     "example": 100
                 },
                 "logs": {
+                    "type": "string"
+                },
+                "next_cursor": {
                     "type": "string"
                 },
                 "since": {
@@ -7993,12 +8126,37 @@ const docTemplate = `{
                 },
                 "timestamp": {
                     "type": "string"
+                },
+                "truncated": {
+                    "type": "boolean"
+                },
+                "until": {
+                    "type": "string",
+                    "example": "2026-02-17T01:00:00Z"
+                }
+            }
+        },
+        "dto.ContainerNetworkAttachRequest": {
+            "type": "object",
+            "properties": {
+                "confirm": {
+                    "type": "boolean"
+                },
+                "gw_priority": {
+                    "type": "integer"
+                },
+                "network": {
+                    "type": "string"
                 }
             }
         },
         "dto.ContainerNetworkAttachment": {
             "type": "object",
             "properties": {
+                "gw_priority": {
+                    "type": "integer",
+                    "example": -1
+                },
                 "ip_address": {
                     "type": "string",
                     "example": "172.17.0.2"

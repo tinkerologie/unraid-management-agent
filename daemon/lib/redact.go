@@ -60,6 +60,43 @@ func isSensitiveField(name string) bool {
 	return false
 }
 
+// IsSensitiveEnvKey reports whether an environment variable name looks like
+// it holds a secret, credential, token, password, or private key.
+func IsSensitiveEnvKey(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	if isSensitiveField(trimmed) {
+		return true
+	}
+
+	lower := strings.ToLower(trimmed)
+	for _, token := range []string{
+		"passwd",
+		"auth",
+		"dsn",
+		"cookie",
+		"jwt",
+		"bearer",
+		"signing_key",
+		"encryption_key",
+		"session_key",
+		"client_secret",
+		"connection_string",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+
+	return lower == "pass" ||
+		strings.HasSuffix(lower, "_pass") ||
+		strings.HasPrefix(lower, "pass_") ||
+		lower == "key" ||
+		strings.HasSuffix(lower, "_key")
+}
+
 // RedactMap recursively redacts sensitive values in a map.
 // String values matching sensitive patterns are redacted.
 // Values of keys whose names match sensitiveFields are fully replaced with "[REDACTED]".

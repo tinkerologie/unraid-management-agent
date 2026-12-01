@@ -26,7 +26,29 @@ type MCPContainerActionArgs struct {
 
 // MCPContainerListArgs represents arguments for listing containers.
 type MCPContainerListArgs struct {
-	State string `json:"state,omitempty" jsonschema:"Filter containers by state: running, stopped, or all (default: all)"`
+	State          string `json:"state,omitempty" jsonschema:"Filter containers by state: running, stopped, or all (default: all)"`
+	ComposeProject string `json:"compose_project,omitempty" jsonschema:"Filter containers belonging to the exact Docker Compose project name"`
+	GroupByCompose bool   `json:"group_by_compose,omitempty" jsonschema:"When true, group containers by Docker Compose project and separate standalone containers"`
+}
+
+// MCPContainerConfigArgs represents arguments for get_container_config.
+type MCPContainerConfigArgs struct {
+	ContainerID    string `json:"container_id" jsonschema:"required,The Docker container ID or name"`
+	IncludeSecrets bool   `json:"include_secrets,omitempty" jsonschema:"Set to true to return raw unredacted environment variable values instead of redacting secret-like keys"`
+}
+
+// MCPDockerComposeRecreateArgs represents arguments for docker_compose_recreate.
+type MCPDockerComposeRecreateArgs struct {
+	ContainerID string `json:"container_id" jsonschema:"required,The Docker container ID or name of a Compose-managed container"`
+	Confirm     bool   `json:"confirm" jsonschema:"required,Must be set to true to confirm recreating the container from its Compose definition"`
+}
+
+// MCPContainerNetworkAttachArgs represents arguments for attach_container_network.
+type MCPContainerNetworkAttachArgs struct {
+	ContainerID string `json:"container_id" jsonschema:"required,The Docker container ID or name"`
+	Network     string `json:"network" jsonschema:"required,The existing Docker network name or ID to attach"`
+	GwPriority  *int   `json:"gw_priority,omitempty" jsonschema:"Optional gateway priority (e.g. -1 for secondary networks); nonzero values require Docker Engine API >= 1.48"`
+	Confirm     bool   `json:"confirm" jsonschema:"required,Must be set to true to confirm attaching the container to the network"`
 }
 
 // MCPSetAutostartArgs represents arguments for the set_container_autostart tool.
@@ -205,8 +227,12 @@ type MCPProcessListArgs struct {
 // MCPContainerLogsArgs represents arguments for retrieving container logs.
 type MCPContainerLogsArgs struct {
 	ContainerID string `json:"container_id" jsonschema:"The Docker container ID or name"`
-	Tail        int    `json:"tail,omitempty" jsonschema:"Number of recent log lines to retrieve (default: 100, max: 5000)"`
-	Since       string `json:"since,omitempty" jsonschema:"Only return logs since this timestamp (RFC3339 format, e.g. 2026-02-17T00:00:00Z)"`
+	Tail        int    `json:"tail,omitempty" jsonschema:"Number of recent log lines to retrieve in legacy tail mode (default: 100, max: 5000)"`
+	Since       string `json:"since,omitempty" jsonschema:"Only return logs since this timestamp (RFC3339/RFC3339Nano format, e.g. 2026-02-17T00:00:00Z)"`
+	Until       string `json:"until,omitempty" jsonschema:"Forward window end timestamp (RFC3339/RFC3339Nano); activates deterministic forward-window mode"`
+	Contains    string `json:"contains,omitempty" jsonschema:"Case-sensitive substring filter applied server-side in forward-window mode before limit and pagination"`
+	Cursor      string `json:"cursor,omitempty" jsonschema:"Opaque pagination cursor returned in next_cursor by a previous forward-window call"`
+	Limit       int    `json:"limit,omitempty" jsonschema:"Maximum matching lines to return in forward-window mode (default: 100, max: 5000)"`
 	Timestamps  bool   `json:"timestamps,omitempty" jsonschema:"Include timestamps in log output"`
 }
 

@@ -239,3 +239,35 @@ func TestDockerNetworkAttachmentsFallBackToAvailableMAC(t *testing.T) {
 		t.Fatalf("MAC fallback returned %q", gotMAC)
 	}
 }
+
+func TestDockerContainerInfoComposeAndGwPriority(t *testing.T) {
+	inspected := container.InspectResponse{
+		ID:   "0123456789abcdef0123456789abcdef", // pragma: allowlist secret
+		Name: "/media-plex",
+		State: &container.State{
+			Status: "exited",
+		},
+		Config: &container.Config{
+			Image: "plexinc/pms-docker:latest",
+			Labels: map[string]string{
+				"com.docker.compose.project":              "media",
+				"com.docker.compose.service":              "plex",
+				"com.docker.compose.project.working_dir":  "/stacks/media",
+				"com.docker.compose.project.config_files": "/stacks/media/compose.yaml",
+			},
+		},
+		NetworkSettings: &container.NetworkSettings{
+			Networks: map[string]*network.EndpointSettings{
+				"proxynet": {NetworkID: "net1", GwPriority: -1},
+			},
+		},
+	}
+
+	got := DockerContainerInfoFromInspect(inspected)
+	if got.ComposeProject != "media" || got.ComposeService != "plex" || got.ComposeWorkingDir != "/stacks/media" || !slices.Equal(got.ComposeConfigFiles, []string{"/stacks/media/compose.yaml"}) {
+		t.Fatalf("expected Compose metadata on ContainerInfo, got %+v", got)
+	}
+	if len(got.Networks) != 1 || got.Networks[0].GwPriority != -1 {
+		t.Fatalf("expected GwPriority=-1 on network attachment, got %+v", got.Networks)
+	}
+}

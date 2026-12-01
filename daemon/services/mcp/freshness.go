@@ -25,6 +25,7 @@ var readCollectors = map[string][]string{
 	"get_disk_info":              {"disk"},
 	"list_shares":                {"shares"},
 	"list_containers":            {"docker"},
+	"list_compose_projects":      {"docker"},
 	"get_container_info":         {"docker"},
 	"search_containers":          {"docker"},
 	"get_docker_stats":           {"docker"},

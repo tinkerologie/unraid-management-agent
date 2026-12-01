@@ -289,6 +289,36 @@ func ValidateContainerRef(ref string) error {
 	return errors.New("invalid container reference: must be a 12/64 hex ID or a valid container name")
 }
 
+// ValidateDockerNetworkRef validates a Docker network reference (12/64 hex ID or network name).
+func ValidateDockerNetworkRef(ref string) error {
+	if ref == "" {
+		return errors.New("network reference cannot be empty")
+	}
+
+	if len(ref) > 128 {
+		return errors.New("network reference too long: maximum 128 characters")
+	}
+
+	if strings.Contains(ref, "..") || strings.Contains(ref, "/") || strings.Contains(ref, "\\") {
+		return errors.New("invalid network reference: cannot contain path separators or directory traversal")
+	}
+
+	if strings.Contains(ref, "\x00") || strings.ContainsAny(ref, " \t\r\n") {
+		return errors.New("invalid network reference: cannot contain null bytes or whitespace")
+	}
+
+	refLower := strings.ToLower(ref)
+	if containerIDShortRegex.MatchString(refLower) || containerIDFullRegex.MatchString(refLower) {
+		return nil
+	}
+
+	if containerNameRegex.MatchString(ref) {
+		return nil
+	}
+
+	return errors.New("invalid network reference: must be a 12/64 hex ID or a valid Docker network name")
+}
+
 // ValidateServiceName validates an Unraid service name.
 func ValidateServiceName(name string) error {
 	if name == "" {

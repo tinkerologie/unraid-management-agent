@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -3693,15 +3694,19 @@ func (s *Server) handleVMRestoreSnapshot(w http.ResponseWriter, r *http.Request)
 // handleDockerLogs godoc
 //
 //	@Summary		Get Docker container logs
-//	@Description	Read stdout/stderr logs from a specific Docker container (equivalent to docker logs)
+//	@Description	Read stdout/stderr logs from a specific Docker container. Supports legacy tail mode and forward-window pagination via until, contains, cursor, and limit.
 //	@Tags			Docker
 //	@Produce		json
 //	@Param			id			path		string				true	"Container ID or name"
-//	@Param			tail		query		int					false	"Number of recent lines (default: 100, max: 5000)"
-//	@Param			since		query		string				false	"Only logs since this timestamp (RFC3339)"
+//	@Param			tail		query		int					false	"Number of recent lines in legacy tail mode (default: 100, max: 5000)"
+//	@Param			since		query		string				false	"Only logs since this timestamp (RFC3339/RFC3339Nano)"
+//	@Param			until		query		string				false	"Forward window end timestamp (RFC3339/RFC3339Nano); enables window mode"
+//	@Param			contains	query		string				false	"Case-sensitive substring filter in forward window mode"
+//	@Param			cursor		query		string				false	"Pagination cursor from previous response next_cursor; enables window mode"
+//	@Param			limit		query		int					false	"Maximum matching lines in forward window mode (default: 100, max: 5000)"
 //	@Param			timestamps	query		bool				false	"Include timestamps in output"
 //	@Success		200			{object}	dto.ContainerLogs	"Container logs"
-//	@Failure		400			{object}	dto.Response		"Invalid container reference"
+//	@Failure		400			{object}	dto.Response		"Invalid container reference or window parameter"
 //	@Failure		500			{object}	dto.Response		"Failed to get logs"
 //	@Router			/docker/{id}/logs [get]
 func (s *Server) handleDockerLogs(w http.ResponseWriter, r *http.Request) {
@@ -3717,18 +3722,68 @@ func (s *Server) handleDockerLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	q := r.URL.Query()
+	since := q.Get("since")
+	until := q.Get("until")
+	contains := q.Get("contains")
+	cursor := q.Get("cursor")
+	limitStr := q.Get("limit")
+	timestamps := q.Get("timestamps") == "true"
+
+	controller := controllers.NewDockerController()
+	defer controller.Close() //nolint:errcheck
+
+	if until != "" || contains != "" || cursor != "" || limitStr != "" {
+		limit := 0
+		if limitStr != "" {
+			v, err := strconv.Atoi(limitStr)
+			if err != nil || v <= 0 {
+				respondJSON(w, http.StatusBadRequest, dto.Response{
+					Success:   false,
+					Message:   "limit must be a positive integer",
+					Timestamp: time.Now(),
+				})
+				return
+			}
+			limit = v
+		}
+		result, err := controller.ContainerLogsWindow(r.Context(), containerRef, controllers.ContainerLogsWindowOptions{
+			Since:      since,
+			Until:      until,
+			Contains:   contains,
+			Cursor:     cursor,
+			Limit:      limit,
+			Timestamps: timestamps,
+		})
+		if err != nil {
+			status := http.StatusInternalServerError
+			msg := err.Error()
+			switch {
+			case containsAnyFold(msg, "invalid", "must not be after"):
+				status = http.StatusBadRequest
+			case containsAnyFold(msg, "not found"):
+				status = http.StatusNotFound
+			default:
+				msg = "Failed to get container logs"
+			}
+			logger.Error("API: Failed to get windowed logs for container %s: %v", containerRef, err)
+			respondJSON(w, status, dto.Response{
+				Success:   false,
+				Message:   msg,
+				Timestamp: time.Now(),
+			})
+			return
+		}
+		respondJSON(w, http.StatusOK, result)
+		return
+	}
+
 	tail := 100
-	if tailStr := r.URL.Query().Get("tail"); tailStr != "" {
+	if tailStr := q.Get("tail"); tailStr != "" {
 		if v, err := strconv.Atoi(tailStr); err == nil && v > 0 {
 			tail = v
 		}
 	}
-
-	since := r.URL.Query().Get("since")
-	timestamps := r.URL.Query().Get("timestamps") == "true"
-
-	controller := controllers.NewDockerController()
-	defer controller.Close() //nolint:errcheck
 
 	result, err := controller.ContainerLogs(containerRef, tail, since, timestamps)
 	if err != nil {
@@ -3742,6 +3797,99 @@ func (s *Server) handleDockerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, result)
+}
+
+// handleDockerAttachNetwork godoc
+//
+//	@Summary		Attach a container to an existing Docker network
+//	@Description	Connect an existing Docker container to an existing Docker network with optional gateway priority (nonzero requires Docker Engine API >= 1.48). Requires confirm=true.
+//	@Tags			Docker
+//	@Accept			json
+//	@Produce		json
+//	@Param			id		path		string								true	"Container ID or name"
+//	@Param			request	body		dto.ContainerNetworkAttachRequest	true	"Target network, optional gw_priority, and confirm=true"
+//	@Success		200		{object}	dto.Response						"Network attachment verified (data contains ContainerNetworkAttachResult)"
+//	@Failure		400		{object}	dto.Response						"Invalid request, missing confirmation, or unsupported Docker API version"
+//	@Failure		404		{object}	dto.Response						"Container or network not found"
+//	@Failure		409		{object}	dto.Response						"Network already attached or operation in progress"
+//	@Failure		500		{object}	dto.Response						"Failed to attach network"
+//	@Router			/docker/{id}/networks/attach [post]
+func (s *Server) handleDockerAttachNetwork(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	containerRef := vars["id"]
+
+	if err := lib.ValidateContainerRef(containerRef); err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.Response{
+			Success:   false,
+			Message:   err.Error(),
+			Timestamp: time.Now(),
+		})
+		return
+	}
+
+	var req dto.ContainerNetworkAttachRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.Response{
+			Success:   false,
+			Message:   fmt.Sprintf("Invalid request body: %v", err),
+			Timestamp: time.Now(),
+		})
+		return
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		respondJSON(w, http.StatusBadRequest, dto.Response{
+			Success:   false,
+			Message:   "Invalid request body: unexpected trailing data",
+			Timestamp: time.Now(),
+		})
+		return
+	}
+
+	if !req.Confirm {
+		respondJSON(w, http.StatusBadRequest, dto.Response{
+			Success:   false,
+			Message:   "confirm must be set to true to attach a container to a Docker network",
+			Timestamp: time.Now(),
+		})
+		return
+	}
+
+	controller := controllers.NewDockerController()
+	defer controller.Close() //nolint:errcheck
+
+	result, err := controller.AttachNetwork(r.Context(), containerRef, req.Network, req.GwPriority)
+	if err != nil {
+		status := controllers.HTTPStatusCode(err)
+		msg := controllers.PublicUpdateErrorMessage(err, "Failed to attach container network")
+		logger.Error("API: Failed to attach network %q to container %s (status=%d): %v", req.Network, containerRef, status, err)
+		respondJSON(w, status, dto.Response{
+			Success:   false,
+			Message:   msg,
+			Timestamp: time.Now(),
+		})
+		return
+	}
+
+	s.TriggerDockerRefresh()
+	respondJSON(w, http.StatusOK, dto.Response{
+		Success:   true,
+		Message:   result.Message,
+		Data:      result,
+		Timestamp: result.Timestamp,
+	})
+}
+
+func containsAnyFold(s string, substrs ...string) bool {
+	lower := strings.ToLower(s)
+	for _, sub := range substrs {
+		if strings.Contains(lower, strings.ToLower(sub)) {
+			return true
+		}
+	}
+	return false
 }
 
 // ===== Service Management Handlers =====
