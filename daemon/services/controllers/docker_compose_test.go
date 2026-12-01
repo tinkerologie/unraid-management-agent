@@ -379,15 +379,20 @@ func TestComposeHelpersAndCLIDiscovery(t *testing.T) {
 		t.Fatal("expected validateAbsoluteRegularFile to reject FIFO")
 	}
 
-	// Replacement resolution: empty when inspect fails or ID unchanged; resolves renamed service via labels.
+	// Replacement resolution: prefers verified old-name/container-number match, leaves empty when ambiguous across replicas.
 	origID := "1111111111111111111111111111111111111111111111111111111111111111"
 	renamedNewID := "4444444444444444444444444444444444444444444444444444444444444444"
+	siblingID := "5555555555555555555555555555555555555555555555555555555555555555"
 	renameEngine := &composeInspectEngine{
 		notFound: true,
 		listItems: []container.Summary{
 			{
+				ID:     siblingID,
+				Labels: map[string]string{"com.docker.compose.project": "media", "com.docker.compose.service": "web", "com.docker.compose.container-number": "2"},
+			},
+			{
 				ID:     renamedNewID,
-				Labels: map[string]string{"com.docker.compose.project": "media", "com.docker.compose.service": "web"},
+				Labels: map[string]string{"com.docker.compose.project": "media", "com.docker.compose.service": "web", "com.docker.compose.container-number": "1"},
 			},
 		},
 	}
@@ -400,11 +405,15 @@ func TestComposeHelpersAndCLIDiscovery(t *testing.T) {
 	if err := ctrl2.initClient(); err != nil {
 		t.Fatal(err)
 	}
-	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", origID, "old-name"); got != renamedNewID[:12] {
-		t.Fatalf("expected renamed replacement ID %q via Compose labels, got %q", renamedNewID[:12], got)
+	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", "1", origID, "old-name"); got != renamedNewID[:12] {
+		t.Fatalf("expected instance-1 replacement ID %q, got %q", renamedNewID[:12], got)
+	}
+	// Ambiguous replicas without container-number must return empty string rather than picking a sibling.
+	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", "", origID, "old-name"); got != "" {
+		t.Fatalf("expected empty NewContainerID when multiple replicas exist without container-number, got %q", got)
 	}
 	renameEngine.listItems = nil
-	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", origID, "old-name"); got != "" {
+	if got := ctrl2.resolveRecreatedComposeContainerID(context.Background(), "media", "web", "1", origID, "old-name"); got != "" {
 		t.Fatalf("expected empty NewContainerID when replacement cannot be verified, got %q", got)
 	}
 }

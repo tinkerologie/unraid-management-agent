@@ -120,7 +120,8 @@ func (dc *DockerController) ComposeRecreate(ctx context.Context, containerRef st
 		return nil, fmt.Errorf("docker compose recreate failed for %s/%s: %w", meta.Project, meta.Service, err)
 	}
 
-	newContainerID := dc.resolveRecreatedComposeContainerID(opCtx, meta.Project, meta.Service, inspected.Container.ID, containerName)
+	containerNumber := strings.TrimSpace(inspected.Container.Config.Labels["com.docker.compose.container-number"])
+	newContainerID := dc.resolveRecreatedComposeContainerID(opCtx, meta.Project, meta.Service, containerNumber, inspected.Container.ID, containerName)
 
 	return &dto.ComposeRecreateResult{
 		ContainerID:    shortID(inspected.Container.ID),
@@ -136,23 +137,47 @@ func (dc *DockerController) ComposeRecreate(ctx context.Context, containerRef st
 	}, nil
 }
 
-func (dc *DockerController) resolveRecreatedComposeContainerID(ctx context.Context, project, service, oldID, oldName string) string {
-	listRes, err := dc.client.ContainerList(ctx, client.ContainerListOptions{All: true})
-	if err == nil {
-		for _, item := range listRes.Items {
-			m := lib.ExtractComposeMetadata(item.Labels)
-			if m != nil && m.Project == project && m.Service == service && item.ID != "" && item.ID != oldID {
-				return shortID(item.ID)
+func (dc *DockerController) resolveRecreatedComposeContainerID(ctx context.Context, project, service, containerNumber, oldID, oldName string) string {
+	// Prefer a verified lookup by the original container name so scaled services do not pick a sibling replica.
+	if oldName != "" {
+		if updatedInspect, inspectErr := dc.client.ContainerInspect(ctx, oldName, client.ContainerInspectOptions{}); inspectErr == nil &&
+			updatedInspect.Container.ID != "" && updatedInspect.Container.ID != oldID && updatedInspect.Container.Config != nil {
+			m := lib.ExtractComposeMetadata(updatedInspect.Container.Config.Labels)
+			if m != nil && m.Project == project && m.Service == service {
+				gotNum := strings.TrimSpace(updatedInspect.Container.Config.Labels["com.docker.compose.container-number"])
+				if containerNumber == "" || gotNum == "" || gotNum == containerNumber {
+					return shortID(updatedInspect.Container.ID)
+				}
 			}
 		}
 	}
-	// Fallback when ContainerList is mocked or returns no list: inspect oldName ONLY if ID changed and Compose labels match.
-	if updatedInspect, inspectErr := dc.client.ContainerInspect(ctx, oldName, client.ContainerInspectOptions{}); inspectErr == nil &&
-		updatedInspect.Container.ID != "" && updatedInspect.Container.ID != oldID && updatedInspect.Container.Config != nil {
-		m := lib.ExtractComposeMetadata(updatedInspect.Container.Config.Labels)
-		if m != nil && m.Project == project && m.Service == service {
-			return shortID(updatedInspect.Container.ID)
+
+	listRes, err := dc.client.ContainerList(ctx, client.ContainerListOptions{All: true})
+	if err != nil {
+		return ""
+	}
+
+	var exactNumMatches []string
+	var serviceMatches []string
+	for _, item := range listRes.Items {
+		if item.ID == "" || item.ID == oldID {
+			continue
 		}
+		m := lib.ExtractComposeMetadata(item.Labels)
+		if m == nil || m.Project != project || m.Service != service {
+			continue
+		}
+		serviceMatches = append(serviceMatches, shortID(item.ID))
+		if containerNumber != "" && strings.TrimSpace(item.Labels["com.docker.compose.container-number"]) == containerNumber {
+			exactNumMatches = append(exactNumMatches, shortID(item.ID))
+		}
+	}
+
+	if len(exactNumMatches) == 1 {
+		return exactNumMatches[0]
+	}
+	if containerNumber == "" && len(serviceMatches) == 1 {
+		return serviceMatches[0]
 	}
 	return ""
 }

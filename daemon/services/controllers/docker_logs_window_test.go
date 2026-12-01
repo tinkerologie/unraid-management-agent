@@ -154,6 +154,20 @@ func TestContainerLogsWindowReadCapPreservesCursorAndExcludesPartialLine(t *test
 	if res.LineCount != 1 || res.Logs != "needle match\n" {
 		t.Fatalf("partial clipped line should be excluded, got %+v", res)
 	}
+
+	// Page 2 with full buffer continues smoothly to the complete 3rd line without duplicates.
+	dc.logWindowMaxBytes = 0
+	page2, err := dc.ContainerLogsWindow(context.Background(), "logger", ContainerLogsWindowOptions{
+		Contains: "needle",
+		Cursor:   res.NextCursor,
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("page2 failed: %v", err)
+	}
+	if page2.Truncated || page2.NextCursor != "" || page2.LineCount != 1 || page2.Logs != "incomplete-needle-line\n" {
+		t.Fatalf("unexpected page2 after read cap: %+v", page2)
+	}
 }
 
 func TestContainerLogsWindowCancelledContext(t *testing.T) {

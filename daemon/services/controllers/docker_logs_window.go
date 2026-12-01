@@ -231,6 +231,7 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 	lines := parseWindowLines(decoded)
 	selected := make([]parsedWindowLogLine, 0, min(defaultWindowLogLimit, len(lines)))
 	hasMore := false
+	pastUntil := false
 	skippedAtCursorTS := 0
 
 	var lastCompleteTS time.Time
@@ -245,7 +246,8 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 			continue
 		}
 		if !untilTime.IsZero() && line.ts.After(untilTime) {
-			continue
+			pastUntil = true
+			break
 		}
 		if opts.Contains != "" && !strings.Contains(line.msg, opts.Contains) {
 			continue
@@ -279,6 +281,7 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		out.WriteByte('\n')
 	}
 
+	capTruncated := readCapHit && !hasMore && !pastUntil
 	var nextCursor string
 	switch {
 	case hasMore && len(selected) > 0:
@@ -299,7 +302,13 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		if err != nil {
 			return nil, err
 		}
-	case readCapHit && !lastCompleteTS.IsZero():
+	case capTruncated:
+		if lastCompleteTS.IsZero() {
+			return nil, fmt.Errorf("log stream for container %s exceeded %d bytes without a complete timestamped record", containerRef, readCap)
+		}
+		if !cursorTS.IsZero() && lastCompleteTS.Equal(cursorTS) && matchedAtLastTS < cursorSkip {
+			matchedAtLastTS = cursorSkip
+		}
 		// Preserve a deterministic resume cursor even when fewer than limit+1 matches
 		// were found before the stream read cap so subsequent pages remain reachable.
 		nextCursor, err = encodeLogCursor(lastCompleteTS, matchedAtLastTS)
@@ -308,7 +317,7 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		}
 	}
 
-	logger.Debug("Retrieved %d windowed log lines for container %s (hasMore=%v, readCapHit=%v)", len(selected), containerRef, hasMore, readCapHit)
+	logger.Debug("Retrieved %d windowed log lines for container %s (hasMore=%v, capTruncated=%v)", len(selected), containerRef, hasMore, capTruncated)
 
 	return &dto.ContainerLogs{
 		ContainerID:   shortID(containerInfo.ID),
@@ -319,7 +328,7 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		Until:         opts.Until,
 		Contains:      opts.Contains,
 		NextCursor:    nextCursor,
-		Truncated:     hasMore || readCapHit,
+		Truncated:     hasMore || capTruncated,
 		Timestamp:     time.Now(),
 	}, nil
 }
