@@ -171,11 +171,11 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		}, nil
 	}
 
-	// Pass an inclusive daemon Since bound (backing off 1s for cursorTS so daemons
-	// that truncate Since to whole seconds never drop sub-second siblings).
+	// Advance daemon Since bound to the cursor timestamp when present so already-read
+	// earlier seconds do not consume the bounded read buffer.
 	dockerSince := opts.Since
 	if !cursorTS.IsZero() {
-		queryLower := cursorTS.Add(-1 * time.Second)
+		queryLower := cursorTS
 		if !sinceTime.IsZero() && sinceTime.After(queryLower) {
 			queryLower = sinceTime
 		}
@@ -303,14 +303,14 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 			return nil, err
 		}
 	case capTruncated:
-		if lastCompleteTS.IsZero() {
-			return nil, fmt.Errorf("log stream for container %s exceeded %d bytes without a complete timestamped record", containerRef, readCap)
-		}
 		if !cursorTS.IsZero() && lastCompleteTS.Equal(cursorTS) && matchedAtLastTS < cursorSkip {
 			matchedAtLastTS = cursorSkip
 		}
-		// Preserve a deterministic resume cursor even when fewer than limit+1 matches
-		// were found before the stream read cap so subsequent pages remain reachable.
+		if !cursorStrictlyAdvances(cursorTS, cursorSkip, lastCompleteTS, matchedAtLastTS) {
+			return nil, fmt.Errorf("log window for container %s exceeded %d bytes before advancing past cursor", containerRef, readCap)
+		}
+		// Preserve a deterministic, strictly advancing resume cursor even when fewer
+		// than limit+1 matches were found before the stream read cap.
 		nextCursor, err = encodeLogCursor(lastCompleteTS, matchedAtLastTS)
 		if err != nil {
 			return nil, err
@@ -338,6 +338,22 @@ func (dc *DockerController) windowReadCap() int64 {
 		return dc.logWindowMaxBytes
 	}
 	return maxWindowReadBytes
+}
+
+func cursorStrictlyAdvances(prevTS time.Time, prevSkip int, nextTS time.Time, nextSkip int) bool {
+	if nextTS.IsZero() {
+		return false
+	}
+	if prevTS.IsZero() {
+		return true
+	}
+	if nextTS.After(prevTS) {
+		return true
+	}
+	if nextTS.Equal(prevTS) {
+		return nextSkip > prevSkip
+	}
+	return false
 }
 
 func parseWindowLines(decoded string) []parsedWindowLogLine {

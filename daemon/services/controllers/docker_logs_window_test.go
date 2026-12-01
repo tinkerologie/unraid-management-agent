@@ -168,6 +168,24 @@ func TestContainerLogsWindowReadCapPreservesCursorAndExcludesPartialLine(t *test
 	if page2.Truncated || page2.NextCursor != "" || page2.LineCount != 1 || page2.Logs != "incomplete-needle-line\n" {
 		t.Fatalf("unexpected page2 after read cap: %+v", page2)
 	}
+
+	// Non-advancing read cap at same timestamp must fail rather than returning the same cursor forever.
+	dc.logWindowMaxBytes = int64(len("2026-05-01T10:00:01Z needle only\n"))
+	engine.rawPayload = []byte("2026-05-01T10:00:01Z needle only\n2026-05-01T10:00:01Z trailing-overflow\n")
+	p1Stall, err := dc.ContainerLogsWindow(context.Background(), "logger", ContainerLogsWindowOptions{
+		Contains: "needle",
+		Limit:    10,
+	})
+	if err != nil || p1Stall.NextCursor == "" {
+		t.Fatalf("expected initial capped cursor, got %+v err=%v", p1Stall, err)
+	}
+	if _, err := dc.ContainerLogsWindow(context.Background(), "logger", ContainerLogsWindowOptions{
+		Contains: "needle",
+		Cursor:   p1Stall.NextCursor,
+		Limit:    10,
+	}); err == nil || !strings.Contains(err.Error(), "before advancing past cursor") {
+		t.Fatalf("expected non-advancing cursor error, got %v", err)
+	}
 }
 
 func TestContainerLogsWindowCancelledContext(t *testing.T) {
