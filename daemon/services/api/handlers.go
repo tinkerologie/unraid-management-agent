@@ -2,6 +2,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1599,32 +1600,83 @@ func (s *Server) handleUserScripts(w http.ResponseWriter, _ *http.Request) {
 // handleUserScriptExecute godoc
 //
 //	@Summary		Execute user script
-//	@Description	Run a user script by name
+//	@Description	Run a user script by name with optional execution mode and positional arguments passed directly via argv without shell interpolation
 //	@Tags			User Scripts
 //	@Accept			json
 //	@Produce		json
 //	@Param			name	path		string							true	"Script name"
-//	@Param			options	body		dto.UserScriptExecuteRequest	false	"Execution options"
+//	@Param			options	body		dto.UserScriptExecuteRequest	false	"Execution options and optional positional args"
 //	@Success		200		{object}	dto.UserScriptExecuteResponse	"Execution result"
+//	@Failure		400		{object}	dto.UserScriptExecuteResponse	"Invalid script name, malformed body, unknown fields, or invalid args"
 //	@Failure		500		{object}	dto.UserScriptExecuteResponse	"Failed to execute"
 //	@Router			/user-scripts/{name}/execute [post]
 func (s *Server) handleUserScriptExecute(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	scriptName := vars["name"]
 
-	// Parse request body for execution options
-	var req dto.UserScriptExecuteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		// Use defaults if no body provided
-		req.Background = true
-		req.Wait = false
+	if err := lib.ValidateUserScriptName(scriptName); err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+			Success:    false,
+			ScriptName: scriptName,
+			Error:      err.Error(),
+		})
+		return
 	}
 
-	// Execute the script
-	response, err := controllers.ExecuteUserScript(scriptName, req.Background, req.Wait)
+	req := dto.UserScriptExecuteRequest{
+		Background: true,
+		Wait:       false,
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+			Success:    false,
+			ScriptName: scriptName,
+			Error:      fmt.Sprintf("Failed to read request body: %v", err),
+		})
+		return
+	}
+	if len(bytes.TrimSpace(rawBody)) > 0 {
+		req = dto.UserScriptExecuteRequest{}
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+				Success:    false,
+				ScriptName: scriptName,
+				Error:      fmt.Sprintf("Invalid request body: %v", err),
+			})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+				Success:    false,
+				ScriptName: scriptName,
+				Error:      "Invalid request body: unexpected trailing data",
+			})
+			return
+		}
+	}
+
+	if err := lib.ValidateUserScriptArgs(req.Args); err != nil {
+		respondJSON(w, http.StatusBadRequest, dto.UserScriptExecuteResponse{
+			Success:    false,
+			ScriptName: scriptName,
+			Error:      err.Error(),
+		})
+		return
+	}
+
+	response, err := controllers.ExecuteUserScriptWithArgs(r.Context(), scriptName, req.Background, req.Wait, req.Args)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, controllers.ErrInvalidUserScriptTarget) {
+			status = http.StatusBadRequest
+		}
 		logger.Error("API: Failed to execute user script %s: %v", scriptName, err)
-		respondJSON(w, http.StatusInternalServerError, response)
+		respondJSON(w, status, response)
 		return
 	}
 

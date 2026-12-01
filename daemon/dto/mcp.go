@@ -112,10 +112,16 @@ type MCPZFSPoolArgs struct {
 	PoolName string `json:"pool_name,omitempty" jsonschema:"The name of a specific ZFS pool"`
 }
 
+// MCPUserScriptGetArgs represents arguments for reading a user script's contents and metadata.
+type MCPUserScriptGetArgs struct {
+	ScriptName string `json:"script_name" jsonschema:"required,The name of the user script to inspect"`
+}
+
 // MCPUserScriptArgs represents arguments for user script execution.
 type MCPUserScriptArgs struct {
-	ScriptName string `json:"script_name" jsonschema:"The name of the user script to execute"`
-	Confirm    bool   `json:"confirm" jsonschema:"Must be set to true to confirm script execution"`
+	ScriptName string   `json:"script_name" jsonschema:"The name of the user script to execute"`
+	Args       []string `json:"args,omitempty" jsonschema:"Optional ordered positional arguments ($1, $2, ...) passed verbatim without shell interpolation"`
+	Confirm    bool     `json:"confirm" jsonschema:"Must be set to true to confirm script execution"`
 }
 
 // MCPCollectorArgs represents arguments for collector-related tools.

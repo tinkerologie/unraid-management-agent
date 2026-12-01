@@ -5485,7 +5485,7 @@ const docTemplate = `{
         },
         "/user-scripts/{name}/execute": {
             "post": {
-                "description": "Run a user script by name",
+                "description": "Run a user script by name with optional execution mode and positional arguments passed directly via argv without shell interpolation",
                 "consumes": [
                     "application/json"
                 ],
@@ -5505,7 +5505,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Execution options",
+                        "description": "Execution options and optional positional args",
                         "name": "options",
                         "in": "body",
                         "schema": {
@@ -5516,6 +5516,12 @@ const docTemplate = `{
                 "responses": {
                     "200": {
                         "description": "Execution result",
+                        "schema": {
+                            "$ref": "#/definitions/dto.UserScriptExecuteResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid script name, malformed body, unknown fields, or invalid args",
                         "schema": {
                             "$ref": "#/definitions/dto.UserScriptExecuteResponse"
                         }
@@ -13962,6 +13968,12 @@ const docTemplate = `{
         "dto.UserScriptExecuteRequest": {
             "type": "object",
             "properties": {
+                "args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "background": {
                     "type": "boolean"
                 },
@@ -13973,8 +13985,17 @@ const docTemplate = `{
         "dto.UserScriptExecuteResponse": {
             "type": "object",
             "properties": {
+                "args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "error": {
                     "type": "string"
+                },
+                "exit_code": {
+                    "type": "integer"
                 },
                 "message": {
                     "type": "string"
@@ -13984,6 +14005,9 @@ const docTemplate = `{
                 },
                 "pid": {
                     "type": "integer"
+                },
+                "script_name": {
+                    "type": "string"
                 },
                 "success": {
                     "type": "boolean"

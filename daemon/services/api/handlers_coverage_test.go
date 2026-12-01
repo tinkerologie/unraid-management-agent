@@ -654,13 +654,12 @@ func TestHandleUserScriptExecute_InvalidJSON(t *testing.T) {
 	rr := httptest.NewRecorder()
 	server.router.ServeHTTP(rr, req)
 
-	// Invalid JSON falls back to defaults (background=true, wait=false),
-	// then script execution will fail on non-Unraid
-	if rr.Code != http.StatusOK && rr.Code != http.StatusInternalServerError {
-		t.Errorf("unexpected status code: got %d", rr.Code)
+	// Fail-closed JSON decoding rejects malformed bodies with 400 Bad Request.
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("unexpected status code: got %d, want %d", rr.Code, http.StatusBadRequest)
 	}
 
-	t.Logf("User script execute (invalid JSON) status=%d — uses defaults", rr.Code)
+	t.Logf("User script execute (invalid JSON) status=%d", rr.Code)
 }
 
 func TestHandleUserScriptExecute_WrongMethod(t *testing.T) {

@@ -358,10 +358,11 @@ listed and report that no data is available.
 
 ### Parity & User Scripts Tools
 
-| Tool                 | Description                                          |
-| -------------------- | ---------------------------------------------------- |
-| `get_parity_history` | Parity check history with dates, durations, errors   |
-| `list_user_scripts`  | List available user scripts from User Scripts plugin |
+| Tool                 | Description                                                                                                               |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `get_parity_history` | Parity check history with dates, durations, errors                                                                        |
+| `list_user_scripts`  | List available user scripts from User Scripts plugin                                                                      |
+| `get_user_script`    | Inspect a user script's raw body (bounded), byte size, SHA-256 hash, executable flag, and last-modified/last-run metadata |
 
 ### OS & Mover Tools
 
@@ -456,31 +457,31 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Control Tools (Require Confirmation)
 
-| Tool                        | Description                                                                            | Actions                                                    |
-| --------------------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `container_action`          | Docker container control                                                               | start, stop, restart, pause, unpause                       |
-| `update_container`          | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)    | Requires `confirm: true` (unless `dry_run: true`)          |
-| `docker_compose_recreate`   | Recreate a Compose-managed container from its label-derived Compose definition         | Requires `confirm: true`                                   |
-| `attach_container_network`  | Attach an existing container to an existing Docker network with optional `gw_priority` | Requires `confirm: true`                                   |
-| `update_all_containers`     | Update all containers with available updates                                           | Requires `confirm: true`                                   |
-| `vm_action`                 | Virtual machine control                                                                | start, stop, restart, pause, resume, hibernate, force-stop |
-| `create_vm_snapshot`        | Create a snapshot of a VM                                                              | Requires `confirm: true`                                   |
-| `delete_vm_snapshot`        | Delete a VM snapshot                                                                   | Requires `confirm: true`                                   |
-| `restore_vm_snapshot`       | Restore a VM snapshot                                                                  | Requires `confirm: true`                                   |
-| `clone_vm`                  | Clone a VM to a new name                                                               | Requires `confirm: true`                                   |
-| `array_action`              | Array control (**use with caution**)                                                   | start, stop                                                |
-| `parity_check_action`       | Start parity check                                                                     | correcting or non-correcting                               |
-| `parity_check_stop`         | Stop a running parity check                                                            | -                                                          |
-| `parity_check_pause`        | Pause a running parity check                                                           | -                                                          |
-| `parity_check_resume`       | Resume a paused parity check                                                           | -                                                          |
-| `disk_spin_down`            | Spin down a specific disk                                                              | -                                                          |
-| `disk_spin_up`              | Spin up a specific disk                                                                | -                                                          |
-| `service_action`            | Start, stop, or restart a system service                                               | start, stop, restart — requires `confirm: true`            |
-| `execute_user_script`       | Execute a user script (**requires confirmation**)                                      | -                                                          |
-| `collector_action`          | Enable or disable a data collector                                                     | enable, disable                                            |
-| `update_collector_interval` | Update a collector's polling interval                                                  | -                                                          |
-| `system_reboot`             | Reboot the server (**requires confirmation**)                                          | -                                                          |
-| `system_shutdown`           | Shutdown the server (**requires confirmation**)                                        | -                                                          |
+| Tool                        | Description                                                                               | Actions                                                    |
+| --------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `container_action`          | Docker container control                                                                  | start, stop, restart, pause, unpause                       |
+| `update_container`          | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)       | Requires `confirm: true` (unless `dry_run: true`)          |
+| `docker_compose_recreate`   | Recreate a Compose-managed container from its label-derived Compose definition            | Requires `confirm: true`                                   |
+| `attach_container_network`  | Attach an existing container to an existing Docker network with optional `gw_priority`    | Requires `confirm: true`                                   |
+| `update_all_containers`     | Update all containers with available updates                                              | Requires `confirm: true`                                   |
+| `vm_action`                 | Virtual machine control                                                                   | start, stop, restart, pause, resume, hibernate, force-stop |
+| `create_vm_snapshot`        | Create a snapshot of a VM                                                                 | Requires `confirm: true`                                   |
+| `delete_vm_snapshot`        | Delete a VM snapshot                                                                      | Requires `confirm: true`                                   |
+| `restore_vm_snapshot`       | Restore a VM snapshot                                                                     | Requires `confirm: true`                                   |
+| `clone_vm`                  | Clone a VM to a new name                                                                  | Requires `confirm: true`                                   |
+| `array_action`              | Array control (**use with caution**)                                                      | start, stop                                                |
+| `parity_check_action`       | Start parity check                                                                        | correcting or non-correcting                               |
+| `parity_check_stop`         | Stop a running parity check                                                               | -                                                          |
+| `parity_check_pause`        | Pause a running parity check                                                              | -                                                          |
+| `parity_check_resume`       | Resume a paused parity check                                                              | -                                                          |
+| `disk_spin_down`            | Spin down a specific disk                                                                 | -                                                          |
+| `disk_spin_up`              | Spin up a specific disk                                                                   | -                                                          |
+| `service_action`            | Start, stop, or restart a system service                                                  | start, stop, restart — requires `confirm: true`            |
+| `execute_user_script`       | Execute a user script with optional ordered positional `args` (**requires confirmation**) | -                                                          |
+| `collector_action`          | Enable or disable a data collector                                                        | enable, disable                                            |
+| `update_collector_interval` | Update a collector's polling interval                                                     | -                                                          |
+| `system_reboot`             | Reboot the server (**requires confirmation**)                                             | -                                                          |
+| `system_shutdown`           | Shutdown the server (**requires confirmation**)                                           | -                                                          |
 
 > **⚠️ Warning:** Destructive actions (array stop, reboot, shutdown, user scripts) require `confirm: true`.
 
@@ -541,7 +542,7 @@ get_container_logs, get_container_size, list_docker_networks,
 list_vms, get_vm_info, search_vms, get_vm_settings, list_vm_snapshots,
 check_plugin_updates, get_service_status, list_services, list_processes,
 get_notifications, get_notifications_overview, list_log_files, get_log_content,
-get_syslog, get_docker_log, get_parity_history, list_user_scripts,
+get_syslog, get_docker_log, get_parity_history, list_user_scripts, get_user_script,
 list_collectors, get_collector_status, get_system_settings,
 get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
