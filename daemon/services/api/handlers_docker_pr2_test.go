@@ -19,7 +19,7 @@ type pr2FakeDynamic struct {
 	onRefresh func(string)
 }
 
-func (f *pr2FakeDynamic) Dynamic() bool               { return true }
+func (f *pr2FakeDynamic) Dynamic() bool             { return true }
 func (f *pr2FakeDynamic) Demand() *scheduler.Demand { return nil }
 func (f *pr2FakeDynamic) RequestRefresh(name string) (<-chan error, bool) {
 	if f.onRefresh != nil {

@@ -215,7 +215,7 @@ func (dc *DockerController) ContainerLogsWindow(containerRef string, opts Contai
 	}
 
 	lines := parseWindowLines(decoded)
-	selected := make([]parsedWindowLogLine, 0, min(limit, len(lines)))
+	selected := make([]parsedWindowLogLine, 0, min(defaultWindowLogLimit, len(lines)))
 	hasMore := false
 	skippedAtCursorTS := 0
 

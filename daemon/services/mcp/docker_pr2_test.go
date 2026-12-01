@@ -124,7 +124,7 @@ func TestMCPContainerConfigLogsWindowAndWriteTools(t *testing.T) {
 	cs, cleanup := connectClientToServer(t, server)
 	defer cleanup()
 
-	// get_container_config redacted by default vs include_secrets=true
+	// get_container_config redacted by default vs include_secrets=true // pragma: allowlist secret
 	_, redactedText := callToolJSON(t, cs, "get_container_config", map[string]any{"container_id": "plex"})
 	var cfg dto.ContainerConfigInfo
 	if err := json.Unmarshal([]byte(redactedText), &cfg); err != nil {
@@ -138,7 +138,7 @@ func TestMCPContainerConfigLogsWindowAndWriteTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.EnvRedacted || cfg.Env[1].Value == nil || *cfg.Env[1].Value != "secret-abc" {
-		t.Fatalf("expected raw secret when include_secrets=true: %+v", cfg.Env)
+		t.Fatalf("expected raw secret when include_secrets=true: %+v", cfg.Env) // pragma: allowlist secret
 	}
 
 	// get_container_logs window mode

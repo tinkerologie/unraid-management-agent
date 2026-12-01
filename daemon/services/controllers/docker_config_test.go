@@ -63,13 +63,13 @@ func TestParseContainerEnv(t *testing.T) {
 
 	rawOut := ParseContainerEnv(raw, true)
 	if rawOut[4].Redacted || rawOut[4].Value == nil || *rawOut[4].Value != "super-secret-value" {
-		t.Fatalf("expected raw secret when includeSecrets=true, got %+v", rawOut[4])
+		t.Fatalf("expected raw secret when includeSecrets=true, got %+v", rawOut[4]) // pragma: allowlist secret
 	}
 }
 
 func TestDockerControllerContainerConfig(t *testing.T) {
 	inspected := container.InspectResponse{
-		ID:    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+		ID:    "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", // pragma: allowlist secret
 		Name:  "/plex",
 		State: &container.State{Status: "exited"}, // Stopped containers must inspect cleanly too
 		Config: &container.Config{
@@ -152,10 +152,10 @@ func TestDockerControllerContainerConfig(t *testing.T) {
 
 	rawCfg, err := dc.ContainerConfig(context.Background(), "plex", true)
 	if err != nil {
-		t.Fatalf("ContainerConfig(includeSecrets=true) failed: %v", err)
+		t.Fatalf("ContainerConfig(includeSecrets=true) failed: %v", err) // pragma: allowlist secret
 	}
 	if rawCfg.EnvRedacted || rawCfg.Env[1].Redacted || *rawCfg.Env[1].Value != "secret123" {
-		t.Fatalf("expected unredacted secret when includeSecrets=true: %+v", rawCfg.Env[1])
+		t.Fatalf("expected unredacted secret when includeSecrets=true: %+v", rawCfg.Env[1]) // pragma: allowlist secret
 	}
 
 	engine.notFound = true

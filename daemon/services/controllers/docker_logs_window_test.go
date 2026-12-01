@@ -40,7 +40,7 @@ func (e *fakeLogsEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(container.InspectResponse{
-			ID:     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+			ID:     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", // pragma: allowlist secret
 			Name:   "/logger",
 			Config: &container.Config{Tty: e.tty},
 		})
