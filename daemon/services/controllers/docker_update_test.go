@@ -608,6 +608,53 @@ func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
 		}
 	})
 
+	t.Run("pull=false and recreate=true resolves moved local tag before stopping", func(t *testing.T) {
+		var mu sync.Mutex
+		inspectedID := "sha256:local-moved"
+		creates := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json" || path == "/containers/"+updateOriginalID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":"fixture:latest"},"State":{"Running":true},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID)
+			case path == "/images/sha256:old/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, digestSame)
+			case path == "/images/fixture:latest/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Os":"linux","Architecture":"amd64","RepoDigests":["fixture@%s"]}`, inspectedID, digestNew)
+			case path == "/containers/"+updateOriginalID+"/stop" || path == "/containers/"+updateOriginalID+"/rename" || path == "/containers/"+updateReplacementID+"/start":
+				// ok
+			case path == "/containers/create":
+				creates++
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"Id":%q}`, updateReplacementID)
+			case path == "/containers/"+updateReplacementID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Image":%q}`, updateReplacementID, inspectedID)
+			case r.Method == http.MethodDelete && path == "/containers/"+updateOriginalID:
+				// ok
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:     false,
+			Recreate: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Pulled || !res.Recreated || !res.Updated || res.TargetImageID != "sha256:local-moved" || creates != 1 {
+			t.Fatalf("unexpected moved-tag recreate result=%+v creates=%d", res, creates)
+		}
+	})
+
 	t.Run("dry_run=true inspects registry without pulling or recreating", func(t *testing.T) {
 		srv, pulls, creates := newEngine(digestNew, "sha256:old")
 		defer srv.Close()
@@ -623,7 +670,7 @@ func TestUpdateContainerOptionsPullRecreateAndDryRun(t *testing.T) {
 		if !res.DryRun || res.Pulled || res.Recreated || *pulls != 0 || *creates != 0 {
 			t.Fatalf("dry run mutated state: res=%+v pulls=%d creates=%d", res, *pulls, *creates)
 		}
-		if res.ImageChanged == nil || !*res.ImageChanged || res.Decision != "would_recreate" {
+		if res.ImageChanged != nil || res.Decision != "would_pull" {
 			t.Fatalf("unexpected dry_run decision: %+v", res)
 		}
 	})
@@ -1002,6 +1049,56 @@ func TestUpdateContainerExpectedDigestVerification(t *testing.T) {
 		}
 	})
 
+	t.Run("skips ImageTag when Config.Image already names a digest", func(t *testing.T) {
+		tagCalled := false
+		pinnedRef := "ghcr.io/org/app@" + expectedDigest
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+			switch {
+			case path == "/_ping":
+				w.Header().Set("API-Version", "1.56")
+			case path == "/containers/fixture/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/fixture","Image":"sha256:old","Config":{"Image":%q},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, updateOriginalID, pinnedRef)
+			case path == "/images/sha256:old/json":
+				_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":[]}`)
+			case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+				_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, expectedDigest)
+			case path == "/images/create":
+				_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+			case path == "/images/"+pinnedRef+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":"sha256:verified-new","Os":"linux","Architecture":"amd64","RepoDigests":[%q]}`, pinnedRef)
+			case strings.HasSuffix(path, "/tag"):
+				tagCalled = true
+				w.WriteHeader(http.StatusBadRequest)
+			case path == "/containers/"+updateOriginalID+"/rename":
+				// ok
+			case path == "/containers/create":
+				w.WriteHeader(http.StatusCreated)
+				_, _ = fmt.Fprintf(w, `{"Id":%q}`, updateReplacementID)
+			case path == "/containers/"+updateReplacementID+"/json":
+				_, _ = fmt.Fprintf(w, `{"Id":%q,"Image":"sha256:verified-new"}`, updateReplacementID)
+			case r.Method == http.MethodDelete && path == "/containers/"+updateOriginalID:
+				// ok
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		res, err := NewDockerController().UpdateContainerWithOptions(context.Background(), "fixture", DockerUpdateOptions{
+			Pull:           true,
+			ExpectedDigest: expectedDigest,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error with digest-pinned Config.Image: %v", err)
+		}
+		if tagCalled || !res.Updated || !res.Recreated {
+			t.Fatalf("unexpected result tagCalled=%v res=%+v", tagCalled, res)
+		}
+	})
+
 	t.Run("expected_digest verifies pulled repo digest, platform, tag, and init errors", func(t *testing.T) {
 		// Invalid DOCKER_HOST exercises initClient failure path.
 		t.Setenv("DOCKER_HOST", "://bad-host")
@@ -1175,6 +1272,17 @@ func TestPortConflictsWithFakeEngine(t *testing.T) {
 	// Second run exercises suppressed duplicate warning path cleanly.
 	if _, err := NewDockerController().PortConflicts(); err != nil {
 		t.Fatalf("second PortConflicts failed: %v", err)
+	}
+	// Verify vanished container entries are pruned from warning map.
+	_ = shouldWarnPortConflictInspect("vanished999999", "gone", time.Now())
+	if _, err := NewDockerController().PortConflicts(); err != nil {
+		t.Fatalf("third PortConflicts failed: %v", err)
+	}
+	portConflictWarnMu.Lock()
+	_, stillPresent := portConflictWarnStates["vanished999999"]
+	portConflictWarnMu.Unlock()
+	if stillPresent {
+		t.Fatal("expected vanished container ID to be pruned from portConflictWarnStates")
 	}
 	clearPortConflictInspectWarn("bad111111111")
 }

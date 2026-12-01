@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -354,5 +355,118 @@ func TestHandleDockerUpdateSuccessTriggersRefresh(t *testing.T) {
 	}
 	if refreshed.Load() == 0 {
 		t.Fatal("expected background refresh trigger after single update")
+	}
+}
+
+func TestHandleDockerUpdateClearsWriteDeadline(t *testing.T) {
+	const oldDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	const newDigest = "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+
+	var mu sync.Mutex
+	pulled := false
+	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/json":
+			_, _ = fmt.Fprint(w, `[{"Id":"aaaaaaaaaaaa0001","Names":["/slowapp"],"Image":"nginx:latest"}]`)
+		case path == "/containers/slowapp/json" || path == "/containers/aaaaaaaaaaaa0001/json" || path == "/containers/aaaaaaaaaaaa/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0001","Name":"/slowapp","Image":"sha256:old","Config":{"Image":"nginx:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:old/json":
+			_, _ = fmt.Fprintf(w, `{"Id":"sha256:old","RepoDigests":["nginx@%s"]}`, oldDigest)
+		case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
+			_, _ = fmt.Fprintf(w, `{"Descriptor":{"digest":%q}}`, newDigest)
+		case path == "/images/create":
+			// Deliberately exceed the HTTP server's 80ms WriteTimeout before responding.
+			time.Sleep(200 * time.Millisecond)
+			mu.Lock()
+			pulled = true
+			mu.Unlock()
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case path == "/images/nginx:latest/json":
+			mu.Lock()
+			imgID := "sha256:old"
+			if pulled {
+				imgID = "sha256:new"
+			}
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"Id":%q,"RepoDigests":["nginx@%s"]}`, imgID, newDigest)
+		case path == "/containers/aaaaaaaaaaaa0001/rename" || path == "/containers/aaaaaaaaaaaa0001/update":
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0002"}`)
+		case r.Method == http.MethodDelete && path == "/containers/aaaaaaaaaaaa0001":
+			// ok
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dockerSrv.Close()
+	t.Setenv("DOCKER_HOST", dockerSrv.URL)
+
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	s := NewServer(ctx)
+	defer s.Stop()
+	var refreshed atomic.Int32
+	s.dockerUpdatesRefreshFn = func(context.Context) (*dto.ContainerUpdatesResult, error) {
+		refreshed.Add(1)
+		return &dto.ContainerUpdatesResult{TotalCount: 1, Timestamp: time.Now()}, nil
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{
+		Handler:      s.router,
+		ReadTimeout:  80 * time.Millisecond,
+		WriteTimeout: 80 * time.Millisecond,
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	baseURL := "http://" + ln.Addr().String()
+
+	// Single update exceeding 80ms WriteTimeout must still return HTTP 200
+	resp1, err := client.Post(baseURL+"/api/v1/docker/slowapp/update", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /docker/slowapp/update failed: %v", err)
+	}
+	defer func() { _ = resp1.Body.Close() }()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("single update status = %d, want 200", resp1.StatusCode)
+	}
+	var singleRes dto.ContainerUpdateResult
+	if err := json.NewDecoder(resp1.Body).Decode(&singleRes); err != nil {
+		t.Fatalf("failed to decode single update response: %v", err)
+	}
+	if !singleRes.Recreated {
+		t.Fatalf("expected Recreated=true, got %+v", singleRes)
+	}
+
+	// Bulk update exceeding 80ms WriteTimeout must still return HTTP 200
+	resp2, err := client.Post(baseURL+"/api/v1/docker/update-all", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /docker/update-all failed: %v", err)
+	}
+	defer func() { _ = resp2.Body.Close() }()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("bulk update status = %d, want 200", resp2.StatusCode)
+	}
+	var bulkRes dto.ContainerBulkUpdateResult
+	if err := json.NewDecoder(resp2.Body).Decode(&bulkRes); err != nil {
+		t.Fatalf("failed to decode bulk update response: %v", err)
+	}
+	if bulkRes.Succeeded != 1 {
+		t.Fatalf("expected Succeeded=1, got %+v", bulkRes)
 	}
 }

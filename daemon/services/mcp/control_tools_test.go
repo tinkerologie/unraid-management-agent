@@ -6,7 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/api"
 )
 
 // Tests for MCP control tools and new monitoring tools that are at low coverage.
@@ -788,19 +792,37 @@ func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
 		}
 	}
 
-	// Verify dry_run executes without confirm=true against a fake Docker Engine
+	// Verify dry_run executes without confirm=true against a full fake Docker Engine
+	var mu sync.Mutex
+	creates := 0
+	pulls := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
 		switch {
 		case path == "/_ping":
 			w.Header().Set("API-Version", "1.56")
-		case path == "/containers/dryapp/json":
+		case path == "/containers/dryapp/json" || path == "/containers/aaaaaaaaaaaa0009/json":
 			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0009","Name":"/dryapp","Image":"sha256:old","Config":{"Image":"nginx:latest"},"State":{"Running":true},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
-		case path == "/images/sha256:old/json":
+		case path == "/images/sha256:old/json" || path == "/images/nginx:latest/json":
 			_, _ = fmt.Fprint(w, `{"Id":"sha256:old","Os":"linux","Architecture":"amd64","RepoDigests":["nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}`)
 		case strings.HasPrefix(path, "/distribution/") && strings.HasSuffix(path, "/json"):
 			_, _ = fmt.Fprint(w, `{"Descriptor":{"digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}`)
+		case path == "/images/create":
+			pulls++
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case path == "/containers/aaaaaaaaaaaa0009/stop" || path == "/containers/aaaaaaaaaaaa0009/rename" || path == "/containers/bbbbbbbbbbbb0009/start":
+			// ok
+		case path == "/containers/create":
+			creates++
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0009"}`)
+		case path == "/containers/bbbbbbbbbbbb0009/json":
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb0009","Image":"sha256:old"}`)
+		case r.Method == http.MethodDelete && path == "/containers/aaaaaaaaaaaa0009":
+			// ok
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -816,13 +838,14 @@ func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
 		t.Fatalf("dry_run returned error: %s", text)
 	}
 	var parsed struct {
-		DryRun   bool   `json:"dry_run"`
-		Decision string `json:"decision"`
+		DryRun       bool   `json:"dry_run"`
+		Decision     string `json:"decision"`
+		ImageChanged *bool  `json:"image_changed"`
 	}
 	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
 		t.Fatalf("failed to parse dry_run JSON (%v): %s", err, text)
 	}
-	if !parsed.DryRun || parsed.Decision != "would_recreate" {
+	if !parsed.DryRun || parsed.Decision != "would_pull" || parsed.ImageChanged != nil {
 		t.Fatalf("unexpected dry_run output: %+v (%s)", parsed, text)
 	}
 
@@ -836,15 +859,61 @@ func TestToolUpdateContainer_DryRunAndSchemas(t *testing.T) {
 		t.Fatalf("expected skipped result for pull=false recreate=false, got: %s", text2)
 	}
 
-	// Verify pull=false, recreate=true exercises recreate + API server cache refresh path
-	res3, text3 := callToolJSON(t, cs, "update_container", map[string]any{
+	// Verify pull=false, recreate=true actually recreates the container and triggers API cache refresh
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	apiSrv := api.NewServer(ctx)
+	defer apiSrv.Stop()
+	mcpWithAPI := NewServer(ctx, apiSrv)
+	if err := mcpWithAPI.Initialize(); err != nil {
+		t.Fatalf("Initialize MCP with API server failed: %v", err)
+	}
+	csAPI, cleanupAPI := connectClientToServer(t, mcpWithAPI)
+	defer cleanupAPI()
+
+	res3, text3 := callToolJSON(t, csAPI, "update_container", map[string]any{
 		"container_id": "dryapp",
 		"pull":         false,
 		"recreate":     true,
 		"confirm":      true,
 	})
-	if res3 == nil || res3.IsError || text3 == "" {
-		t.Fatalf("expected non-empty result for pull=false recreate=true, got: %s", text3)
+	if res3 == nil || res3.IsError {
+		t.Fatalf("pull=false recreate=true returned error: %s", text3)
+	}
+	var recreateParsed struct {
+		Pulled    bool `json:"pulled"`
+		Recreated bool `json:"recreated"`
+		Updated   bool `json:"updated"`
+	}
+	if err := json.Unmarshal([]byte(text3), &recreateParsed); err != nil {
+		t.Fatalf("failed to decode recreate result (%v): %s", err, text3)
+	}
+	mu.Lock()
+	gotCreates := creates
+	gotPulls := pulls
+	mu.Unlock()
+	if !recreateParsed.Recreated || recreateParsed.Pulled || gotCreates != 1 || gotPulls != 0 {
+		t.Fatalf("unexpected recreate outcome: %+v creates=%d pulls=%d (%s)", recreateParsed, gotCreates, gotPulls, text3)
+	}
+
+	// Verify pull=true with unchanged image still enters API refresh path cleanly when Pulled=true
+	res4, text4 := callToolJSON(t, csAPI, "update_container", map[string]any{
+		"container_id": "dryapp",
+		"pull":         true,
+		"recreate":     false,
+		"confirm":      true,
+	})
+	if res4 == nil || res4.IsError {
+		t.Fatalf("pull=true up-to-date returned error: %s", text4)
+	}
+	var pullParsed struct {
+		Pulled    bool `json:"pulled"`
+		Recreated bool `json:"recreated"`
+	}
+	if err := json.Unmarshal([]byte(text4), &pullParsed); err != nil || !pullParsed.Pulled || pullParsed.Recreated {
+		t.Fatalf("expected pulled=true recreated=false, got err=%v text=%s", err, text4)
 	}
 }
 

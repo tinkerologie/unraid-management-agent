@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -3322,7 +3323,7 @@ func (s *Server) handleDockerUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if result != nil && (result.Recreated || result.Updated) {
+	if result != nil && (result.Recreated || result.Updated || result.Pulled) {
 		s.TriggerDockerUpdatesRefresh()
 	}
 
@@ -3361,7 +3362,7 @@ func (s *Server) handleDockerUpdateAll(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 
-	if result != nil && result.Succeeded > 0 {
+	if result != nil && (result.Succeeded > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool { return r.Pulled })) {
 		s.TriggerDockerUpdatesRefresh()
 	}
 

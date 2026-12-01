@@ -760,18 +760,18 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 	defer release()
 
 	if !opts.Pull {
-		if expectedDigest != "" {
-			if localImageErr != nil || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest) {
-				return nil, &DockerUpdateError{
-					Stage:         "preflight",
-					StatusCode:    http.StatusConflict,
-					PublicMessage: fmt.Sprintf("Local image does not match expected digest %s and pull=false", expectedDigest),
-					Err:           fmt.Errorf("local image %s does not contain expected digest %s", previousImageID, expectedDigest),
+		if !opts.Recreate {
+			if expectedDigest != "" {
+				if localImageErr != nil || !repoDigestsContainDigest(localImage.RepoDigests, expectedDigest) {
+					return nil, &DockerUpdateError{
+						Stage:         "preflight",
+						StatusCode:    http.StatusConflict,
+						PublicMessage: fmt.Sprintf("Local image does not match expected digest %s and pull=false", expectedDigest),
+						Err:           fmt.Errorf("local image %s does not contain expected digest %s", previousImageID, expectedDigest),
+					}
 				}
 			}
-		}
-		unchanged := false
-		if !opts.Recreate {
+			unchanged := false
 			return &dto.ContainerUpdateResult{
 				ContainerID:    shortID(containerInfo.ID),
 				ContainerName:  containerName,
@@ -792,7 +792,39 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 			}, nil
 		}
 
-		replacementID, message, err := dc.recreateDockerContainerWithOptions(ctx, containerInfo, nil, previousImageID)
+		// Resolve the actual local image referenced by Config.Image before stopping
+		// the container so recreate verifies against what Docker will actually create.
+		targetImage, err := dc.client.ImageInspect(ctx, imageName)
+		if err != nil {
+			status := http.StatusInternalServerError
+			msg := "Failed to inspect local target image"
+			if errdefs.IsNotFound(err) {
+				status = http.StatusNotFound
+				msg = fmt.Sprintf("Local image %q not found", imageName)
+			}
+			return nil, &DockerUpdateError{
+				Stage:         "inspect",
+				StatusCode:    status,
+				PublicMessage: msg,
+				Err:           fmt.Errorf("failed to inspect local image %s: %w", imageName, err),
+			}
+		}
+		targetImageID := targetImage.ID
+		targetDigest := extractDigestForImage(targetImage.RepoDigests, imageName)
+		if targetDigest == "" {
+			targetDigest = localDigest
+		}
+		if expectedDigest != "" && !repoDigestsContainDigest(targetImage.RepoDigests, expectedDigest) {
+			return nil, &DockerUpdateError{
+				Stage:         "preflight",
+				StatusCode:    http.StatusConflict,
+				PublicMessage: fmt.Sprintf("Local image does not match expected digest %s and pull=false", expectedDigest),
+				Err:           fmt.Errorf("local image %s does not contain expected digest %s", targetImageID, expectedDigest),
+			}
+		}
+		imageChanged := previousImageID != targetImageID
+
+		replacementID, message, err := dc.recreateDockerContainerWithOptions(ctx, containerInfo, nil, targetImageID)
 		if err != nil {
 			return nil, &DockerUpdateError{
 				Stage:         "recreate",
@@ -801,24 +833,29 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 				Err:           err,
 			}
 		}
+		decision := "recreated"
+		reason := "recreate=true with pull=false"
+		if imageChanged {
+			reason = "recreate=true with pull=false (local tag points to different image ID)"
+		}
 		logger.Info("Successfully recreated container %s without pulling", containerName)
 		return &dto.ContainerUpdateResult{
 			ContainerID:    shortID(replacementID),
 			ContainerName:  containerName,
 			Image:          imageName,
 			PreviousDigest: previousImageID,
-			NewDigest:      previousImageID,
+			NewDigest:      targetImageID,
 			CurrentImageID: previousImageID,
-			TargetImageID:  previousImageID,
-			ResolvedDigest: localDigest,
+			TargetImageID:  targetImageID,
+			ResolvedDigest: targetDigest,
 			ExpectedDigest: expectedDigest,
 			Platform:       platformStr,
 			Pulled:         false,
-			ImageChanged:   &unchanged,
-			Updated:        false,
+			ImageChanged:   &imageChanged,
+			Updated:        imageChanged,
 			Recreated:      true,
-			Decision:       "recreated",
-			Reason:         "recreate=true with pull=false",
+			Decision:       decision,
+			Reason:         reason,
 			Message:        message,
 			Timestamp:      time.Now(),
 		}, nil
@@ -893,15 +930,19 @@ func (dc *DockerController) UpdateContainerWithOptions(parentCtx context.Context
 			}
 		}
 
-		if _, err := dc.client.ImageTag(ctx, client.ImageTagOptions{
-			Source: pulledImage.ID,
-			Target: imageName,
-		}); err != nil {
-			return nil, &DockerUpdateError{
-				Stage:         "tag",
-				StatusCode:    http.StatusInternalServerError,
-				PublicMessage: "Failed to tag verified image",
-				Err:           fmt.Errorf("failed to tag %s as %s: %w", pulledImage.ID, imageName, err),
+		// Docker cannot tag to a digest reference (repo@sha256:...); the immutable
+		// pull above already makes digest-pinned references available locally.
+		if !strings.Contains(imageName, "@") {
+			if _, err := dc.client.ImageTag(ctx, client.ImageTagOptions{
+				Source: pulledImage.ID,
+				Target: imageName,
+			}); err != nil {
+				return nil, &DockerUpdateError{
+					Stage:         "tag",
+					StatusCode:    http.StatusInternalServerError,
+					PublicMessage: "Failed to tag verified image",
+					Err:           fmt.Errorf("failed to tag %s as %s: %w", pulledImage.ID, imageName, err),
+				}
 			}
 		}
 
@@ -1067,9 +1108,17 @@ func (dc *DockerController) dryRunContainerUpdate(
 
 	resolvedDigest := strings.ToLower(distResult.Descriptor.Digest.String())
 	result.ResolvedDigest = resolvedDigest
+	manifestDiffers := false
 	if localDigest != "" && resolvedDigest != "" {
-		changed := !strings.EqualFold(localDigest, resolvedDigest)
-		result.ImageChanged = &changed
+		if strings.EqualFold(localDigest, resolvedDigest) {
+			unchanged := false
+			result.ImageChanged = &unchanged
+		} else {
+			// Manifest digest differs (e.g., another platform in a multi-platform
+			// index changed), but the selected platform's image ID cannot be known
+			// without pulling, so keep ImageChanged nil.
+			manifestDiffers = true
+		}
 	}
 
 	if expectedDigest != "" && resolvedDigest != expectedDigest {
@@ -1086,14 +1135,14 @@ func (dc *DockerController) dryRunContainerUpdate(
 	}
 
 	switch {
-	case result.ImageChanged != nil && *result.ImageChanged:
-		result.Decision = "would_recreate"
-		result.Reason = "newer registry digest available"
-		result.Message = "Dry run: newer image digest detected; pull would recreate container"
 	case opts.Recreate:
 		result.Decision = "would_recreate"
 		result.Reason = "recreate=true"
 		result.Message = "Dry run: container would be recreated"
+	case manifestDiffers:
+		result.Decision = "would_pull"
+		result.Reason = "registry manifest digest differs from local digest; pull required to confirm whether image ID changed"
+		result.Message = "Dry run: newer registry manifest digest detected; pull required to determine if container will be recreated"
 	case result.ImageChanged != nil && !*result.ImageChanged:
 		result.Decision = "would_skip"
 		result.Reason = "image digest unchanged and recreate=false"
@@ -1425,6 +1474,16 @@ func clearPortConflictInspectWarn(id string) {
 	portConflictWarnMu.Unlock()
 }
 
+func prunePortConflictInspectWarns(seen map[string]struct{}, now time.Time) {
+	portConflictWarnMu.Lock()
+	for id, st := range portConflictWarnStates {
+		if _, ok := seen[id]; !ok || now.Sub(st.lastAt) >= portConflictWarnInterval {
+			delete(portConflictWarnStates, id)
+		}
+	}
+	portConflictWarnMu.Unlock()
+}
+
 // PortConflicts returns any host port bound by more than one running container.
 // It lists all containers, inspects each one's HostConfig.PortBindings to build
 // a map of "<hostPort>/<proto>" → container names, and then calls detectPortConflicts.
@@ -1450,8 +1509,10 @@ func (dc *DockerController) PortConflicts() ([]dto.PortConflict, error) {
 
 	// bindings maps "<hostPort>/<proto>" → []containerNames
 	bindings := make(map[string][]string)
+	seen := make(map[string]struct{}, len(listResult.Items))
 
 	for _, c := range listResult.Items {
+		seen[c.ID] = struct{}{}
 		name := shortID(c.ID)
 		if len(c.Names) > 0 {
 			name = strings.TrimPrefix(c.Names[0], "/")
@@ -1488,6 +1549,7 @@ func (dc *DockerController) PortConflicts() ([]dto.PortConflict, error) {
 		}
 	}
 
+	prunePortConflictInspectWarns(seen, time.Now())
 	return detectPortConflicts(bindings), nil
 }
 

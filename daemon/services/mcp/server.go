@@ -23,6 +23,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1957,7 +1958,7 @@ func (s *Server) registerNewControlTools() {
 			msg := controllers.PublicUpdateErrorMessage(err, err.Error())
 			return textResult(fmt.Sprintf("Failed to update container: %s", msg)), nil, nil
 		}
-		if !args.DryRun && result != nil && (result.Recreated || result.Updated) {
+		if !args.DryRun && result != nil && (result.Recreated || result.Updated || result.Pulled) {
 			if apiServer, ok := s.cacheProvider.(*api.Server); ok {
 				apiServer.TriggerDockerUpdatesRefresh()
 			}
@@ -1983,7 +1984,7 @@ func (s *Server) registerNewControlTools() {
 		if err != nil {
 			return textResult(fmt.Sprintf("Failed to update containers: %v", err)), nil, nil
 		}
-		if result != nil && result.Succeeded > 0 {
+		if result != nil && (result.Succeeded > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool { return r.Pulled })) {
 			if apiServer, ok := s.cacheProvider.(*api.Server); ok {
 				apiServer.TriggerDockerUpdatesRefresh()
 			}

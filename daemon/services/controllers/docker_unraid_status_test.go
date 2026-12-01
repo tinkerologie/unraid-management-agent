@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -123,5 +124,67 @@ func TestReconcileUnraidUpdateStatus(t *testing.T) {
 		reconcileUnraidUpdateStatus("localhost:5000/other:1", "sha256:d9")
 		// Nil entry ignored cleanly
 		reconcileUnraidUpdateStatus("nginx", "sha256:d9")
+	})
+
+	t.Run("preserves @digest identity and does not overwrite digest-pinned entries", func(t *testing.T) {
+		dir := t.TempDir()
+		statusPath := filepath.Join(dir, "unraid-update-status.json")
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = statusPath
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		initial := map[string]map[string]any{
+			"repo/app@sha256:old": {
+				"local":  "sha256:old",
+				"remote": "sha256:new",
+				"status": "false",
+			},
+		}
+		raw, _ := json.Marshal(initial)
+		if err := os.WriteFile(statusPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		reconcileUnraidUpdateStatus("repo/app:latest", "sha256:new")
+
+		afterRaw, _ := os.ReadFile(statusPath)
+		var after map[string]map[string]any
+		if err := json.Unmarshal(afterRaw, &after); err != nil {
+			t.Fatal(err)
+		}
+		if after["repo/app@sha256:old"]["status"] != "false" || after["repo/app@sha256:old"]["local"] != "sha256:old" {
+			t.Fatalf("digest-pinned entry was wrongly modified by tag update: %+v", after)
+		}
+	})
+
+	t.Run("concurrent updates do not clobber each other", func(t *testing.T) {
+		dir := t.TempDir()
+		statusPath := filepath.Join(dir, "unraid-update-status.json")
+		orig := unraidUpdateStatusPath
+		unraidUpdateStatusPath = statusPath
+		t.Cleanup(func() { unraidUpdateStatusPath = orig })
+
+		initial := map[string]map[string]any{
+			"ghcr.io/org/a:latest": {"local": "sha256:a0", "remote": "sha256:a1", "status": "false"},
+			"ghcr.io/org/b:latest": {"local": "sha256:b0", "remote": "sha256:b1", "status": "false"},
+		}
+		raw, _ := json.Marshal(initial)
+		if err := os.WriteFile(statusPath, raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		wg.Go(func() { reconcileUnraidUpdateStatus("ghcr.io/org/a:latest", "sha256:a1") })
+		wg.Go(func() { reconcileUnraidUpdateStatus("ghcr.io/org/b:latest", "sha256:b1") })
+		wg.Wait()
+
+		afterRaw, _ := os.ReadFile(statusPath)
+		var after map[string]map[string]any
+		if err := json.Unmarshal(afterRaw, &after); err != nil {
+			t.Fatal(err)
+		}
+		if after["ghcr.io/org/a:latest"]["status"] != "true" || after["ghcr.io/org/b:latest"]["status"] != "true" {
+			t.Fatalf("lost concurrent update: %+v", after)
+		}
 	})
 }

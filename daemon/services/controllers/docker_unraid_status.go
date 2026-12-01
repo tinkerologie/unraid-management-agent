@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
@@ -13,6 +14,8 @@ import (
 // unraidUpdateStatusPath is Unraid Docker Manager's on-disk update status map.
 // Overridable in tests.
 var unraidUpdateStatusPath = "/var/lib/docker/unraid-update-status.json"
+
+var unraidUpdateStatusMu sync.Mutex
 
 // reconcileUnraidUpdateStatus updates the matching existing entry in Unraid's
 // unraid-update-status.json on a best-effort basis after a container pull/recreate,
@@ -22,6 +25,9 @@ func reconcileUnraidUpdateStatus(imageRef, digest string) {
 	if strings.TrimSpace(imageRef) == "" || strings.TrimSpace(digest) == "" {
 		return
 	}
+
+	unraidUpdateStatusMu.Lock()
+	defer unraidUpdateStatusMu.Unlock()
 
 	raw, err := os.ReadFile(unraidUpdateStatusPath)
 	if err != nil {
@@ -96,7 +102,9 @@ func findMatchingUnraidStatusKeys(entries map[string]map[string]any, imageRef st
 
 func normalizeDockerImageRef(imageRef string) string {
 	ref := strings.TrimSpace(imageRef)
+	digest := ""
 	if at := strings.IndexByte(ref, '@'); at != -1 {
+		digest = "@" + strings.ToLower(ref[at+1:])
 		ref = ref[:at]
 	}
 	firstSlash := strings.IndexByte(ref, '/')
@@ -114,6 +122,9 @@ func normalizeDockerImageRef(imageRef string) string {
 	}
 	if registry == "index.docker.io" && !strings.ContainsRune(rest, '/') {
 		rest = "library/" + rest
+	}
+	if digest != "" {
+		return registry + "/" + rest + digest
 	}
 	lastSlash := strings.LastIndexByte(rest, '/')
 	lastColon := strings.LastIndexByte(rest, ':')
