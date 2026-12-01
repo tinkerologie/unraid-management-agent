@@ -10,8 +10,8 @@
     <!ENTITY launch      "Settings/unraid-management-agent">
     <!ENTITY bundle      "&name;-&version;.tgz">
     <!ENTITY bundleURL   "&gitURL;/releases/download/v&version;/&bundle;">
-    <!ENTITY md5         "130c74f8069288a57d7a7156ea48141f"> <!-- pragma: allowlist secret -->
-    <!ENTITY sha256      "a95e1d111d63c7b4b895516bfc66c87faf74ac944b0420f2df2284f24a90bb1d"> <!-- pragma: allowlist secret -->
+    <!ENTITY md5         "61580521ecc6a34714c88af11d48fac4"> <!-- pragma: allowlist secret -->
+    <!ENTITY sha256      "505e92c8b38d572b4bf914b27c27e153439b3cf3f2a2a918d02cc7975613e446"> <!-- pragma: allowlist secret -->
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" icon="server" min="7.2.0" pluginURL="&pluginURL;" support="&supportURL;" project="&gitURL;" readme="&gitURL;#readme">
@@ -21,29 +21,24 @@ Monitor and control your Unraid system via REST API, WebSocket, MCP, Prometheus,
 </DESCRIPTION>
 
 <CHANGES>
-### 2026.11.07
+### 2026.12.01
 
 ### Added
 
-- Resolve the current Docker container ID by name after native replacement and show the saved Community Applications catalog link in Docker details (#366).
-- Recover interrupted Community Applications installs after a daemon restart and return the same attempt through REST and MCP (#365). Recovery keeps uncertain Docker creates and starts available for polling and preserves started containers after native template edits. Cleanup preserves appdata and containers that have started. Recovery checks the current native template's container name and restores an owned template left in quarantine when a verified start or active replacement needs it. Recovery syncs the native template directory before confirming a successful start. Cleanup waits for Docker to confirm the original container's state after a failed removal.
-- Confirm an approved Community Applications install through REST or Streamable HTTP MCP and follow its durable attempt (#364). A successful attempt starts the verified image and saves an Unraid user template for native editing and updates.
-- Preview an exact Community Applications Docker install through REST or Streamable HTTP MCP (#363). The preview pins the registry digest, network, fixed port bindings and resolved appdata paths for 15 minutes, and shows which environment variables are set with values redacted.
-- Search the host Community Applications Docker catalog and inspect a listing’s redacted template through REST and MCP (#362).
-- Select MQTT telemetry topics independently and disable MQTT commands while keeping Home Assistant monitoring. Applying the new settings clears retained records for disabled topics and command controls (#356). Home Assistant receives read-only service status once a minute while MQTT is connected and commands are disabled. Cleanup preserves enabled data and recognizes neighboring agents' payloads when topic prefixes overlap. ZFS pools whose names overlap aggregate topics use a separate state path and retain their discovery IDs.
-
-### Changed
-
-- Measure Go coverage across packages so CI records code exercised by shared tests.
-- Require protected local bind paths for Community Applications installs. Reject writable bind ancestors and report ineligible user-share or remote sources before approval.
-- Settle unresolved Docker requests after a verified host reboot and keep intact install receipts readable if another receipt is damaged.
-- Use Dynamix settings rows and theme colors with the plugin’s compact left-aligned layout and switches. Improve helper text contrast in light and dark themes, and preserve saved collection intervals outside the displayed presets (#358).
-- Require aggregate CI validation and align automation with free-tier governance.
+- Add a read-only `get_user_script` MCP tool returning bounded raw script contents (`256 KiB` cap with truncation indicator), byte size, SHA-256 hash, `executable` flag, `last_modified` timestamp, and optional `last_run` time using strict CWE-22 validation and symlink-containment checks (#371).
+- Support optional ordered positional `args` on `POST /api/v1/user-scripts/{name}/execute` and MCP `execute_user_script` passed directly as `argv` entries with zero shell interpolation in both foreground/wait and background execution modes, shared argument validation (count, item/total bytes, UTF-8, NUL-byte checks), fail-closed JSON decoding on REST while preserving empty-body defaults, and `script_name`, `args`, `pid`, and `exit_code` response fields (#382).
+- Extract Docker Compose metadata (`compose_project`, `compose_service`, `compose_working_dir`, `compose_config_files`) consistently across container collection, inspect, and detail paths via a shared label parser, add exact `compose_project` filtering and `group_by_compose` grouping to `list_containers`, and add a read-only `list_compose_projects` MCP tool (#373).
+- Add a guarded `docker_compose_recreate` MCP write tool that derives project, service, and config files strictly from `com.docker.compose.*` container labels, runs non-mutating `config -q` and `config --services` preflight checks with an allowlisted environment and pinned Docker socket, and recreates only the target service (`--no-deps`) under write-policy and confirmation guardrails (#368).
+- Add a read-only `get_container_config` MCP tool projecting live `ContainerInspect` configuration (`env`, `labels`, `cmd`, `entrypoint`, `user`, `working_dir`, `mounts`, `networks`, `restart_policy`, `healthcheck`, `compose`) for running and stopped containers, splitting `Env` on the first `=` to preserve empty vs unset entries, with default redaction of sensitive keys overridable via `include_secrets=true` (#369).
+- Add forward chronological time-window filtering (`since`, `until`), server-side case-sensitive substring filtering (`contains`), and deterministic cursor pagination (`limit`, `cursor`, `next_cursor`, `truncated`) to `get_container_logs` and `GET /api/v1/docker/{id}/logs` while preserving legacy `tail` behavior (#372).
+- Add a guarded Docker network-attach operation via `POST /api/v1/docker/{id}/networks/attach` and MCP `attach_container_network` with optional `gw_priority` (fail-closed gating nonzero values on Docker Engine API &gt;= 1.48), live object resolution, pre- and under-lock checks, post-connect verification (`StartedAt`, preserved endpoints, `gw_priority`), and `gw_priority` propagation in container inventory (#381).
+- Separate `pull` (default `true`) from `recreate` (default `false`, with `force` retained as a backward-compatible alias) and add inspect-only `dry_run` preview support in MCP `update_container` with explicit `decision` and `reason` metadata (#370).
+- Support optional `expected_digest` preflight verification and platform matching in MCP `update_container`, pulling immutable `repo@digest` artifacts, retagging locally, and verifying the replacement container's image ID before start with automatic rollback on mismatch (#378).
 
 ### Fixed
 
-- Community Applications checks writable Docker named volumes backed by local bind mounts for appdata overlap and exposed parent directories before approval and before starting a container.
-- The Prometheus references `docs/api/rest-api.md` and `docs/api/prometheus.md` now list the 62 metric families that `/metrics` exports, with the correct names, types and labels. They no longer list names that the agent does not export, for example `unraid_memory_free_bytes` and `unraid_parity_check_errors`. The value descriptions, the example response and the PromQL examples now agree with the exporter (#352).
+- Clear per-request HTTP read/write deadlines on Docker update endpoints so long image pulls complete synchronously with HTTP 200, return stage-based error statuses (including HTTP 409 for concurrent updates and HTTP 502 for upstream registry errors), trigger a coalesced cache refresh, rate-limit repeated `DockerPortConflicts` inspect warnings, and reconcile Unraid's `/var/lib/docker/unraid-update-status.json` entry after recreate (#376).
+- Resolve per-registry Docker credentials from `$DOCKER_CONFIG/config.json` (defaulting to `/root/.docker/config.json`, supporting Docker Hub aliases with no cross-registry fallback) for `DistributionInspect` and `ImagePull`, scrubbing all credential material from logs and error responses (#377).
 </CHANGES>
 
 <!--
