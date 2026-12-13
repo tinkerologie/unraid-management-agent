@@ -34,6 +34,7 @@ type Client struct {
 	psuMu               sync.Mutex
 	config              *dto.MQTTConfig
 	client              pahomqtt.Client
+	clientMu            sync.RWMutex
 	mu                  sync.RWMutex
 	connected           atomic.Bool
 	startTime           time.Time
@@ -208,7 +209,9 @@ func (c *Client) Connect(ctx context.Context) error {
 	}
 	prevRetryDone := c.retryDone
 	c.retryDone = nil
+	c.clientMu.Lock()
 	c.client = pahoClient
+	c.clientMu.Unlock()
 	c.startTime = time.Now()
 	retryCtx, retryCancel := context.WithCancel(ctx)
 	c.retryCancel = retryCancel
@@ -416,7 +419,9 @@ func (c *Client) Disconnect() {
 		c.connectCancel = nil
 	}
 
+	c.clientMu.RLock()
 	pahoClient := c.client
+	c.clientMu.RUnlock()
 	wasConnected := pahoClient != nil && pahoClient.IsConnected()
 	if wasConnected {
 		c.connected.Store(false)
@@ -843,9 +848,9 @@ func (c *Client) shouldPublish() bool {
 
 // publish publishes a string payload to the specified topic.
 func (c *Client) publish(topic, payload string, retained bool) error {
-	c.mu.RLock()
+	c.clientMu.RLock()
 	pahoClient := c.client
-	c.mu.RUnlock()
+	c.clientMu.RUnlock()
 	if pahoClient == nil {
 		return fmt.Errorf("MQTT client not initialized")
 	}

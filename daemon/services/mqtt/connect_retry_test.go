@@ -125,7 +125,8 @@ func TestConnectRetriesInBackgroundUntilBrokerStarts(t *testing.T) {
 		t.Fatalf("Connect blocked startup for %v", elapsed)
 	}
 
-	// Wait for the first failed attempt to populate LastError while GetStatus stays responsive.
+	// Wait for at least two retry cycles so both initial warning and repeated
+	// debug logging paths are exercised while GetStatus stays responsive.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		st := client.GetStatus()
@@ -139,6 +140,13 @@ func TestConnectRetriesInBackgroundUntilBrokerStarts(t *testing.T) {
 			t.Fatalf("LastError never populated while broker was down: %+v", st)
 		}
 		time.Sleep(15 * time.Millisecond)
+	}
+	// Let a second retry attempt run with the same error.
+	time.Sleep(120 * time.Millisecond)
+
+	// Re-calling Connect while retrying must cleanly replace the prior loop.
+	if err := client.Connect(ctx); err != nil {
+		t.Fatalf("second Connect while retrying failed: %v", err)
 	}
 
 	// Now start the broker on the same port; client must connect automatically.

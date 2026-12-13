@@ -633,11 +633,7 @@ func (o *Orchestrator) initializeMQTT(ctx context.Context, wg *sync.WaitGroup, a
 		return
 	}
 
-	if o.mqttClient.IsConnected() {
-		logger.Success("MQTT client connected to %s", o.ctx.MQTTConfig.Broker)
-	} else {
-		logger.Info("MQTT client connecting to %s in background", o.ctx.MQTTConfig.Broker)
-	}
+	logger.Info("MQTT client connecting to %s", o.ctx.MQTTConfig.Broker)
 }
 
 // mqttBinding connects a topic to its MQTT publish function.
