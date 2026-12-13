@@ -416,6 +416,31 @@ func TestCheckUPSAndNUT(t *testing.T) {
 		p, _ := h.probe(nil)
 		assertState(t, p.CheckNUT, dto.CapabilityAbsent, "not enabled")
 	})
+	t.Run("stale upsd PID file with dead process does not report running", func(t *testing.T) {
+		h := newHWRoot(t)
+		h.dir("/proc")
+		h.dir(constants.Nut3PluginDir)
+		h.file(constants.Nut3PluginCfg, `SERVICE="disable"`)
+		h.file(constants.NutUpsdPidFile, "4321\n")
+		p, _ := h.probe(nil)
+		assertState(t, p.CheckNUT, dto.CapabilityAbsent, "not enabled")
+	})
+	t.Run("stale upsd PID file pointing to unrelated process does not report running", func(t *testing.T) {
+		h := newHWRoot(t)
+		h.dir(constants.Nut3PluginDir)
+		h.file(constants.Nut3PluginCfg, `SERVICE="disable"`)
+		h.file(constants.NutUpsdPidFile, "4321\n")
+		h.file("/proc/4321/comm", "nginx\n")
+		p, _ := h.probe(nil)
+		assertState(t, p.CheckNUT, dto.CapabilityAbsent, "not enabled")
+	})
+	t.Run("live upsd PID file verified via procfs reports running", func(t *testing.T) {
+		h := newHWRoot(t)
+		h.file(constants.NutUpsdPidFile, "4321\n")
+		h.file("/proc/4321/comm", "upsd\n")
+		p, _ := h.probe(nil)
+		assertState(t, p.CheckNUT, dto.CapabilityPresent, "NUT upsd running")
+	})
 	t.Run("unreadable apcupsd settings", func(t *testing.T) {
 		if os.Geteuid() == 0 {
 			t.Skip("root ignores file permissions")

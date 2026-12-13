@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -377,15 +378,40 @@ func (p *HardwareProbe) CheckNUT(_ context.Context) (dto.CapabilityState, string
 	return dto.CapabilityAbsent, "NUT plugin installed but not enabled"
 }
 
-// nutDaemonRunning checks for a running NUT daemon via PID files or /proc/*/comm
-// without spawning subprocesses.
+// nutDaemonRunning checks for a running NUT daemon via PID files (verified
+// against /proc/<pid>/comm when /proc is present so stale PID files after a
+// crash do not look live) or by scanning /proc/*/comm, without subprocesses.
 func (p *HardwareProbe) nutDaemonRunning() (string, bool) {
+	procDir := p.path("/proc")
+	procExists, _ := exists(procDir)
+
 	for _, pidSpec := range nutPidFileSpecs {
-		if running, _ := exists(p.path(pidSpec.path)); running {
+		// #nosec G304 -- pidSpec.path is a fixed package constant under p.Root.
+		rawPID, err := os.ReadFile(p.path(pidSpec.path))
+		if err != nil {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		if !procExists {
 			return pidSpec.daemon, true
 		}
+		// #nosec G304,G703 -- path is <root>/proc/<positive-int>/comm, bounded to procfs.
+		comm, err := os.ReadFile(filepath.Join(procDir, strconv.Itoa(pid), "comm"))
+		if err != nil {
+			continue // Stale PID file: process no longer exists
+		}
+		if name := strings.TrimSpace(string(comm)); name == "upsd" || name == "upsmon" {
+			return name, true
+		}
 	}
-	entries, err := readDir(p.path("/proc"))
+
+	if !procExists {
+		return "", false
+	}
+	entries, err := readDir(procDir)
 	if err != nil {
 		return "", false
 	}
@@ -394,7 +420,7 @@ func (p *HardwareProbe) nutDaemonRunning() (string, bool) {
 			continue
 		}
 		// #nosec G304 -- path is <root>/proc/<numeric-pid>/comm, bounded to procfs.
-		raw, err := os.ReadFile(filepath.Join(p.path("/proc"), e.Name(), "comm"))
+		raw, err := os.ReadFile(filepath.Join(procDir, e.Name(), "comm"))
 		if err != nil {
 			continue
 		}

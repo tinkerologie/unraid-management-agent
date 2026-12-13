@@ -733,3 +733,38 @@ func ValidateNotificationImportance(importance string) error {
 func ValidateToolPolicyValue(val string) error {
 	return domain.ValidateToolPolicyValue(val)
 }
+
+// Maximum lengths for process-list query filters.
+const (
+	MaxProcessFilterLen = 512
+	MaxProcessUserLen   = 128
+)
+
+// ValidateProcessQuery validates server-side filtering, sorting, and pagination
+// inputs for process listing endpoints and MCP tools.
+func ValidateProcessQuery(sortBy, name, command, user string, pid *int, offset, limit int) error {
+	if offset < 0 {
+		return fmt.Errorf("offset must be non-negative, got %d", offset)
+	}
+	if limit < 0 {
+		return fmt.Errorf("limit must be non-negative, got %d", limit)
+	}
+	if pid != nil && *pid <= 0 {
+		return fmt.Errorf("pid must be a positive integer, got %d", *pid)
+	}
+	if err := ValidateMaxLength(name, "name", MaxProcessFilterLen); err != nil {
+		return err
+	}
+	if err := ValidateMaxLength(command, "command", MaxProcessFilterLen); err != nil {
+		return err
+	}
+	if err := ValidateMaxLength(user, "user", MaxProcessUserLen); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(sortBy)) {
+	case "", "cpu", "memory", "pid", "name":
+		return nil
+	default:
+		return fmt.Errorf("invalid sort_by %q: must be cpu, memory, pid, or name", sortBy)
+	}
+}

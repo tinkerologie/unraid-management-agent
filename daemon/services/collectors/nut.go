@@ -55,6 +55,8 @@ type NUTCollector struct {
 	commandExists func(command string) bool
 	// stat checks the NUT plugin directory and PID file. Nil means os.Stat.
 	stat func(name string) (os.FileInfo, error)
+	// openFile opens a NUT plugin config file. Nil means os.Open.
+	openFile func(name string) (io.ReadCloser, error)
 }
 
 // run executes a command through execOutput, defaulting to lib.ExecCommandOutput.
@@ -79,6 +81,15 @@ func (c *NUTCollector) statPath(name string) (os.FileInfo, error) {
 		return c.stat(name)
 	}
 	return os.Stat(name)
+}
+
+// openPath calls openFile, defaulting to os.Open.
+func (c *NUTCollector) openPath(name string) (io.ReadCloser, error) {
+	if c.openFile != nil {
+		return c.openFile(name)
+	}
+	// #nosec G304 -- path comes from fixed package constants.
+	return os.Open(name)
 }
 
 // NewNUTCollector creates a new NUT status collector with the given context.
@@ -186,12 +197,16 @@ func (c *NUTCollector) isNUTPluginInstalled() bool {
 	return false
 }
 
-// loadNUTConfig reads the first available NUT plugin configuration file.
-// Returns (nil, nil) when no plugin .cfg file is present.
+// loadNUTConfig reads the configuration file for the currently installed NUT
+// plugin so stale config files from an uninstalled plugin variant (e.g. a
+// leftover nut-dw.cfg after migrating to NUT3) never shadow the active plugin.
+// Returns (nil, nil) when no matching plugin .cfg file is present.
 func (c *NUTCollector) loadNUTConfig() (*dto.NUTConfig, error) {
 	for _, spec := range nutPluginSpecs {
-		// #nosec G304 -- cfgPath comes from fixed package constants.
-		file, err := os.Open(spec.cfgPath)
+		if _, err := c.statPath(spec.pluginDir); err != nil {
+			continue
+		}
+		file, err := c.openPath(spec.cfgPath)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -262,9 +277,16 @@ func parseNUTConfig(r io.Reader) (*dto.NUTConfig, error) {
 
 // isNUTRunning checks if a NUT daemon (upsd or upsmon) is running.
 func (c *NUTCollector) isNUTRunning() bool {
-	// Check known PID files
+	// Check known PID files; on the real filesystem verify /proc/<pid>/comm so
+	// stale PID files left behind after a crash do not appear running.
 	for _, pidSpec := range nutPidFileSpecs {
-		if _, err := c.statPath(pidSpec.path); err == nil {
+		if _, err := c.statPath(pidSpec.path); err != nil {
+			continue
+		}
+		if c.stat != nil {
+			return true
+		}
+		if pidMatchesNUTDaemon(pidSpec.path) {
 			return true
 		}
 	}
@@ -278,6 +300,27 @@ func (c *NUTCollector) isNUTRunning() bool {
 	}
 
 	return false
+}
+
+// pidMatchesNUTDaemon reads a PID file and confirms /proc/<pid>/comm belongs
+// to upsd or upsmon.
+func pidMatchesNUTDaemon(pidPath string) bool {
+	// #nosec G304 -- pidPath comes from fixed package constants.
+	rawPID, err := os.ReadFile(pidPath)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	// #nosec G304,G703 -- path is /proc/<positive-int>/comm, bounded to procfs.
+	comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return false
+	}
+	name := strings.TrimSpace(string(comm))
+	return name == "upsd" || name == "upsmon"
 }
 
 // listDevices returns a list of available NUT UPS devices

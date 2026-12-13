@@ -20,11 +20,6 @@ type ProcessController struct {
 	execCommand func(command string, args ...string) ([]string, error)
 }
 
-const (
-	maxProcessFilterLen = 512
-	maxProcessUserLen   = 128
-)
-
 // ErrInvalidProcessQuery indicates an invalid filter, sort, or pagination parameter.
 var ErrInvalidProcessQuery = errors.New("invalid process query")
 
@@ -51,37 +46,21 @@ func (pc *ProcessController) ListProcesses(sortBy string, limit int) (*dto.Proce
 // ListProcessesWithOptions returns running processes with server-side filtering,
 // deterministic sorting, offset/limit pagination, and optional compact projection.
 func (pc *ProcessController) ListProcessesWithOptions(opts dto.ProcessListOptions) (*dto.ProcessList, error) {
-	if opts.Offset < 0 {
-		return nil, fmt.Errorf("%w: offset must be non-negative, got %d", ErrInvalidProcessQuery, opts.Offset)
-	}
-	if opts.Limit < 0 {
-		return nil, fmt.Errorf("%w: limit must be non-negative, got %d", ErrInvalidProcessQuery, opts.Limit)
-	}
-	if opts.PID != nil && *opts.PID <= 0 {
-		return nil, fmt.Errorf("%w: pid must be a positive integer, got %d", ErrInvalidProcessQuery, *opts.PID)
-	}
-	if len(opts.Name) > maxProcessFilterLen || len(opts.Command) > maxProcessFilterLen {
-		return nil, fmt.Errorf("%w: process filter exceeds maximum length (%d)", ErrInvalidProcessQuery, maxProcessFilterLen)
-	}
-	if len(opts.User) > maxProcessUserLen {
-		return nil, fmt.Errorf("%w: user filter exceeds maximum length (%d)", ErrInvalidProcessQuery, maxProcessUserLen)
+	if err := lib.ValidateProcessQuery(opts.SortBy, opts.Name, opts.Command, opts.User, opts.PID, opts.Offset, opts.Limit); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidProcessQuery, err)
 	}
 
 	sortBy := strings.ToLower(strings.TrimSpace(opts.SortBy))
 	if sortBy == "" {
 		sortBy = "cpu"
 	}
-	switch sortBy {
-	case "cpu", "memory", "pid", "name":
-	default:
-		return nil, fmt.Errorf("%w: invalid sort_by %q: must be cpu, memory, pid, or name", ErrInvalidProcessQuery, opts.SortBy)
-	}
 
 	logger.Debug("Process: Listing running processes (sortBy=%s, limit=%d, offset=%d)", sortBy, opts.Limit, opts.Offset)
 
-	// Use ps to get process list with key fields
-	// aux format: USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
-	lines, err := pc.runCommand("/bin/ps", "aux", "--sort=-pcpu")
+	// Request a full-width username column (user:64) so long usernames are never
+	// truncated to 8 chars or replaced by numeric UIDs when filtering by user.
+	// Columns match ps aux order: USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
+	lines, err := pc.runCommand("/bin/ps", "-eo", "user:64,pid,pcpu,pmem,vsz,rss,tty,stat,start,time,args", "--sort=-pcpu")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list processes: %w", err)
 	}

@@ -8,7 +8,259 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
+
+func TestNewProcessController(t *testing.T) {
+	pc := NewProcessController()
+	if pc == nil {
+		t.Fatal("NewProcessController returned nil")
+	}
+}
+
+func TestSortProcessesByIO(t *testing.T) {
+	procs := []dto.ProcessInfo{
+		{PID: 1, DiskReadBytesPerSec: 100, DiskWriteBytesPerSec: 0},
+		{PID: 2, DiskReadBytesPerSec: 500, DiskWriteBytesPerSec: 500},
+		{PID: 3, DiskReadBytesPerSec: 0, DiskWriteBytesPerSec: 50},
+	}
+	sortProcessesByIO(procs)
+
+	if procs[0].PID != 2 {
+		t.Errorf("expected highest-I/O process (PID 2) first, got PID %d", procs[0].PID)
+	}
+	if procs[len(procs)-1].PID != 3 {
+		t.Errorf("expected lowest-I/O process (PID 3) last, got PID %d", procs[len(procs)-1].PID)
+	}
+}
+
+func TestListProcessIONoPanic(t *testing.T) {
+	// Smoke test: must not panic and must return a non-nil result on any platform.
+	pc := NewProcessController()
+	result, err := pc.ListProcessIO(5)
+	if err != nil {
+		t.Fatalf("ListProcessIO returned error: %v", err)
+	}
+	if result == nil {
+		t.Fatal("ListProcessIO returned nil result")
+	}
+	if len(result.Processes) > 5 {
+		t.Errorf("limit not respected: got %d processes", len(result.Processes))
+	}
+}
+
+func TestParseProcessLine(t *testing.T) {
+	tests := []struct {
+		name    string
+		line    string
+		wantErr bool
+		check   func(t *testing.T, p *dto.ProcessInfo)
+	}{
+		{
+			name: "standard ps aux line",
+			line: "root         1  0.0  0.1 168404 11628 ?        Ss   Jun10   0:45 /sbin/init",
+			check: func(t *testing.T, p *dto.ProcessInfo) {
+				if p.User != "root" {
+					t.Errorf("User = %q, want %q", p.User, "root")
+				}
+				if p.PID != 1 {
+					t.Errorf("PID = %d, want %d", p.PID, 1)
+				}
+				if p.CPUPercent != 0.0 {
+					t.Errorf("CPUPercent = %f, want %f", p.CPUPercent, 0.0)
+				}
+				if p.MemoryPercent != 0.1 {
+					t.Errorf("MemoryPercent = %f, want %f", p.MemoryPercent, 0.1)
+				}
+				if p.VSZBytes != 168404*1024 {
+					t.Errorf("VSZBytes = %d, want %d", p.VSZBytes, 168404*1024)
+				}
+				if p.RSSBytes != 11628*1024 {
+					t.Errorf("RSSBytes = %d, want %d", p.RSSBytes, 11628*1024)
+				}
+				if p.TTY != "?" {
+					t.Errorf("TTY = %q, want %q", p.TTY, "?")
+				}
+				if p.State != "Ss" {
+					t.Errorf("State = %q, want %q", p.State, "Ss")
+				}
+				if p.Started != "Jun10" {
+					t.Errorf("Started = %q, want %q", p.Started, "Jun10")
+				}
+				if p.Time != "0:45" {
+					t.Errorf("Time = %q, want %q", p.Time, "0:45")
+				}
+				if p.Command != "/sbin/init" {
+					t.Errorf("Command = %q, want %q", p.Command, "/sbin/init")
+				}
+			},
+		},
+		{
+			name: "command with spaces",
+			line: "nobody    1234 25.5 12.3 523456 125432 ?        Sl   10:00   1:23 /usr/bin/python3 /opt/app/server.py --config /etc/conf.d",
+			check: func(t *testing.T, p *dto.ProcessInfo) {
+				if p.User != "nobody" {
+					t.Errorf("User = %q, want %q", p.User, "nobody")
+				}
+				if p.PID != 1234 {
+					t.Errorf("PID = %d, want %d", p.PID, 1234)
+				}
+				if p.CPUPercent != 25.5 {
+					t.Errorf("CPUPercent = %f, want %f", p.CPUPercent, 25.5)
+				}
+				if p.MemoryPercent != 12.3 {
+					t.Errorf("MemoryPercent = %f, want %f", p.MemoryPercent, 12.3)
+				}
+				if p.Command != "/usr/bin/python3 /opt/app/server.py --config /etc/conf.d" {
+					t.Errorf("Command = %q, want command with args", p.Command)
+				}
+			},
+		},
+		{
+			name: "tty with pts",
+			line: "user     5678  1.2  0.5  34567  12345 pts/0    R+   12:34   0:01 top",
+			check: func(t *testing.T, p *dto.ProcessInfo) {
+				if p.TTY != "pts/0" {
+					t.Errorf("TTY = %q, want %q", p.TTY, "pts/0")
+				}
+				if p.State != "R+" {
+					t.Errorf("State = %q, want %q", p.State, "R+")
+				}
+			},
+		},
+		{
+			name:    "too few fields",
+			line:    "root 1 0.0 0.1",
+			wantErr: true,
+		},
+		{
+			name:    "empty line",
+			line:    "",
+			wantErr: true,
+		},
+		{
+			name:    "invalid PID",
+			line:    "root     abc  0.0  0.1 168404 11628 ?        Ss   Jun10   0:45 /sbin/init",
+			wantErr: true,
+		},
+		{
+			name: "zero values for CPU/MEM",
+			line: "root         2  0.0  0.0      0     0 ?        S    Jun10   0:00 [kthreadd]",
+			check: func(t *testing.T, p *dto.ProcessInfo) {
+				if p.PID != 2 {
+					t.Errorf("PID = %d, want %d", p.PID, 2)
+				}
+				if p.CPUPercent != 0.0 {
+					t.Errorf("CPUPercent = %f, want %f", p.CPUPercent, 0.0)
+				}
+				if p.MemoryPercent != 0.0 {
+					t.Errorf("MemoryPercent = %f, want %f", p.MemoryPercent, 0.0)
+				}
+				if p.Command != "[kthreadd]" {
+					t.Errorf("Command = %q, want %q", p.Command, "[kthreadd]")
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proc, err := parseProcessLine(tt.line)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("parseProcessLine() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if tt.check != nil && proc != nil {
+				tt.check(t, proc)
+			}
+		})
+	}
+}
+
+func TestSortProcessesByMemory(t *testing.T) {
+	procs := []dto.ProcessInfo{
+		{PID: 1, MemoryPercent: 1.5},
+		{PID: 2, MemoryPercent: 10.0},
+		{PID: 3, MemoryPercent: 5.0},
+		{PID: 4, MemoryPercent: 0.1},
+	}
+
+	sortProcesses(procs, "memory")
+
+	expected := []float64{10.0, 5.0, 1.5, 0.1}
+	for i, exp := range expected {
+		if procs[i].MemoryPercent != exp {
+			t.Errorf("sortProcessesByMemory: position %d = %f, want %f", i, procs[i].MemoryPercent, exp)
+		}
+	}
+}
+
+func TestSortProcessesByMemory_Empty(t *testing.T) {
+	procs := []dto.ProcessInfo{}
+	sortProcesses(procs, "memory")
+}
+
+func TestSortProcessesByMemory_SingleElement(t *testing.T) {
+	procs := []dto.ProcessInfo{{PID: 1, MemoryPercent: 5.0}}
+	sortProcesses(procs, "memory")
+	if procs[0].MemoryPercent != 5.0 {
+		t.Errorf("expected 5.0, got %f", procs[0].MemoryPercent)
+	}
+}
+
+func TestSortProcessesByMemory_AlreadySorted(t *testing.T) {
+	procs := []dto.ProcessInfo{
+		{PID: 1, MemoryPercent: 10.0},
+		{PID: 2, MemoryPercent: 5.0},
+		{PID: 3, MemoryPercent: 1.0},
+	}
+	sortProcesses(procs, "memory")
+	if procs[0].MemoryPercent != 10.0 || procs[1].MemoryPercent != 5.0 || procs[2].MemoryPercent != 1.0 {
+		t.Error("sortProcessesByMemory changed already sorted list")
+	}
+}
+
+func TestSortProcessesByPID(t *testing.T) {
+	procs := []dto.ProcessInfo{
+		{PID: 500},
+		{PID: 1},
+		{PID: 100},
+		{PID: 50},
+	}
+
+	sortProcesses(procs, "pid")
+
+	expected := []int{1, 50, 100, 500}
+	for i, exp := range expected {
+		if procs[i].PID != exp {
+			t.Errorf("sortProcessesByPID: position %d = %d, want %d", i, procs[i].PID, exp)
+		}
+	}
+}
+
+func TestSortProcessesByPID_Empty(t *testing.T) {
+	procs := []dto.ProcessInfo{}
+	sortProcesses(procs, "pid")
+}
+
+func TestSortProcessesByPID_SingleElement(t *testing.T) {
+	procs := []dto.ProcessInfo{{PID: 42}}
+	sortProcesses(procs, "pid")
+	if procs[0].PID != 42 {
+		t.Errorf("expected PID 42, got %d", procs[0].PID)
+	}
+}
+
+func TestSortProcessesByPID_EqualValues(t *testing.T) {
+	procs := []dto.ProcessInfo{
+		{PID: 100, User: "a"},
+		{PID: 100, User: "b"},
+	}
+	sortProcesses(procs, "pid")
+	if procs[0].PID != 100 || procs[1].PID != 100 {
+		t.Error("sort altered equal PID values unexpectedly")
+	}
+}
 
 func fakeProcessController(lines []string) *ProcessController {
 	return &ProcessController{
@@ -19,12 +271,12 @@ func fakeProcessController(lines []string) *ProcessController {
 }
 
 var samplePSLines = []string{
-	"USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND",
-	"root       101  5.5  1.0 100000 10000 ?        Ssl  Dec01   5:00 /usr/bin/dockerd -H fd://",
-	"root       205  2.0  4.2 200000 42000 ?        Sl   Dec01   2:10 /usr/local/bin/Certificate-Management --daemon",
-	"nobody     309  2.0  0.8  50000  8000 ?        S    Dec01   0:30 /usr/bin/rsync --archive /mnt/a /mnt/b",
-	"root       412  0.5  0.5  40000  5000 ?        S    Dec01   0:10 /usr/bin/rclone sync remote:bucket /mnt/user/backup",
-	"nobody     518  0.1  8.5 300000 85000 ?        Ssl  Dec01  12:00 /usr/bin/alpha-worker --jobs=4",
+	"USER                     PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND",
+	"root                     101  5.5  1.0 100000 10000 ?        Ssl  Dec01   5:00 /usr/bin/dockerd -H fd://",
+	"root                     205  2.0  4.2 200000 42000 ?        Sl   Dec01   2:10 /usr/local/bin/Certificate-Management --daemon",
+	"nobody                   309  2.0  0.8  50000  8000 ?        S    Dec01   0:30 /usr/bin/rsync --archive /mnt/a /mnt/b",
+	"systemd-timesyncd-svc    412  0.5  0.5  40000  5000 ?        S    Dec01   0:10 /usr/bin/rclone sync remote:bucket /mnt/user/backup",
+	"nobody                   518  0.1  8.5 300000 85000 ?        Ssl  Dec01  12:00 /usr/bin/alpha-worker --jobs=4",
 }
 
 func TestListProcessesWithOptionsFiltering(t *testing.T) {
@@ -60,6 +312,19 @@ func TestListProcessesWithOptionsFiltering(t *testing.T) {
 			if _, ok := fields[want]; !ok {
 				t.Fatalf("compact process missing %q: %s", want, string(raw))
 			}
+		}
+	})
+
+	t.Run("full-width long username filter matches cleanly", func(t *testing.T) {
+		res, err := pc.ListProcessesWithOptions(dto.ProcessListOptions{
+			User:  "systemd-timesyncd-svc",
+			Limit: 50,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.TotalCount != 1 || len(res.Processes) != 1 || res.Processes[0].PID != 412 {
+			t.Fatalf("expected long username match PID 412, got %+v", res)
 		}
 	})
 
@@ -121,7 +386,6 @@ func TestListProcessesWithOptionsFiltering(t *testing.T) {
 }
 
 func TestListProcessesWithOptionsSortingAndPagination(t *testing.T) {
-	// Generate 12 matching worker processes plus noise to test pagination beyond page 1.
 	lines := []string{
 		"USER       PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND",
 		"root         1  0.0  0.1  10000  1000 ?        Ss   Dec01   0:01 /sbin/init",
@@ -230,8 +494,9 @@ func TestListProcessesWithOptionsValidation(t *testing.T) {
 		{name: "zero pid", opts: dto.ProcessListOptions{PID: &zeroPID}},
 		{name: "negative pid", opts: dto.ProcessListOptions{PID: &negPID}},
 		{name: "invalid sort_by", opts: dto.ProcessListOptions{SortBy: "invalid"}},
-		{name: "oversized name filter", opts: dto.ProcessListOptions{Name: strings.Repeat("a", maxProcessFilterLen+1)}},
-		{name: "oversized user filter", opts: dto.ProcessListOptions{User: strings.Repeat("u", maxProcessUserLen+1)}},
+		{name: "oversized name filter", opts: dto.ProcessListOptions{Name: strings.Repeat("a", lib.MaxProcessFilterLen+1)}},
+		{name: "oversized command filter", opts: dto.ProcessListOptions{Command: strings.Repeat("c", lib.MaxProcessFilterLen+1)}},
+		{name: "oversized user filter", opts: dto.ProcessListOptions{User: strings.Repeat("u", lib.MaxProcessUserLen+1)}},
 	}
 
 	for _, tc := range cases {

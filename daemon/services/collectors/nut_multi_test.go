@@ -3,6 +3,7 @@ package collectors
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -230,6 +231,44 @@ func TestNUTCollectorCollectNotInstalledOrNotRunning(t *testing.T) {
 	resp = collectNUTResponse(t, c)
 	if !resp.Installed || !resp.Running || len(resp.Devices) != 1 || len(resp.Statuses) != 1 {
 		t.Errorf("generic running NUT collection failed: %+v", resp)
+	}
+}
+
+func TestNUTCollectorMixedLayoutPrefersInstalledPluginConfig(t *testing.T) {
+	// Migrating from NUT-DW to NUT3 may leave a stale nut-dw.cfg pointing at an
+	// old IPADDR while only /usr/local/emhttp/plugins/nut3 is installed.
+	// loadNUTConfig must select nut3.cfg and ignore the stale nut-dw.cfg.
+	c := newTestNUTCollector(map[string]string{
+		"pgrep -x upsd":            "4321\n",
+		"upsc -l localhost":        "ugreenups\n",
+		"upsc ugreenups@localhost": upscSmartUPSX3000,
+	})
+	c.stat = func(name string) (os.FileInfo, error) {
+		if name == constants.Nut3PluginDir {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	c.openFile = func(name string) (io.ReadCloser, error) {
+		switch name {
+		case constants.NutPluginCfg:
+			return io.NopCloser(strings.NewReader("SERVICE=\"enable\"\nIPADDR=\"10.0.0.99\"\n")), nil
+		case constants.Nut3PluginCfg:
+			return io.NopCloser(strings.NewReader("SERVICE=\"enable\"\nIPADDR=\"127.0.0.1\"\nNAME=\"ugreenups\"\n")), nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+
+	resp := collectNUTResponse(t, c)
+	if !resp.Installed || !resp.Running {
+		t.Fatalf("installed/running = %v/%v, want true/true", resp.Installed, resp.Running)
+	}
+	if resp.Config == nil || resp.Config.UPSName != "ugreenups" || resp.Config.IPAddress != "127.0.0.1" {
+		t.Fatalf("expected active nut3.cfg (not stale nut-dw.cfg), got %+v", resp.Config)
+	}
+	if resp.Status == nil || resp.Status.Host != "localhost" {
+		t.Fatalf("expected localhost UPS query using nut3.cfg, got status=%+v", resp.Status)
 	}
 }
 

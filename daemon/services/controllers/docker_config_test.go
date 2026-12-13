@@ -14,6 +14,8 @@ import (
 	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func TestParseContainerEnv(t *testing.T) {
@@ -358,6 +360,12 @@ func TestContainerConfigSecurityImageHealthAndSecretMounts(t *testing.T) {
 				wantSeccomp:  "default",
 				wantAppArmor: "custom",
 			},
+			{
+				name:         "seccomp builtin and label with colon",
+				securityOpt:  []string{"seccomp=builtin", "label=user:container_u", "apparmor=default"},
+				wantSeccomp:  "default",
+				wantAppArmor: "default",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -373,6 +381,42 @@ func TestContainerConfigSecurityImageHealthAndSecretMounts(t *testing.T) {
 						sec.NoNewPrivileges, sec.Seccomp, sec.AppArmor, tc.wantNoNew, tc.wantSeccomp, tc.wantAppArmor)
 				}
 			})
+		}
+	})
+
+	t.Run("image manifest descriptor, digest matching, and health edge cases", func(t *testing.T) {
+		imgInfo := buildContainerImageInfo(container.InspectResponse{
+			Config: &container.Config{Image: "ghcr.io/org/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+			ImageManifestDescriptor: &ocispec.Descriptor{
+				Digest:   digest.Digest("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+				Platform: &ocispec.Platform{Architecture: "arm64", OS: "linux"},
+			},
+		}, nil)
+		if imgInfo == nil || imgInfo.Digest != "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" || imgInfo.Architecture != "arm64" || imgInfo.OS != "linux" {
+			t.Fatalf("unexpected manifest descriptor image_info: %+v", imgInfo)
+		}
+		if empty := buildContainerImageInfo(container.InspectResponse{}, nil); empty != nil {
+			t.Fatalf("expected nil for empty image info, got %+v", empty)
+		}
+		if got := resolveImageDigest("ghcr.io/org/app:latest", []string{"other@sha256:1111", "ghcr.io/org/app@sha256:2222"}, "sha256:fallback"); got != "sha256:2222" {
+			t.Fatalf("resolveImageDigest matched wrong repo digest: %q", got)
+		}
+		if got := resolveImageDigest("local/app:dev", []string{"malformed-entry"}, "sha256:localid"); got != "sha256:localid" {
+			t.Fatalf("resolveImageDigest fallback failed: %q", got)
+		}
+
+		health := ExtractContainerHealth(&container.State{
+			Health: &container.Health{
+				Status:        container.Starting,
+				FailingStreak: 1,
+				Log: []*container.HealthcheckResult{
+					{Start: checkTime},
+					nil,
+				},
+			},
+		})
+		if health.Status != "starting" || health.FailingStreak != 1 || health.LastCheck == nil || !health.LastCheck.Equal(checkTime) {
+			t.Fatalf("unexpected start-only health extraction: %+v", health)
 		}
 	})
 }
