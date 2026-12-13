@@ -315,6 +315,39 @@ func TestListProcessesWithOptionsFiltering(t *testing.T) {
 		}
 	})
 
+	t.Run("older processes with start_time format parse and sort without column shift", func(t *testing.T) {
+		var gotArgs []string
+		pc := &ProcessController{
+			execCommand: func(_ string, args ...string) ([]string, error) {
+				gotArgs = args
+				return []string{
+					"USER                     PID %CPU %MEM    VSZ   RSS TTY      STAT START     TIME COMMAND",
+					"root                       1  0.0  0.1 168404 11628 ?        Ss   Dec01 00:05:12 /sbin/init",
+					"systemd-timesyncd-svc    200  0.1  0.2  50000  4000 ?        Ssl   2025 01:02:03 /usr/bin/chronyd -n",
+				}, nil
+			},
+		}
+		res, err := pc.ListProcessesWithOptions(dto.ProcessListOptions{
+			SortBy: "name",
+			Limit:  10,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(gotArgs) < 2 || !strings.Contains(gotArgs[1], "start_time") {
+			t.Fatalf("expected ps format to request single-word start_time, got args=%v", gotArgs)
+		}
+		if len(res.Processes) != 2 {
+			t.Fatalf("expected 2 processes, got %d", len(res.Processes))
+		}
+		if res.Processes[0].Started != "Dec01" || res.Processes[0].Time != "00:05:12" || res.Processes[0].Command != "/sbin/init" {
+			t.Fatalf("older Dec01 process fields shifted: %+v", res.Processes[0])
+		}
+		if res.Processes[1].Started != "2025" || res.Processes[1].Time != "01:02:03" || res.Processes[1].Command != "/usr/bin/chronyd -n" {
+			t.Fatalf("older year process fields shifted: %+v", res.Processes[1])
+		}
+	})
+
 	t.Run("full-width long username filter matches cleanly", func(t *testing.T) {
 		res, err := pc.ListProcessesWithOptions(dto.ProcessListOptions{
 			User:  "systemd-timesyncd-svc",

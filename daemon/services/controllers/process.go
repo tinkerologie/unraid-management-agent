@@ -57,10 +57,11 @@ func (pc *ProcessController) ListProcessesWithOptions(opts dto.ProcessListOption
 
 	logger.Debug("Process: Listing running processes (sortBy=%s, limit=%d, offset=%d)", sortBy, opts.Limit, opts.Offset)
 
-	// Request a full-width username column (user:64) so long usernames are never
-	// truncated to 8 chars or replaced by numeric UIDs when filtering by user.
+	// Request a full-width username column (user:64) and single-token start_time
+	// (matching ps aux's START column, e.g. "Dec01" or "14:23") so long usernames
+	// are never truncated and older processes never split START across two words.
 	// Columns match ps aux order: USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
-	lines, err := pc.runCommand("/bin/ps", "-eo", "user:64,pid,pcpu,pmem,vsz,rss,tty,stat,start,time,args", "--sort=-pcpu")
+	lines, err := pc.runCommand("/bin/ps", "-eo", "user:64,pid,pcpu,pmem,vsz,rss,tty,stat,start_time,time,args", "--sort=-pcpu")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list processes: %w", err)
 	}
