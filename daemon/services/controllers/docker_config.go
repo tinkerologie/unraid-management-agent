@@ -95,10 +95,219 @@ func (dc *DockerController) ContainerConfig(ctx context.Context, containerRef st
 		return nil, fmt.Errorf("failed to inspect container %q: %w", containerRef, err)
 	}
 
-	return buildContainerConfigInfo(res.Container, includeSecrets), nil
+	var imgResult *client.ImageInspectResult
+	if res.Container.Image != "" {
+		if img, imgErr := dc.client.ImageInspect(inspectCtx, res.Container.Image); imgErr == nil {
+			imgResult = &img
+		}
+	}
+
+	return buildContainerConfigInfo(res.Container, imgResult, includeSecrets), nil
 }
 
-func buildContainerConfigInfo(inspected container.InspectResponse, includeSecrets bool) *dto.ContainerConfigInfo {
+// ExtractContainerHealth builds a structured runtime health summary from Docker State.
+// Containers without an active healthcheck report status "none".
+func ExtractContainerHealth(state *container.State) dto.ContainerHealthStatus {
+	if state == nil || state.Health == nil || state.Health.Status == "" {
+		return dto.ContainerHealthStatus{Status: "none"}
+	}
+	status := dto.ContainerHealthStatus{
+		Status:        strings.ToLower(string(state.Health.Status)),
+		FailingStreak: state.Health.FailingStreak,
+	}
+	for i := len(state.Health.Log) - 1; i >= 0; i-- {
+		entry := state.Health.Log[i]
+		if entry == nil {
+			continue
+		}
+		if !entry.End.IsZero() {
+			t := entry.End
+			status.LastCheck = &t
+			break
+		}
+		if !entry.Start.IsZero() {
+			t := entry.Start
+			status.LastCheck = &t
+			break
+		}
+	}
+	return status
+}
+
+func buildContainerSecurityConfig(inspected container.InspectResponse) dto.ContainerSecurityConfig {
+	sec := dto.ContainerSecurityConfig{
+		GroupAdd:    []string{},
+		CapAdd:      []string{},
+		CapDrop:     []string{},
+		SecurityOpt: []string{},
+	}
+	if inspected.Config != nil {
+		sec.User = inspected.Config.User
+	}
+
+	var seccompSet, apparmorSet bool
+	if hc := inspected.HostConfig; hc != nil {
+		sec.ReadOnly = hc.ReadonlyRootfs
+		sec.Privileged = hc.Privileged
+		if len(hc.GroupAdd) > 0 {
+			sec.GroupAdd = slices.Clone(hc.GroupAdd)
+		}
+		if len(hc.CapAdd) > 0 {
+			sec.CapAdd = slices.Clone(hc.CapAdd)
+		}
+		if len(hc.CapDrop) > 0 {
+			sec.CapDrop = slices.Clone(hc.CapDrop)
+		}
+		if len(hc.SecurityOpt) > 0 {
+			sec.SecurityOpt = slices.Clone(hc.SecurityOpt)
+		}
+
+		for _, opt := range hc.SecurityOpt {
+			key, val, hasVal := splitSecurityOpt(opt)
+			switch strings.ToLower(key) {
+			case "no-new-privileges":
+				if !hasVal || strings.EqualFold(val, "true") || val == "1" {
+					sec.NoNewPrivileges = true
+				} else if strings.EqualFold(val, "false") || val == "0" {
+					sec.NoNewPrivileges = false
+				}
+			case "seccomp":
+				seccompSet = true
+				sec.Seccomp = classifySeccomp(val)
+			case "apparmor":
+				apparmorSet = true
+				sec.AppArmor = classifyAppArmor(val)
+			}
+		}
+	}
+
+	if !seccompSet {
+		if sec.Privileged {
+			sec.Seccomp = "unconfined"
+		} else {
+			sec.Seccomp = "default"
+		}
+	}
+	if !apparmorSet && inspected.AppArmorProfile != "" {
+		sec.AppArmor = classifyAppArmor(inspected.AppArmorProfile)
+	}
+
+	return sec
+}
+
+// splitSecurityOpt splits a Docker security_opt token on the first '=' or ':'.
+func splitSecurityOpt(opt string) (key, val string, hasVal bool) {
+	trimmed := strings.TrimSpace(opt)
+	eqIdx := strings.IndexByte(trimmed, '=')
+	colonIdx := strings.IndexByte(trimmed, ':')
+	idx := -1
+	switch {
+	case eqIdx >= 0 && colonIdx >= 0:
+		idx = min(eqIdx, colonIdx)
+	case eqIdx >= 0:
+		idx = eqIdx
+	case colonIdx >= 0:
+		idx = colonIdx
+	}
+	if idx < 0 {
+		return trimmed, "", false
+	}
+	return strings.TrimSpace(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:]), true
+}
+
+func classifySeccomp(val string) string {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "", "default", "builtin":
+		return "default"
+	case "unconfined":
+		return "unconfined"
+	default:
+		return "custom"
+	}
+}
+
+func classifyAppArmor(val string) string {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "":
+		return ""
+	case "unconfined":
+		return "unconfined"
+	case "docker-default", "default":
+		return "default"
+	default:
+		return "custom"
+	}
+}
+
+func buildContainerImageInfo(inspected container.InspectResponse, img *client.ImageInspectResult) *dto.ContainerImageInfo {
+	info := &dto.ContainerImageInfo{
+		ImageID: inspected.Image,
+	}
+	if inspected.Config != nil {
+		info.Ref = inspected.Config.Image
+	}
+	if inspected.ImageManifestDescriptor != nil {
+		if d := inspected.ImageManifestDescriptor.Digest.String(); d != "" {
+			info.Digest = d
+		}
+		if p := inspected.ImageManifestDescriptor.Platform; p != nil {
+			info.Architecture = p.Architecture
+			info.OS = p.OS
+		}
+	}
+	if img != nil {
+		if info.Digest == "" {
+			info.Digest = resolveImageDigest(info.Ref, img.RepoDigests, img.ID)
+		}
+		if info.Architecture == "" {
+			info.Architecture = img.Architecture
+		}
+		if info.OS == "" {
+			info.OS = img.Os
+		}
+	}
+	if info.Digest == "" && strings.HasPrefix(inspected.Image, "sha256:") {
+		info.Digest = inspected.Image
+	}
+	if info.OS == "" && inspected.Platform != "" {
+		info.OS = inspected.Platform
+	}
+	if info.Ref == "" && info.ImageID == "" && info.Digest == "" && info.Architecture == "" && info.OS == "" {
+		return nil
+	}
+	return info
+}
+
+// resolveImageDigest extracts a manifest digest from RepoDigests, preferring an
+// entry whose repository matches imageRef, and falling back to imageID.
+func resolveImageDigest(imageRef string, repoDigests []string, imageID string) string {
+	repoPrefix := imageRef
+	if atIdx := strings.IndexByte(repoPrefix, '@'); atIdx != -1 {
+		repoPrefix = repoPrefix[:atIdx]
+	} else if colonIdx := strings.LastIndexByte(repoPrefix, ':'); colonIdx > strings.LastIndexByte(repoPrefix, '/') {
+		repoPrefix = repoPrefix[:colonIdx]
+	}
+
+	fallback := ""
+	for _, rd := range repoDigests {
+		repo, digest, ok := strings.Cut(rd, "@")
+		if !ok || digest == "" {
+			continue
+		}
+		if fallback == "" {
+			fallback = digest
+		}
+		if repoPrefix != "" && (repo == repoPrefix || strings.HasSuffix(repo, "/"+repoPrefix)) {
+			return digest
+		}
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return imageID
+}
+
+func buildContainerConfigInfo(inspected container.InspectResponse, img *client.ImageInspectResult, includeSecrets bool) *dto.ContainerConfigInfo {
 	name := strings.TrimPrefix(inspected.Name, "/")
 	state := ""
 	if inspected.State != nil {
@@ -109,7 +318,10 @@ func buildContainerConfigInfo(inspected container.InspectResponse, includeSecret
 		ContainerID:   shortID(inspected.ID),
 		FullID:        inspected.ID,
 		ContainerName: name,
+		ImageInfo:     buildContainerImageInfo(inspected, img),
 		State:         state,
+		Health:        ExtractContainerHealth(inspected.State),
+		Security:      buildContainerSecurityConfig(inspected),
 		Env:           []dto.ContainerEnvEntry{},
 		EnvRedacted:   !includeSecrets,
 		Labels:        map[string]string{},
@@ -158,13 +370,17 @@ func buildContainerConfigInfo(inspected container.InspectResponse, includeSecret
 	}
 
 	for _, m := range inspected.Mounts {
+		mode := "ro"
+		if m.RW {
+			mode = "rw"
+		}
 		info.Mounts = append(info.Mounts, dto.ContainerMountConfig{
 			Type:        string(m.Type),
 			Name:        m.Name,
 			Source:      m.Source,
 			Destination: m.Destination,
 			Driver:      m.Driver,
-			Mode:        m.Mode,
+			Mode:        mode,
 			RW:          m.RW,
 			Propagation: string(m.Propagation),
 		})

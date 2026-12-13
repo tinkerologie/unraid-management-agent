@@ -17,8 +17,35 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
+// nutPluginSpec describes a known Unraid NUT plugin layout.
+type nutPluginSpec struct {
+	pluginDir string
+	cfgPath   string
+}
+
+// nutPidFileSpec maps a NUT daemon PID file path to its daemon name.
+type nutPidFileSpec struct {
+	path   string
+	daemon string
+}
+
+var (
+	nutPluginSpecs = []nutPluginSpec{
+		{pluginDir: constants.NutPluginDir, cfgPath: constants.NutPluginCfg},
+		{pluginDir: constants.Nut3PluginDir, cfgPath: constants.Nut3PluginCfg},
+		{pluginDir: constants.NutGenericPluginDir, cfgPath: constants.NutGenericPluginCfg},
+	}
+
+	nutPidFileSpecs = []nutPidFileSpec{
+		{path: constants.NutPidFile, daemon: "upsmon"},
+		{path: constants.NutUpsdPidFile, daemon: "upsd"},
+		{path: constants.NutRunPidFile, daemon: "upsmon"},
+		{path: constants.NutRunUpsdPidFile, daemon: "upsd"},
+	}
+)
+
 // NUTCollector collects NUT (Network UPS Tools) status information.
-// This collector provides detailed UPS data when the NUT plugin is installed.
+// This collector provides detailed UPS data when NUT is installed or running.
 type NUTCollector struct {
 	ctx *domain.Context
 	// execOutput runs upsc and pgrep. Nil means lib.ExecCommandOutput;
@@ -28,6 +55,8 @@ type NUTCollector struct {
 	commandExists func(command string) bool
 	// stat checks the NUT plugin directory and PID file. Nil means os.Stat.
 	stat func(name string) (os.FileInfo, error)
+	// openFile opens a NUT plugin config file. Nil means os.Open.
+	openFile func(name string) (io.ReadCloser, error)
 }
 
 // run executes a command through execOutput, defaulting to lib.ExecCommandOutput.
@@ -54,6 +83,15 @@ func (c *NUTCollector) statPath(name string) (os.FileInfo, error) {
 	return os.Stat(name)
 }
 
+// openPath calls openFile, defaulting to os.Open.
+func (c *NUTCollector) openPath(name string) (io.ReadCloser, error) {
+	if c.openFile != nil {
+		return c.openFile(name)
+	}
+	// #nosec G304 -- path comes from fixed package constants.
+	return os.Open(name)
+}
+
 // NewNUTCollector creates a new NUT status collector with the given context.
 func NewNUTCollector(ctx *domain.Context) *NUTCollector {
 	return &NUTCollector{ctx: ctx}
@@ -67,8 +105,9 @@ func (c *NUTCollector) Collect() {
 		Timestamp: time.Now(),
 	}
 
-	// Check if NUT plugin is installed
-	if _, err := c.statPath(constants.NutPluginDir); os.IsNotExist(err) {
+	// Check if a supported NUT plugin is installed or a NUT daemon is running.
+	running := c.isNUTRunning()
+	if !c.isNUTPluginInstalled() && !running {
 		response.Installed = false
 		domain.Publish(c.ctx.Hub, constants.TopicNUTStatusUpdate, response)
 		logger.Debug("NUT plugin not installed")
@@ -76,16 +115,16 @@ func (c *NUTCollector) Collect() {
 	}
 	response.Installed = true
 
-	// Load NUT configuration
+	// Load NUT configuration (optional for NUT3 or generic NUT installations).
 	config, err := c.loadNUTConfig()
 	if err != nil {
 		logger.Warning("Failed to load NUT config: %v", err)
-	} else {
+	} else if config != nil {
 		response.Config = config
 	}
 
 	// Check if NUT service is running
-	response.Running = c.isNUTRunning()
+	response.Running = running
 
 	if !response.Running {
 		domain.Publish(c.ctx.Hub, constants.TopicNUTStatusUpdate, response)
@@ -148,15 +187,36 @@ func (c *NUTCollector) collectStatuses(devices []dto.NUTDevice, host string) (*d
 	return first, statuses
 }
 
-// loadNUTConfig reads the NUT plugin configuration file
-func (c *NUTCollector) loadNUTConfig() (*dto.NUTConfig, error) {
-	file, err := os.Open(constants.NutPluginCfg)
-	if err != nil {
-		return nil, err
+// isNUTPluginInstalled reports whether any known Unraid NUT plugin directory exists.
+func (c *NUTCollector) isNUTPluginInstalled() bool {
+	for _, spec := range nutPluginSpecs {
+		if _, err := c.statPath(spec.pluginDir); err == nil {
+			return true
+		}
 	}
-	defer file.Close() //nolint:errcheck // Error checking not needed for defer Close
+	return false
+}
 
-	return parseNUTConfig(file)
+// loadNUTConfig reads the configuration file for the currently installed NUT
+// plugin so stale config files from an uninstalled plugin variant (e.g. a
+// leftover nut-dw.cfg after migrating to NUT3) never shadow the active plugin.
+// Returns (nil, nil) when no matching plugin .cfg file is present.
+func (c *NUTCollector) loadNUTConfig() (*dto.NUTConfig, error) {
+	for _, spec := range nutPluginSpecs {
+		if _, err := c.statPath(spec.pluginDir); err != nil {
+			continue
+		}
+		file, err := c.openPath(spec.cfgPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer file.Close() //nolint:errcheck // Error checking not needed for defer Close
+		return parseNUTConfig(file)
+	}
+	return nil, nil
 }
 
 // parseNUTConfig parses a NUT plugin configuration from an io.Reader.
@@ -215,20 +275,52 @@ func parseNUTConfig(r io.Reader) (*dto.NUTConfig, error) {
 	return config, scanner.Err()
 }
 
-// isNUTRunning checks if the NUT service is running
+// isNUTRunning checks if a NUT daemon (upsd or upsmon) is running.
 func (c *NUTCollector) isNUTRunning() bool {
-	// Check for PID file
-	if _, err := c.statPath(constants.NutPidFile); err == nil {
-		return true
+	// Check known PID files; on the real filesystem verify /proc/<pid>/comm so
+	// stale PID files left behind after a crash do not appear running.
+	for _, pidSpec := range nutPidFileSpecs {
+		if _, err := c.statPath(pidSpec.path); err != nil {
+			continue
+		}
+		if c.stat != nil {
+			return true
+		}
+		if pidMatchesNUTDaemon(pidSpec.path) {
+			return true
+		}
 	}
 
-	// Also check if upsd process is running
-	output, err := c.run("pgrep", "-x", "upsd")
-	if err == nil && strings.TrimSpace(output) != "" {
-		return true
+	// Check running upsd or upsmon processes
+	for _, proc := range []string{"upsd", "upsmon"} {
+		output, err := c.run("pgrep", "-x", proc)
+		if err == nil && strings.TrimSpace(output) != "" {
+			return true
+		}
 	}
 
 	return false
+}
+
+// pidMatchesNUTDaemon reads a PID file and confirms /proc/<pid>/comm belongs
+// to upsd or upsmon.
+func pidMatchesNUTDaemon(pidPath string) bool {
+	// #nosec G304 -- pidPath comes from fixed package constants.
+	rawPID, err := os.ReadFile(pidPath)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	// #nosec G304,G703 -- path is /proc/<positive-int>/comm, bounded to procfs.
+	comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+	if err != nil {
+		return false
+	}
+	name := strings.TrimSpace(string(comm))
+	return name == "upsd" || name == "upsmon"
 }
 
 // listDevices returns a list of available NUT UPS devices

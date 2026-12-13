@@ -211,20 +211,20 @@ Thus, the sum of the counts can be less than the number of disk entries.
 
 ### Docker Tools
 
-| Tool                        | Description                                                                                                                                                                                                     |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status and Compose labels)                                                             |
-| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                             |
-| `get_container_info`        | Detailed information about a specific container (includes update status)                                                                                                                                        |
-| `get_container_config`      | Live inspected container configuration (`env`, `labels`, `cmd`, `entrypoint`, `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true` (read-only) |
-| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                               |
-| `search_containers`         | Search containers by name or state                                                                                                                                                                              |
-| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                            |
-| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                       |
-| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                         |
-| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                    |
-| `get_container_size`        | Get disk usage (image size + rw layer) of a container                                                                                                                                                           |
-| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                     |
+| Tool                        | Description                                                                                                                                                                                                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status and Compose labels)                                                                                                            |
+| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                                                                            |
+| `get_container_info`        | Detailed information about a specific container (includes update status)                                                                                                                                                                                       |
+| `get_container_config`      | Live inspected container configuration (`security`, `image_info`, `health`, `env`, `labels`, `cmd`, `entrypoint`, normalized `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true` (read-only) |
+| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                                                                              |
+| `search_containers`         | Search containers by name or state                                                                                                                                                                                                                             |
+| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                                                                           |
+| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                                                                      |
+| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                                                                        |
+| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                                                                   |
+| `get_container_size`        | Get disk usage (image size + rw layer) of a container                                                                                                                                                                                                          |
+| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                                                                    |
 
 > **Update status fields:** `list_containers` and `get_container_info` now include the following fields populated from the cached update check results:
 >
@@ -350,11 +350,11 @@ listed and report that no data is available.
 
 ### Service & Process Tools
 
-| Tool                 | Description                                             |
-| -------------------- | ------------------------------------------------------- |
-| `get_service_status` | Get running/stopped status of a system service          |
-| `list_services`      | List all manageable system services with their status   |
-| `list_processes`     | List top system processes sorted by CPU, memory, or PID |
+| Tool                 | Description                                                                                                                                                                                          |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `get_service_status` | Get running/stopped status of a system service                                                                                                                                                       |
+| `list_services`      | List all manageable system services with their status                                                                                                                                                |
+| `list_processes`     | List running system processes with server-side filtering (`name`, `command`, `pid`, `user`), deterministic sorting (`cpu`, `memory`, `pid`, `name`), `offset`/`limit` pagination, and `compact` mode |
 
 ### Parity & User Scripts Tools
 

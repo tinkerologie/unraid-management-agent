@@ -104,7 +104,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R | `list_log_files` | Available log files |
 | R | `get_log_content` | Tail/last-N lines of a log file |
 | R | `get_syslog` | System log shortcut |
-| R | `list_processes` | Processes sorted by CPU or memory |
+| R | `list_processes` | Processes with filtering (`name`, `command`, `pid`, `user`), sorting (`cpu`, `memory`, `pid`, `name`), `offset`/`limit` pagination, and `compact` mode |
 | R | `list_process_io` | Top processes by current disk I/O rate |
 
 ## Notifications (read)

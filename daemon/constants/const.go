@@ -109,12 +109,26 @@ const (
 
 	// NutPidFile is the path to the NUT UPS monitor PID file.
 	NutPidFile = "/var/run/nut/upsmon.pid"
+	// NutUpsdPidFile is the path to the NUT UPS daemon PID file.
+	NutUpsdPidFile = "/var/run/nut/upsd.pid"
+	// NutRunPidFile is the alternate /run path to the NUT UPS monitor PID file.
+	NutRunPidFile = "/run/nut/upsmon.pid"
+	// NutRunUpsdPidFile is the alternate /run path to the NUT UPS daemon PID file.
+	NutRunUpsdPidFile = "/run/nut/upsd.pid"
 	// NutConfigDir is the path to the NUT configuration directory.
 	NutConfigDir = "/etc/nut"
-	// NutPluginCfg is the path to the NUT plugin configuration file.
+	// NutPluginCfg is the path to the NUT-DW plugin configuration file.
 	NutPluginCfg = "/boot/config/plugins/nut-dw/nut-dw.cfg"
-	// NutPluginDir is the path to the NUT plugin directory.
+	// NutPluginDir is the path to the NUT-DW plugin directory.
 	NutPluginDir = "/usr/local/emhttp/plugins/nut-dw"
+	// Nut3PluginCfg is the path to the NUT3 plugin configuration file.
+	Nut3PluginCfg = "/boot/config/plugins/nut3/nut3.cfg"
+	// Nut3PluginDir is the path to the NUT3 plugin directory.
+	Nut3PluginDir = "/usr/local/emhttp/plugins/nut3"
+	// NutGenericPluginCfg is the path to the generic NUT plugin configuration file.
+	NutGenericPluginCfg = "/boot/config/plugins/nut/nut.cfg"
+	// NutGenericPluginDir is the path to the generic NUT plugin directory.
+	NutGenericPluginDir = "/usr/local/emhttp/plugins/nut"
 	// ApcPidFile is the path to the APC UPS daemon PID file.
 	ApcPidFile = "/var/run/apcupsd.pid"
 	// ApcupsdPluginCfg is Unraid's UPS settings file (SERVICE="enable" when the

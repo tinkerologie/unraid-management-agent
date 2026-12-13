@@ -12,6 +12,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
 // GetDockerContainer resolves the live identity before using collected data.
@@ -53,7 +54,11 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	}
 	lib.ApplyComposeMetadata(&info, inspected.Config.Labels)
 
-	detail := &dto.ContainerDetail{ContainerInfo: info}
+	health := controllers.ExtractContainerHealth(inspected.State)
+	detail := &dto.ContainerDetail{
+		ContainerInfo: info,
+		Health:        &health,
+	}
 	// Native user templates describe containers on this host.
 	if strings.HasPrefix(engine.DaemonHost(), "unix://") {
 		detail.CatalogLink = s.communityAppsService.InstalledCatalogLink(ctx, name, inspected.Config.Labels)

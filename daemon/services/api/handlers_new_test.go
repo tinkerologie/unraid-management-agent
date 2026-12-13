@@ -561,6 +561,31 @@ func TestHandleProcessList_InvalidLimit(t *testing.T) {
 	}
 }
 
+func TestHandleProcessList_InvalidFilterParams(t *testing.T) {
+	server, _ := setupTestServer()
+	for _, query := range []string{
+		"offset=-1",
+		"offset=abc",
+		"pid=0",
+		"pid=-5",
+		"pid=abc",
+		"compact=maybe",
+		"sort_by=bogus",
+	} {
+		t.Run(query, func(t *testing.T) {
+			req, err := http.NewRequest("GET", "/api/v1/processes?"+query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rr := httptest.NewRecorder()
+			server.router.ServeHTTP(rr, req)
+			if rr.Code != http.StatusBadRequest {
+				t.Errorf("query %q: status = %d, want 400 (body: %s)", query, rr.Code, rr.Body.String())
+			}
+		})
+	}
+}
+
 // ===== Route Existence Tests =====
 
 func TestNewRoutes_Exist(t *testing.T) {

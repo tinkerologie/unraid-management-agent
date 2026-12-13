@@ -11,8 +11,11 @@ import (
 	"time"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
+	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 func TestParseContainerEnv(t *testing.T) {
@@ -170,4 +173,250 @@ func TestDockerControllerContainerConfig(t *testing.T) {
 	if _, err := dc.ContainerConfig(context.Background(), "missing", false); err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected not found error, got %v", err)
 	}
+}
+
+func TestContainerConfigSecurityImageHealthAndSecretMounts(t *testing.T) {
+	checkTime := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+
+	t.Run("hardened container with resolved image, healthy state, and secret mount", func(t *testing.T) {
+		inspected := container.InspectResponse{
+			ID:              "1111111111112222222222223333333333334444444444445555555555556666",
+			Name:            "/traefik",
+			Image:           "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			AppArmorProfile: "",
+			State: &container.State{
+				Status: container.StateRunning,
+				Health: &container.Health{
+					Status:        container.Healthy,
+					FailingStreak: 0,
+					Log: []*container.HealthcheckResult{
+						{Start: checkTime.Add(-time.Second), End: checkTime, ExitCode: 0, Output: "OK"},
+					},
+				},
+			},
+			Config: &container.Config{
+				Image: "traefik:v3.2",
+				User:  "65532",
+			},
+			HostConfig: &container.HostConfig{
+				ReadonlyRootfs: true,
+				Privileged:     false,
+				GroupAdd:       []string{"1000"},
+				CapAdd:         []string{"NET_BIND_SERVICE"},
+				CapDrop:        []string{"ALL"},
+				SecurityOpt:    []string{"no-new-privileges:true", "seccomp=/etc/docker/seccomp.json", "apparmor=custom-traefik"},
+			},
+			Mounts: []container.MountPoint{
+				// Secret bind mount: Docker leaves Mode empty and RW=false.
+				{Type: mount.TypeBind, Source: "/boot/secrets/cf_token", Destination: "/run/secrets/cf_token", Mode: "", RW: false},
+				{Type: mount.TypeBind, Source: "/mnt/user/appdata/traefik", Destination: "/etc/traefik", Mode: "ro", RW: false},
+				{Type: mount.TypeBind, Source: "/mnt/user/appdata/traefik/acme", Destination: "/acme", Mode: "", RW: true},
+			},
+		}
+		img := &image.InspectResponse{
+			ID:           "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			RepoDigests:  []string{"traefik@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			Architecture: "amd64",
+			Os:           "linux",
+		}
+
+		engine := &composeInspectEngine{container: inspected, image: img}
+		srv := httptest.NewServer(engine)
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		dc := NewDockerController()
+		cfg, err := dc.ContainerConfig(context.Background(), "traefik", false)
+		if err != nil {
+			t.Fatalf("ContainerConfig failed: %v", err)
+		}
+
+		if !cfg.Security.ReadOnly || cfg.Security.Privileged || !cfg.Security.NoNewPrivileges {
+			t.Fatalf("unexpected security flags: %+v", cfg.Security)
+		}
+		if cfg.Security.User != "65532" {
+			t.Fatalf("security.user = %q, want 65532", cfg.Security.User)
+		}
+		if !slices.Equal(cfg.Security.GroupAdd, []string{"1000"}) ||
+			!slices.Equal(cfg.Security.CapAdd, []string{"NET_BIND_SERVICE"}) ||
+			!slices.Equal(cfg.Security.CapDrop, []string{"ALL"}) {
+			t.Fatalf("unexpected security slices: %+v", cfg.Security)
+		}
+		if cfg.Security.Seccomp != "custom" || cfg.Security.AppArmor != "custom" {
+			t.Fatalf("seccomp/apparmor = %q/%q, want custom/custom", cfg.Security.Seccomp, cfg.Security.AppArmor)
+		}
+
+		if cfg.ImageInfo == nil || cfg.ImageInfo.Ref != "traefik:v3.2" ||
+			cfg.ImageInfo.Digest != "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" ||
+			cfg.ImageInfo.Architecture != "amd64" || cfg.ImageInfo.OS != "linux" {
+			t.Fatalf("unexpected image_info: %+v", cfg.ImageInfo)
+		}
+
+		if cfg.Health.Status != "healthy" || cfg.Health.FailingStreak != 0 || cfg.Health.LastCheck == nil || !cfg.Health.LastCheck.Equal(checkTime) {
+			t.Fatalf("unexpected health: %+v", cfg.Health)
+		}
+
+		if len(cfg.Mounts) != 3 {
+			t.Fatalf("len(mounts) = %d, want 3", len(cfg.Mounts))
+		}
+		if cfg.Mounts[0].Mode != "ro" || cfg.Mounts[0].RW {
+			t.Fatalf("secret bind mount not normalized to ro/false: %+v", cfg.Mounts[0])
+		}
+		if cfg.Mounts[1].Mode != "ro" || cfg.Mounts[1].RW {
+			t.Fatalf("ro mount mismatch: %+v", cfg.Mounts[1])
+		}
+		if cfg.Mounts[2].Mode != "rw" || !cfg.Mounts[2].RW {
+			t.Fatalf("rw mount with empty mode not normalized to rw/true: %+v", cfg.Mounts[2])
+		}
+
+		rawJSON, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		js := string(rawJSON)
+		if !strings.Contains(js, `"mode":"ro","rw":false`) {
+			t.Fatalf("expected explicit mode:ro and rw:false in JSON, got %s", js)
+		}
+	})
+
+	t.Run("plain container without healthcheck or hardening", func(t *testing.T) {
+		inspected := container.InspectResponse{
+			ID:              "2222222222223333333333334444444444445555555555556666666666667777",
+			Name:            "/plain",
+			Image:           "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+			Platform:        "linux",
+			State:           &container.State{Status: container.StateRunning},
+			Config:          &container.Config{Image: "alpine:3.20"},
+			HostConfig:      &container.HostConfig{},
+			AppArmorProfile: "",
+		}
+		engine := &composeInspectEngine{container: inspected}
+		srv := httptest.NewServer(engine)
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		dc := NewDockerController()
+		cfg, err := dc.ContainerConfig(context.Background(), "plain", false)
+		if err != nil {
+			t.Fatalf("ContainerConfig failed: %v", err)
+		}
+		if cfg.Security.ReadOnly || cfg.Security.Privileged || cfg.Security.NoNewPrivileges {
+			t.Fatalf("plain container should have false security booleans: %+v", cfg.Security)
+		}
+		if cfg.Security.Seccomp != "default" || cfg.Security.AppArmor != "" {
+			t.Fatalf("plain seccomp/apparmor = %q/%q, want default/empty", cfg.Security.Seccomp, cfg.Security.AppArmor)
+		}
+		if cfg.Health.Status != "none" || cfg.Health.FailingStreak != 0 || cfg.Health.LastCheck != nil {
+			t.Fatalf("expected explicit health status none, got %+v", cfg.Health)
+		}
+		if cfg.ImageInfo == nil || cfg.ImageInfo.Digest != inspected.Image || cfg.ImageInfo.OS != "linux" {
+			t.Fatalf("expected graceful image_info fallback when ImageInspect 404s: %+v", cfg.ImageInfo)
+		}
+
+		rawJSON, err := json.Marshal(cfg.Security)
+		if err != nil {
+			t.Fatal(err)
+		}
+		js := string(rawJSON)
+		if strings.Contains(js, `:null`) {
+			t.Fatalf("security slices must serialize as [], not null: %s", js)
+		}
+	})
+
+	t.Run("seccomp and apparmor classification matrix", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			privileged   bool
+			securityOpt  []string
+			appArmorProf string
+			wantNoNew    bool
+			wantSeccomp  string
+			wantAppArmor string
+		}{
+			{
+				name:         "privileged defaults seccomp unconfined",
+				privileged:   true,
+				wantSeccomp:  "unconfined",
+				wantAppArmor: "",
+			},
+			{
+				name:         "unconfined seccomp and docker-default apparmor",
+				securityOpt:  []string{"seccomp=unconfined", "no-new-privileges=false"},
+				appArmorProf: "docker-default",
+				wantNoNew:    false,
+				wantSeccomp:  "unconfined",
+				wantAppArmor: "default",
+			},
+			{
+				name:         "bare no-new-privileges and unconfined apparmor",
+				securityOpt:  []string{"no-new-privileges", "apparmor:unconfined"},
+				wantNoNew:    true,
+				wantSeccomp:  "default",
+				wantAppArmor: "unconfined",
+			},
+			{
+				name:         "apparmor profile custom without security_opt",
+				appArmorProf: "my-custom-profile",
+				wantSeccomp:  "default",
+				wantAppArmor: "custom",
+			},
+			{
+				name:         "seccomp builtin and label with colon",
+				securityOpt:  []string{"seccomp=builtin", "label=user:container_u", "apparmor=default"},
+				wantSeccomp:  "default",
+				wantAppArmor: "default",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				sec := buildContainerSecurityConfig(container.InspectResponse{
+					AppArmorProfile: tc.appArmorProf,
+					HostConfig: &container.HostConfig{
+						Privileged:  tc.privileged,
+						SecurityOpt: tc.securityOpt,
+					},
+				})
+				if sec.NoNewPrivileges != tc.wantNoNew || sec.Seccomp != tc.wantSeccomp || sec.AppArmor != tc.wantAppArmor {
+					t.Fatalf("got (noNew=%v, seccomp=%q, apparmor=%q), want (%v, %q, %q)",
+						sec.NoNewPrivileges, sec.Seccomp, sec.AppArmor, tc.wantNoNew, tc.wantSeccomp, tc.wantAppArmor)
+				}
+			})
+		}
+	})
+
+	t.Run("image manifest descriptor, digest matching, and health edge cases", func(t *testing.T) {
+		imgInfo := buildContainerImageInfo(container.InspectResponse{
+			Config: &container.Config{Image: "ghcr.io/org/app@sha256:1111111111111111111111111111111111111111111111111111111111111111"},
+			ImageManifestDescriptor: &ocispec.Descriptor{
+				Digest:   digest.Digest("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"),
+				Platform: &ocispec.Platform{Architecture: "arm64", OS: "linux"},
+			},
+		}, nil)
+		if imgInfo == nil || imgInfo.Digest != "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" || imgInfo.Architecture != "arm64" || imgInfo.OS != "linux" {
+			t.Fatalf("unexpected manifest descriptor image_info: %+v", imgInfo)
+		}
+		if empty := buildContainerImageInfo(container.InspectResponse{}, nil); empty != nil {
+			t.Fatalf("expected nil for empty image info, got %+v", empty)
+		}
+		if got := resolveImageDigest("ghcr.io/org/app:latest", []string{"other@sha256:1111", "ghcr.io/org/app@sha256:2222"}, "sha256:fallback"); got != "sha256:2222" {
+			t.Fatalf("resolveImageDigest matched wrong repo digest: %q", got)
+		}
+		if got := resolveImageDigest("local/app:dev", []string{"malformed-entry"}, "sha256:localid"); got != "sha256:localid" {
+			t.Fatalf("resolveImageDigest fallback failed: %q", got)
+		}
+
+		health := ExtractContainerHealth(&container.State{
+			Health: &container.Health{
+				Status:        container.Starting,
+				FailingStreak: 1,
+				Log: []*container.HealthcheckResult{
+					{Start: checkTime},
+					nil,
+				},
+			},
+		})
+		if health.Status != "starting" || health.FailingStreak != 1 || health.LastCheck == nil || !health.LastCheck.Equal(checkTime) {
+			t.Fatalf("unexpected start-only health extraction: %+v", health)
+		}
+	})
 }

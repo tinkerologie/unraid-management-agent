@@ -591,7 +591,7 @@ func (s *Server) registerMonitoringTools() {
 	// Get specific container info tool
 	addToolDirect(s, &mcp.Tool{
 		Name:        "get_container_info",
-		Description: "Get a Docker container by its current ID or name, including its native catalog link when available",
+		Description: "Get a Docker container by its current ID or name, including structured runtime health and native catalog link when available",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerArgs) (*mcp.CallToolResult, any, error) {
 		detail, err := s.cacheProvider.GetDockerContainer(ctx, args.ContainerID)
@@ -607,7 +607,7 @@ func (s *Server) registerMonitoringTools() {
 	// Get live container configuration tool
 	addToolDirect(s, &mcp.Tool{
 		Name:        "get_container_config",
-		Description: "Get live inspected effective configuration (env, labels, cmd, entrypoint, user, working_dir, mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true.", // pragma: allowlist secret
+		Description: "Get live inspected effective configuration (security controls, resolved image digest/platform, runtime health, env, labels, cmd, entrypoint, user, working_dir, normalized mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true.", // pragma: allowlist secret
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerConfigArgs) (*mcp.CallToolResult, any, error) {
 		if args.ContainerID == "" {
@@ -1392,7 +1392,7 @@ func (s *Server) registerNewMonitoringTools() {
 	// List processes
 	addToolDirect(s, &mcp.Tool{
 		Name:        "list_processes",
-		Description: "List running processes on the Unraid server sorted by CPU or memory usage.",
+		Description: "List running processes on the Unraid server with optional server-side filtering (name, command, pid, user), deterministic sorting (cpu, memory, pid, name), offset/limit pagination, and compact projection.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPProcessListArgs) (*mcp.CallToolResult, any, error) {
 		sortBy := args.SortBy
@@ -1400,12 +1400,25 @@ func (s *Server) registerNewMonitoringTools() {
 			sortBy = "cpu"
 		}
 		limit := args.Limit
-		if limit <= 0 {
+		if limit == 0 {
 			limit = 50
 		}
-		logger.Info("MCP: Listing processes (sort=%s, limit=%d)", sortBy, limit)
+		if limit > 500 {
+			limit = 500
+		}
+		opts := dto.ProcessListOptions{
+			SortBy:  sortBy,
+			Name:    args.Name,
+			Command: args.Command,
+			PID:     args.PID,
+			User:    args.User,
+			Offset:  args.Offset,
+			Limit:   limit,
+			Compact: args.Compact,
+		}
+		logger.Info("MCP: Listing processes (sort=%s, limit=%d, offset=%d)", sortBy, limit, args.Offset)
 		processCtrl := controllers.NewProcessController()
-		result, err := processCtrl.ListProcesses(sortBy, limit)
+		result, err := processCtrl.ListProcessesWithOptions(opts)
 		if err != nil {
 			return textResult(fmt.Sprintf("Failed to list processes: %v", err)), nil, nil
 		}
@@ -1417,7 +1430,7 @@ func (s *Server) registerNewMonitoringTools() {
 		Name:        "list_process_io",
 		Description: "List the top processes by current disk I/O rate (bytes/sec), sampled from /proc. Useful for finding what is driving disk activity.",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPProcessListArgs) (*mcp.CallToolResult, any, error) {
+	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPProcessIOArgs) (*mcp.CallToolResult, any, error) {
 		limit := args.Limit
 		if limit <= 0 {
 			limit = 20

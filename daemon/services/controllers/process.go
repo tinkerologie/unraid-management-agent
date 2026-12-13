@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -14,29 +15,63 @@ import (
 )
 
 // ProcessController provides operations for listing running processes.
-type ProcessController struct{}
+type ProcessController struct {
+	// execCommand runs ps; nil defaults to lib.ExecCommand (tests inject a fake).
+	execCommand func(command string, args ...string) ([]string, error)
+}
+
+// ErrInvalidProcessQuery indicates an invalid filter, sort, or pagination parameter.
+var ErrInvalidProcessQuery = errors.New("invalid process query")
 
 // NewProcessController creates a new process controller.
 func NewProcessController() *ProcessController {
 	return &ProcessController{}
 }
 
-// ListProcesses returns all running processes on the system.
-func (pc *ProcessController) ListProcesses(sortBy string, limit int) (*dto.ProcessList, error) {
-	logger.Debug("Process: Listing running processes (sortBy=%s, limit=%d)", sortBy, limit)
+func (pc *ProcessController) runCommand(command string, args ...string) ([]string, error) {
+	if pc.execCommand != nil {
+		return pc.execCommand(command, args...)
+	}
+	return lib.ExecCommand(command, args...)
+}
 
-	// Use ps to get process list with key fields
-	// aux format: USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
-	lines, err := lib.ExecCommand("/bin/ps", "aux", "--sort=-pcpu")
+// ListProcesses returns running processes sorted and bounded by limit.
+func (pc *ProcessController) ListProcesses(sortBy string, limit int) (*dto.ProcessList, error) {
+	return pc.ListProcessesWithOptions(dto.ProcessListOptions{
+		SortBy: sortBy,
+		Limit:  limit,
+	})
+}
+
+// ListProcessesWithOptions returns running processes with server-side filtering,
+// deterministic sorting, offset/limit pagination, and optional compact projection.
+func (pc *ProcessController) ListProcessesWithOptions(opts dto.ProcessListOptions) (*dto.ProcessList, error) {
+	if err := lib.ValidateProcessQuery(opts.SortBy, opts.Name, opts.Command, opts.User, opts.PID, opts.Offset, opts.Limit); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidProcessQuery, err)
+	}
+
+	sortBy := strings.ToLower(strings.TrimSpace(opts.SortBy))
+	if sortBy == "" {
+		sortBy = "cpu"
+	}
+
+	logger.Debug("Process: Listing running processes (sortBy=%s, limit=%d, offset=%d)", sortBy, opts.Limit, opts.Offset)
+
+	// Request a full-width username column (user:64) and single-token start_time
+	// (matching ps aux's START column, e.g. "Dec01" or "14:23") so long usernames
+	// are never truncated and older processes never split START across two words.
+	// Columns match ps aux order: USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND
+	lines, err := pc.runCommand("/bin/ps", "-eo", "user:64,pid,pcpu,pmem,vsz,rss,tty,stat,start_time,time,args", "--sort=-pcpu")
 	if err != nil {
 		return nil, fmt.Errorf("failed to list processes: %w", err)
 	}
 
-	result := &dto.ProcessList{
-		Processes: make([]dto.ProcessInfo, 0),
-		Timestamp: time.Now(),
-	}
+	nameFilter := strings.ToLower(strings.TrimSpace(opts.Name))
+	cmdFilter := strings.ToLower(strings.TrimSpace(opts.Command))
+	userFilter := strings.TrimSpace(opts.User)
+	hasFilter := nameFilter != "" || cmdFilter != "" || opts.PID != nil || userFilter != ""
 
+	matched := make([]dto.ProcessInfo, 0, len(lines))
 	for i, line := range lines {
 		// Skip header line
 		if i == 0 {
@@ -48,25 +83,63 @@ func (pc *ProcessController) ListProcesses(sortBy string, limit int) (*dto.Proce
 			continue
 		}
 
-		result.Processes = append(result.Processes, *proc)
+		if opts.PID != nil && proc.PID != *opts.PID {
+			continue
+		}
+		if userFilter != "" && proc.User != userFilter {
+			continue
+		}
+		if nameFilter != "" && !strings.Contains(strings.ToLower(proc.Command), nameFilter) {
+			continue
+		}
+		if cmdFilter != "" && !strings.Contains(strings.ToLower(proc.Command), cmdFilter) {
+			continue
+		}
+
+		matched = append(matched, *proc)
 	}
 
-	result.TotalCount = len(result.Processes)
+	totalMatches := len(matched)
 
-	// Sort if requested (ps already sorts by CPU by default)
-	switch sortBy {
-	case "memory":
-		sortProcessesByMemory(result.Processes)
-	case "pid":
-		sortProcessesByPID(result.Processes)
+	// Sort deterministically with PID ascending as tie-breaker so offset pagination is stable.
+	sortProcesses(matched, sortBy)
+
+	// Apply offset and limit pagination.
+	var page []dto.ProcessInfo
+	if opts.Offset >= len(matched) {
+		page = make([]dto.ProcessInfo, 0)
+	} else {
+		end := len(matched)
+		if opts.Limit > 0 && opts.Offset+opts.Limit < end {
+			end = opts.Offset + opts.Limit
+		}
+		page = matched[opts.Offset:end]
 	}
 
-	// Apply limit
-	if limit > 0 && limit < len(result.Processes) {
-		result.Processes = result.Processes[:limit]
+	hasMore := opts.Limit > 0 && opts.Offset+len(page) < totalMatches
+
+	// Compact defaults to true when any filter is supplied, false for unfiltered top-N calls.
+	compact := hasFilter
+	if opts.Compact != nil {
+		compact = *opts.Compact
+	}
+	if compact {
+		for i := range page {
+			page[i].SetCompact(true)
+		}
 	}
 
-	logger.Debug("Process: Found %d processes", result.TotalCount)
+	result := &dto.ProcessList{
+		Processes:  page,
+		TotalCount: totalMatches,
+		Offset:     opts.Offset,
+		Limit:      opts.Limit,
+		HasMore:    hasMore,
+		Compact:    compact,
+		Timestamp:  time.Now(),
+	}
+
+	logger.Debug("Process: Found %d matching processes (returning %d)", result.TotalCount, len(result.Processes))
 	return result, nil
 }
 
@@ -229,24 +302,35 @@ func parseProcessLine(line string) (*dto.ProcessInfo, error) {
 	}, nil
 }
 
-// sortProcessesByMemory sorts processes by memory usage descending.
-func sortProcessesByMemory(procs []dto.ProcessInfo) {
-	for i := range procs {
-		for j := i + 1; j < len(procs); j++ {
-			if procs[j].MemoryPercent > procs[i].MemoryPercent {
-				procs[i], procs[j] = procs[j], procs[i]
+// sortProcesses sorts processes deterministically using PID ascending as tie-breaker.
+func sortProcesses(procs []dto.ProcessInfo, sortBy string) {
+	switch sortBy {
+	case "memory":
+		sort.SliceStable(procs, func(i, j int) bool {
+			if procs[i].MemoryPercent != procs[j].MemoryPercent {
+				return procs[i].MemoryPercent > procs[j].MemoryPercent
 			}
-		}
-	}
-}
-
-// sortProcessesByPID sorts processes by PID ascending.
-func sortProcessesByPID(procs []dto.ProcessInfo) {
-	for i := range procs {
-		for j := i + 1; j < len(procs); j++ {
-			if procs[j].PID < procs[i].PID {
-				procs[i], procs[j] = procs[j], procs[i]
+			return procs[i].PID < procs[j].PID
+		})
+	case "pid":
+		sort.SliceStable(procs, func(i, j int) bool {
+			return procs[i].PID < procs[j].PID
+		})
+	case "name":
+		sort.SliceStable(procs, func(i, j int) bool {
+			li := strings.ToLower(procs[i].Command)
+			lj := strings.ToLower(procs[j].Command)
+			if li != lj {
+				return li < lj
 			}
-		}
+			return procs[i].PID < procs[j].PID
+		})
+	default: // "cpu"
+		sort.SliceStable(procs, func(i, j int) bool {
+			if procs[i].CPUPercent != procs[j].CPUPercent {
+				return procs[i].CPUPercent > procs[j].CPUPercent
+			}
+			return procs[i].PID < procs[j].PID
+		})
 	}
 }

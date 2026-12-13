@@ -14,10 +14,12 @@ import (
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/image"
 )
 
 type composeInspectEngine struct {
 	container container.InspectResponse
+	image     *image.InspectResponse
 	listItems []container.Summary
 	notFound  bool
 }
@@ -39,6 +41,15 @@ func (e *composeInspectEngine) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(e.container)
+		return
+	}
+	if strings.Contains(r.URL.Path, "/images/") && strings.HasSuffix(r.URL.Path, "/json") {
+		if e.image != nil {
+			_ = json.NewEncoder(w).Encode(e.image)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such image"})
 		return
 	}
 	w.WriteHeader(http.StatusNotFound)
