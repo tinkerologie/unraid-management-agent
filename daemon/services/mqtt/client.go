@@ -20,6 +20,10 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
+// defaultConnectRetryInterval is the delay between initial connection attempts
+// when AutoReconnect is enabled and the broker is not yet reachable.
+const defaultConnectRetryInterval = 10 * time.Second
+
 // Client represents an MQTT client that publishes Unraid metrics and events.
 type Client struct {
 	// PSU state ordering is independent of the bounded discovery worker.
@@ -30,6 +34,7 @@ type Client struct {
 	psuMu               sync.Mutex
 	config              *dto.MQTTConfig
 	client              pahomqtt.Client
+	clientMu            sync.RWMutex
 	mu                  sync.RWMutex
 	connected           atomic.Bool
 	startTime           time.Time
@@ -55,6 +60,11 @@ type Client struct {
 	// Protected by mu.
 	connectCancel  context.CancelFunc
 	connectContext context.Context // protected by mu; cancels work from the prior connection
+	// retryCancel and retryDone manage an active background initial-connect retry loop.
+	// Protected by mu.
+	retryCancel          context.CancelFunc
+	retryDone            chan struct{}
+	connectRetryInterval time.Duration
 	// zfsPublishMu orders legacy retained deletions against writes to the
 	// aggregate topic that used to share the same per-pool address.
 	zfsPublishMu sync.Mutex
@@ -148,13 +158,14 @@ func ResolveClientID(configured, hostname string) string {
 }
 
 // Connect establishes a connection to the MQTT broker.
+// When AutoReconnect is enabled, initial connection attempts run in the
+// background with a 10-second retry interval so startup never blocks while the
+// broker is unavailable. When AutoReconnect is false, Connect performs a single
+// attempt without holding the client mutex across network I/O.
 func (c *Client) Connect(ctx context.Context) error {
 	if !c.config.Enabled {
 		return nil
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
 
 	opts := pahomqtt.NewClientOptions()
 	opts.AddBroker(c.config.Broker)
@@ -189,25 +200,118 @@ func (c *Client) Connect(ctx context.Context) error {
 		logger.Debug("MQTT: Attempting to reconnect...")
 	})
 
-	c.client = pahomqtt.NewClient(opts)
+	pahoClient := pahomqtt.NewClient(opts)
+
+	c.mu.Lock()
+	if c.retryCancel != nil {
+		c.retryCancel()
+		c.retryCancel = nil
+	}
+	prevRetryDone := c.retryDone
+	c.retryDone = nil
+	c.clientMu.Lock()
+	c.client = pahoClient
+	c.clientMu.Unlock()
 	c.startTime = time.Now()
+	retryCtx, retryCancel := context.WithCancel(ctx)
+	c.retryCancel = retryCancel
+
+	if c.config.AutoReconnect {
+		interval := c.connectRetryInterval
+		if interval <= 0 {
+			interval = defaultConnectRetryInterval
+		}
+		done := make(chan struct{})
+		c.retryDone = done
+		c.mu.Unlock()
+
+		if prevRetryDone != nil {
+			<-prevRetryDone
+		}
+
+		logger.Info("MQTT: Connecting to broker %s as client %q...", c.config.Broker, c.clientID())
+		go c.connectWithRetry(retryCtx, pahoClient, interval, done)
+		return nil
+	}
+	c.mu.Unlock()
+
+	if prevRetryDone != nil {
+		<-prevRetryDone
+	}
 
 	logger.Info("MQTT: Connecting to broker %s as client %q...", c.config.Broker, c.clientID())
 
-	token := c.client.Connect()
+	token := pahoClient.Connect()
 
-	// Wait for either the broker acknowledgment or caller cancellation.
+	// Wait for either the broker acknowledgment or caller cancellation without holding c.mu.
 	select {
-	case <-ctx.Done():
-		return fmt.Errorf("connection cancelled: %w", ctx.Err())
+	case <-retryCtx.Done():
+		pahoClient.Disconnect(250)
+		c.mu.Lock()
+		c.lastError = retryCtx.Err().Error()
+		c.mu.Unlock()
+		return fmt.Errorf("connection cancelled: %w", retryCtx.Err())
 	case <-token.Done():
 		if token.Error() != nil {
+			c.mu.Lock()
 			c.lastError = token.Error().Error()
+			c.mu.Unlock()
 			return fmt.Errorf("failed to connect: %w", token.Error())
 		}
 	}
 
 	return nil
+}
+
+// connectWithRetry retries the initial broker connection until it succeeds or
+// ctx is cancelled, never holding c.mu while waiting on network I/O or timers.
+func (c *Client) connectWithRetry(ctx context.Context, pahoClient pahomqtt.Client, interval time.Duration, done chan struct{}) {
+	defer close(done)
+	defer func() {
+		if r := recover(); r != nil {
+			logger.LogPanicWithStack("MQTT initial connect retry goroutine", r)
+		}
+	}()
+
+	var lastLoggedErr string
+	for {
+		if ctx.Err() != nil {
+			pahoClient.Disconnect(250)
+			return
+		}
+
+		token := pahoClient.Connect()
+		select {
+		case <-ctx.Done():
+			pahoClient.Disconnect(250)
+			return
+		case <-token.Done():
+		}
+
+		if err := token.Error(); err == nil {
+			return
+		} else {
+			errMsg := err.Error()
+			c.mu.Lock()
+			c.lastError = errMsg
+			c.mu.Unlock()
+			if errMsg != lastLoggedErr {
+				logger.Warning("MQTT: Failed to connect to broker %s (retrying every %s): %v", c.config.Broker, interval, err)
+				lastLoggedErr = errMsg
+			} else {
+				logger.Debug("MQTT: Still unable to connect to broker %s (retrying in %s): %v", c.config.Broker, interval, err)
+			}
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			pahoClient.Disconnect(250)
+			return
+		case <-timer.C:
+		}
+	}
 }
 
 // handleConnect is called when connection is established.
@@ -298,16 +402,16 @@ func (c *Client) handleDisconnect(err error) {
 	}
 }
 
-// Disconnect closes the MQTT connection gracefully.
+// Disconnect closes the MQTT connection gracefully and stops any active
+// background initial-connect retry loop.
 func (c *Client) Disconnect() {
 	c.mu.Lock()
-	disconnected := false
-	defer func() {
-		c.mu.Unlock()
-		if disconnected {
-			c.notifyConnState()
-		}
-	}()
+	if c.retryCancel != nil {
+		c.retryCancel()
+		c.retryCancel = nil
+	}
+	retryDone := c.retryDone
+	c.retryDone = nil
 
 	// Cancel any in-flight connect goroutines.
 	if c.connectCancel != nil {
@@ -315,14 +419,28 @@ func (c *Client) Disconnect() {
 		c.connectCancel = nil
 	}
 
-	if c.client != nil && c.client.IsConnected() {
-		// Publish offline status
+	c.clientMu.RLock()
+	pahoClient := c.client
+	c.clientMu.RUnlock()
+	wasConnected := pahoClient != nil && pahoClient.IsConnected()
+	if wasConnected {
+		c.connected.Store(false)
+	}
+	c.mu.Unlock()
+
+	if wasConnected {
+		// Publish offline status before tearing down the socket.
 		availabilityTopic := c.buildTopic("availability")
 		_ = c.publish(availabilityTopic, "offline", true)
-
-		c.client.Disconnect(250)
-		c.connected.Store(false)
-		disconnected = true
+	}
+	if pahoClient != nil {
+		pahoClient.Disconnect(250)
+	}
+	if retryDone != nil {
+		<-retryDone
+	}
+	if wasConnected {
+		c.notifyConnState()
 		logger.Info("MQTT: Disconnected from broker")
 	}
 }
@@ -730,7 +848,10 @@ func (c *Client) shouldPublish() bool {
 
 // publish publishes a string payload to the specified topic.
 func (c *Client) publish(topic, payload string, retained bool) error {
-	if c.client == nil {
+	c.clientMu.RLock()
+	pahoClient := c.client
+	c.clientMu.RUnlock()
+	if pahoClient == nil {
 		return fmt.Errorf("MQTT client not initialized")
 	}
 
@@ -741,7 +862,7 @@ func (c *Client) publish(topic, payload string, retained bool) error {
 		defer c.zfsPublishMu.Unlock()
 	}
 
-	token := c.client.Publish(topic, normalizeQoS(c.config.QoS), retained, payload)
+	token := pahoClient.Publish(topic, normalizeQoS(c.config.QoS), retained, payload)
 	completed := token.WaitTimeout(5 * time.Second)
 	if trackAggregate && (!completed || token.Error() == nil) {
 		// A timed-out write may still reach the broker. Protect the aggregate

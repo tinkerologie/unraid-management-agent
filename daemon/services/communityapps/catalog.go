@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"gopkg.in/ini.v1"
 
@@ -23,13 +24,13 @@ import (
 )
 
 const (
-	pluginDirectory = "boot/config/plugins/community.applications"
-	pluginManifest  = pluginDirectory + ".plg"
-	catalogPath     = "tmp/community.applications/tempFiles/templates_new.json"
-	osVersionPath   = "etc/unraid-version"
-	supportedBuild  = "2026.07.21"
-	settingsPath    = pluginDirectory + "/community.applications.cfg"
-	onboardingPath  = pluginDirectory + "/accepted"
+	pluginDirectory   = "boot/config/plugins/community.applications"
+	pluginManifest    = pluginDirectory + ".plg"
+	catalogPath       = "tmp/community.applications/tempFiles/templates_new.json"
+	osVersionPath     = "etc/unraid-version"
+	minSupportedBuild = "2026.07.21"
+	settingsPath      = pluginDirectory + "/community.applications.cfg"
+	onboardingPath    = pluginDirectory + "/accepted"
 
 	maxCatalogBytes  = 64 << 20
 	maxSettingsBytes = 256 << 10
@@ -58,7 +59,7 @@ var (
 		Code: "catalog_unavailable", Message: "Community Applications catalog unavailable. Open the Unraid Apps tab to load it, then retry.",
 	}
 	ErrCatalogUnsupported = &Problem{
-		Code: "catalog_unsupported", Message: "Community Applications catalog layout or build unsupported. This agent supports CA " + supportedBuild + " on Unraid 7.2 and later.",
+		Code: "catalog_unsupported", Message: "Community Applications catalog layout or build unsupported. This agent supports CA " + minSupportedBuild + " and later on Unraid 7.2 and later.",
 	}
 	ErrListingUnavailable = &Problem{
 		Code: "listing_unavailable", Message: "The listing is absent from the current filtered catalog. Search Community Applications again.",
@@ -72,7 +73,7 @@ var (
 )
 
 var (
-	buildEntity   = regexp.MustCompile(`<!ENTITY\s+version\s+["']([0-9]{4}\.[0-9]{2}\.[0-9]{2})["']\s*>`)
+	buildEntity   = regexp.MustCompile(`<!ENTITY\s+version\s+["'](([0-9]{4}\.[0-9]{2}\.[0-9]{2})[a-z]*)["']\s*>`)
 	unraidRelease = regexp.MustCompile(`^([0-9]+)\.([0-9]+)(?:\.|$)`)
 )
 
@@ -155,6 +156,7 @@ type Inspection struct {
 // ResolvedTemplate allows the install service to use the exact published
 // template and check current host policy. Public callers use Inspection.
 type ResolvedTemplate struct {
+	CAVersion          string
 	Listing            Listing
 	Template           Template
 	OnboardingAccepted bool
@@ -213,12 +215,12 @@ func (c *Catalog) Search(ctx context.Context, query string) (SearchResult, error
 	if lib.ValidateMaxLength(query, "search", 256) != nil || strings.ContainsRune(query, 0) {
 		return SearchResult{}, ErrInvalidSearch
 	}
-	entries, policy, err := c.load(ctx)
+	entries, policy, caVersion, err := c.load(ctx)
 	if err != nil {
 		return SearchResult{}, err
 	}
 	query = strings.ToLower(strings.TrimSpace(query))
-	result := SearchResult{CAVersion: supportedBuild, Listings: make([]Listing, 0)}
+	result := SearchResult{CAVersion: caVersion, Listings: make([]Listing, 0)}
 	for _, entry := range entries {
 		if !entry.visible(policy) || !entry.matches(query) {
 			continue
@@ -257,7 +259,7 @@ func (c *Catalog) Inspect(ctx context.Context, reference string) (Inspection, er
 		}
 	}
 	return Inspection{
-		CAVersion: supportedBuild, Listing: resolved.Listing, Network: resolved.Template.Network,
+		CAVersion: resolved.CAVersion, Listing: resolved.Listing, Network: resolved.Template.Network,
 		Fields: fields, OnboardingAccepted: resolved.OnboardingAccepted, EligibilityIssues: issues,
 	}, nil
 }
@@ -271,7 +273,7 @@ func (c *Catalog) Resolve(ctx context.Context, reference string) (ResolvedTempla
 	if _, err := hex.DecodeString(reference); err != nil {
 		return ResolvedTemplate{}, ErrInvalidReference
 	}
-	entries, policy, err := c.load(ctx)
+	entries, policy, caVersion, err := c.load(ctx)
 	if err != nil {
 		return ResolvedTemplate{}, err
 	}
@@ -287,7 +289,7 @@ func (c *Catalog) Resolve(ctx context.Context, reference string) (ResolvedTempla
 		template.Config = slices.Clone(template.Config)
 		template.RuntimeIssues = slices.Clone(template.RuntimeIssues)
 		return ResolvedTemplate{
-			Listing: candidate.listing(), Template: template, OnboardingAccepted: err == nil,
+			CAVersion: caVersion, Listing: candidate.listing(), Template: template, OnboardingAccepted: err == nil,
 			PolicyIssues: candidate.policyIssues(),
 		}, nil
 	}
@@ -311,24 +313,43 @@ func (s selection) policyIssues() []string {
 	return issues
 }
 
-func (c *Catalog) load(ctx context.Context) ([]selection, catalogPolicy, error) {
+func (c *Catalog) load(ctx context.Context) ([]selection, catalogPolicy, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, catalogPolicy{}, err
+		return nil, catalogPolicy{}, "", err
 	}
 	buildManifest, err := c.readSettings(pluginManifest)
 	if err != nil {
-		return nil, catalogPolicy{}, ErrCatalogUnavailable
+		return nil, catalogPolicy{}, "", ErrCatalogUnavailable
 	}
-	match := buildEntity.FindSubmatch(buildManifest)
-	if len(match) != 2 || string(match[1]) != supportedBuild || !c.supportedUnraid() {
-		return nil, catalogPolicy{}, ErrCatalogUnsupported
+	caVersion, ok := parseSupportedCABuild(buildManifest)
+	if !ok || !c.supportedUnraid() {
+		return nil, catalogPolicy{}, "", ErrCatalogUnsupported
 	}
 	entries, err := c.loadEntries(ctx)
 	if err != nil {
-		return nil, catalogPolicy{}, err
+		return nil, catalogPolicy{}, "", err
 	}
 	policy, err := c.loadPolicy()
-	return entries, policy, err
+	return entries, policy, caVersion, err
+}
+
+// parseSupportedCABuild extracts the CA plugin version entity from manifest
+// bytes and validates that its YYYY.MM.DD date is a valid calendar date on or
+// after minSupportedBuild, accepting optional trailing lowercase hotfix letters.
+func parseSupportedCABuild(buildManifest []byte) (string, bool) {
+	match := buildEntity.FindSubmatch(buildManifest)
+	if len(match) != 3 {
+		return "", false
+	}
+	fullVersion := string(match[1])
+	datePart := string(match[2])
+	if _, err := time.Parse("2006.01.02", datePart); err != nil {
+		return "", false
+	}
+	if datePart < minSupportedBuild {
+		return "", false
+	}
+	return fullVersion, true
 }
 
 func (c *Catalog) supportedUnraid() bool {

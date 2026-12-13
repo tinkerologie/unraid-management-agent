@@ -603,18 +603,12 @@ func (o *Orchestrator) initializeMQTT(ctx context.Context, wg *sync.WaitGroup, a
 	// Create MQTT client
 	o.mqttClient = mqtt.NewClient(mqttConfig, hostname, o.ctx.Version, o.ctx)
 
-	// Connect to broker
-	if err := o.mqttClient.Connect(ctx); err != nil {
-		logger.Error("Failed to connect to MQTT broker: %v", err)
-		return
-	}
-
-	logger.Success("MQTT client connected to %s", o.ctx.MQTTConfig.Broker)
-
-	// Set MQTT client on API server for REST endpoints
+	// Always expose the MQTT client to the API server and wire the event
+	// subscriber whenever MQTT is enabled, even if the broker is not reachable
+	// yet at boot (#387). While disconnected, the subscriber skips publishes and
+	// Dynamic-mode demand remains inactive until handleConnect() fires.
 	apiServer.SetMQTTClient(o.mqttClient)
 
-	// Start MQTT event subscriber
 	ready := make(chan struct{})
 	var readyOnce sync.Once
 	signalReady := func() { readyOnce.Do(func() { close(ready) }) }
@@ -630,7 +624,16 @@ func (o *Orchestrator) initializeMQTT(ctx context.Context, wg *sync.WaitGroup, a
 	select {
 	case <-ready:
 	case <-ctx.Done():
+		return
 	}
+
+	// Connect to broker (background retry when AutoReconnect is enabled).
+	if err := o.mqttClient.Connect(ctx); err != nil {
+		logger.Error("Failed to connect to MQTT broker: %v", err)
+		return
+	}
+
+	logger.Info("MQTT client connecting to %s", o.ctx.MQTTConfig.Broker)
 }
 
 // mqttBinding connects a topic to its MQTT publish function.

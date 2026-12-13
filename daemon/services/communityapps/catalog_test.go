@@ -116,9 +116,21 @@ func TestSearchCatalogStates(t *testing.T) {
 			t.Helper()
 			writeFixtureFile(t, root, cacheFile, nil)
 		}, communityapps.ErrCatalogUnavailable},
-		{"unsupported build", func(t *testing.T, root string) {
+		{"unsupported older build", func(t *testing.T, root string) {
 			t.Helper()
-			writeFixtureFile(t, root, pluginFile, []byte(`<!ENTITY version "2026.11.19">`))
+			writeFixtureFile(t, root, pluginFile, []byte(`<!ENTITY version "2026.07.20">`))
+		}, communityapps.ErrCatalogUnsupported},
+		{"unsupported older hotfix build", func(t *testing.T, root string) {
+			t.Helper()
+			writeFixtureFile(t, root, pluginFile, []byte(`<!ENTITY version "2026.07.20a">`))
+		}, communityapps.ErrCatalogUnsupported},
+		{"malformed build version", func(t *testing.T, root string) {
+			t.Helper()
+			writeFixtureFile(t, root, pluginFile, []byte(`<!ENTITY version "2026.13.40">`))
+		}, communityapps.ErrCatalogUnsupported},
+		{"missing version entity", func(t *testing.T, root string) {
+			t.Helper()
+			writeFixtureFile(t, root, pluginFile, []byte(`<PLUGIN name="community.applications"/>`))
 		}, communityapps.ErrCatalogUnsupported},
 		{"Unraid below baseline", func(t *testing.T, root string) {
 			t.Helper()
@@ -142,6 +154,48 @@ func TestSearchCatalogStates(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSearchAndInspectSupportNewerAndHotfixCABuilds(t *testing.T) {
+	if !strings.Contains(communityapps.ErrCatalogUnsupported.Message, "CA 2026.07.21 and later") {
+		t.Fatalf("unexpected ErrCatalogUnsupported message: %q", communityapps.ErrCatalogUnsupported.Message)
+	}
+	if communityapps.ErrCatalogUnsupported.Code != "catalog_unsupported" {
+		t.Fatalf("unexpected ErrCatalogUnsupported code: %q", communityapps.ErrCatalogUnsupported.Code)
+	}
+
+	for _, version := range []string{"2026.07.21", "2026.07.21a", "2026.11.22", "2026.11.22b"} {
+		t.Run("supported build "+version, func(t *testing.T) {
+			root := communityappstest.CopyHost(t)
+			writeFixtureFile(t, root, pluginFile, fmt.Appendf(nil, `<!ENTITY version %q>`, version))
+			catalog := communityapps.NewCatalog(os.DirFS(root))
+
+			searchRes, err := catalog.Search(t.Context(), "fixture")
+			if err != nil {
+				t.Fatalf("Search(%s) failed: %v", version, err)
+			}
+			if searchRes.CAVersion != version || len(searchRes.Listings) != 2 {
+				t.Fatalf("Search(%s) got ca_version=%q listings=%d, want %q and 2", version, searchRes.CAVersion, len(searchRes.Listings), version)
+			}
+
+			inspectRes, err := catalog.Inspect(t.Context(), searchRes.Listings[0].Reference)
+			if err != nil {
+				t.Fatalf("Inspect(%s) failed: %v", version, err)
+			}
+			if inspectRes.CAVersion != version {
+				t.Fatalf("Inspect(%s) got ca_version=%q, want %q", version, inspectRes.CAVersion, version)
+			}
+		})
+	}
+
+	t.Run("newer build still fails closed on unsupported catalog payload", func(t *testing.T) {
+		root := communityappstest.CopyHost(t)
+		writeFixtureFile(t, root, pluginFile, []byte(`<!ENTITY version "2026.11.22">`))
+		writeFixtureFile(t, root, cacheFile, []byte(`a:1:{i:0;O:4:"Demo":0:{}}`))
+		if _, err := communityapps.NewCatalog(os.DirFS(root)).Search(t.Context(), "fixture"); !errors.Is(err, communityapps.ErrCatalogUnsupported) {
+			t.Fatalf("expected ErrCatalogUnsupported on corrupted newer catalog, got %v", err)
+		}
+	})
 }
 
 func TestInspectRedactsPublishedSettingsAndExplainsEligibility(t *testing.T) {
