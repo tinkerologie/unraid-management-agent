@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Retry failed initial MQTT broker connections in the background every 10 seconds when `AutoReconnect` is enabled without holding the client mutex or blocking agent startup, always wire `apiServer.SetMQTTClient` and `subscribeMQTTEvents` when MQTT is enabled, keep `GetStatus()` non-blocking with accurate `last_error`, and cleanly stop active retry loops on `Disconnect()` or context cancellation (#387).
+- Treat Community Applications build `2026.07.21` as a minimum supported version (`>= 2026.07.21`, accepting optional lowercase hotfix suffixes such as `2026.07.21a` or `2026.11.22b`) instead of an exact version pin, report the host's actual parsed `ca_version` in search and inspect results, and update `ErrCatalogUnsupported` to state `CA 2026.07.21 and later` (#388).
 - Detect the NUT3 plugin (`/usr/local/emhttp/plugins/nut3`, `/boot/config/plugins/nut3/nut3.cfg`), generic NUT plugin layouts, and actively running NUT daemons (`upsd`/`upsmon` via PID files or `/proc/*/comm`) in `HardwareProbe.CheckNUT`/`CheckUPS` (preserving read-only, zero-subprocess capability probing) and `NUTCollector`, resolving `hardware.nut` remaining `absent` on NUT3 installations (#393).
 
 ### Security

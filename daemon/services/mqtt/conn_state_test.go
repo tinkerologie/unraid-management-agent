@@ -77,6 +77,7 @@ func TestDisconnectWithoutHandler(t *testing.T) {
 type closedClient struct{ pahomqtt.Client }
 
 func (*closedClient) IsConnected() bool { return false }
+func (*closedClient) Disconnect(uint)   {}
 
 // Disconnect without an open broker connection changes no state, so the
 // handler is not called.
