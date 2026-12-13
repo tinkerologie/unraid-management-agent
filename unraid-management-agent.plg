@@ -10,8 +10,8 @@
     <!ENTITY launch      "Settings/unraid-management-agent">
     <!ENTITY bundle      "&name;-&version;.tgz">
     <!ENTITY bundleURL   "&gitURL;/releases/download/v&version;/&bundle;">
-    <!ENTITY md5         "61580521ecc6a34714c88af11d48fac4"> <!-- pragma: allowlist secret -->
-    <!ENTITY sha256      "505e92c8b38d572b4bf914b27c27e153439b3cf3f2a2a918d02cc7975613e446"> <!-- pragma: allowlist secret -->
+    <!ENTITY md5         "2ec7281c0155f7bd6928f492285064b1"> <!-- pragma: allowlist secret -->
+    <!ENTITY sha256      "f183e8c1ff40f304ac51164adf13eb36ad7c05bf84f83397935885886c886f7f"> <!-- pragma: allowlist secret -->
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" icon="server" min="7.2.0" pluginURL="&pluginURL;" support="&supportURL;" project="&gitURL;" readme="&gitURL;#readme">
@@ -21,24 +21,22 @@ Monitor and control your Unraid system via REST API, WebSocket, MCP, Prometheus,
 </DESCRIPTION>
 
 <CHANGES>
-### 2026.12.01
+### 2026.12.02
 
 ### Added
 
-- Add a read-only `get_user_script` MCP tool returning bounded raw script contents (`256 KiB` cap with truncation indicator), byte size, SHA-256 hash, `executable` flag, `last_modified` timestamp, and optional `last_run` time using strict CWE-22 validation and symlink-containment checks (#371).
-- Support optional ordered positional `args` on `POST /api/v1/user-scripts/{name}/execute` and MCP `execute_user_script` passed directly as `argv` entries with zero shell interpolation in both foreground/wait and background execution modes, shared argument validation (count, item/total bytes, UTF-8, NUL-byte checks), fail-closed JSON decoding on REST while preserving empty-body defaults, and `script_name`, `args`, `pid`, and `exit_code` response fields (#382).
-- Extract Docker Compose metadata (`compose_project`, `compose_service`, `compose_working_dir`, `compose_config_files`) consistently across container collection, inspect, and detail paths via a shared label parser, add exact `compose_project` filtering and `group_by_compose` grouping to `list_containers`, and add a read-only `list_compose_projects` MCP tool (#373).
-- Add a guarded `docker_compose_recreate` MCP write tool that derives project, service, and config files strictly from `com.docker.compose.*` container labels, runs non-mutating `config -q` and `config --services` preflight checks with an allowlisted environment and pinned Docker socket, and recreates only the target service (`--no-deps`) under write-policy and confirmation guardrails (#368).
-- Add a read-only `get_container_config` MCP tool projecting live `ContainerInspect` configuration (`env`, `labels`, `cmd`, `entrypoint`, `user`, `working_dir`, `mounts`, `networks`, `restart_policy`, `healthcheck`, `compose`) for running and stopped containers, splitting `Env` on the first `=` to preserve empty vs unset entries, with default redaction of sensitive keys overridable via `include_secrets=true` (#369).
-- Add forward chronological time-window filtering (`since`, `until`), server-side case-sensitive substring filtering (`contains`), and deterministic cursor pagination (`limit`, `cursor`, `next_cursor`, `truncated`) to `get_container_logs` and `GET /api/v1/docker/{id}/logs` while preserving legacy `tail` behavior (#372).
-- Add a guarded Docker network-attach operation via `POST /api/v1/docker/{id}/networks/attach` and MCP `attach_container_network` with optional `gw_priority` (fail-closed gating nonzero values on Docker Engine API &gt;= 1.48), live object resolution, pre- and under-lock checks, post-connect verification (`StartedAt`, preserved endpoints, `gw_priority`), and `gw_priority` propagation in container inventory (#381).
-- Separate `pull` (default `true`) from `recreate` (default `false`, with `force` retained as a backward-compatible alias) and add inspect-only `dry_run` preview support in MCP `update_container` with explicit `decision` and `reason` metadata (#370).
-- Support optional `expected_digest` preflight verification and platform matching in MCP `update_container`, pulling immutable `repo@digest` artifacts, retagging locally, and verifying the replacement container's image ID before start with automatic rollback on mismatch (#378).
+- Extend `get_container_config` with live `HostConfig` security controls (`security`: `read_only`, `privileged`, `user`, `group_add`, `cap_add`, `cap_drop`, `security_opt`, `no_new_privileges`, `seccomp`, `apparmor`), resolved `image_info` (`ref`, `image_id`, `digest`, `architecture`, `os`), structured runtime `health` (`status`, `failing_streak`, `last_check` with explicit `"none"` when unconfigured, also exposed on `get_container_info` / `GET /api/v1/docker/{id}`), and normalized `"ro"`/`"rw"` mount modes including Docker secret bind mounts (#391).
+- Add server-side filtering (`name`, `command`, `pid`, `user`), deterministic `offset`/`limit` pagination (`total_count`, `offset`, `limit`, `has_more`), `compact` projection (defaulting to `true` for filtered lookups and `false` for unfiltered top-N calls), and working `sort_by="name"` sorting to MCP `list_processes` and `GET /api/v1/processes`, while separating `list_process_io` into its own `MCPProcessIOArgs` schema (#392).
 
 ### Fixed
 
-- Clear per-request HTTP read/write deadlines on Docker update endpoints so long image pulls complete synchronously with HTTP 200, return stage-based error statuses (including HTTP 409 for concurrent updates and HTTP 502 for upstream registry errors), trigger a coalesced cache refresh, rate-limit repeated `DockerPortConflicts` inspect warnings, and reconcile Unraid's `/var/lib/docker/unraid-update-status.json` entry after recreate (#376).
-- Resolve per-registry Docker credentials from `$DOCKER_CONFIG/config.json` (defaulting to `/root/.docker/config.json`, supporting Docker Hub aliases with no cross-registry fallback) for `DistributionInspect` and `ImagePull`, scrubbing all credential material from logs and error responses (#377).
+- Retry failed initial MQTT broker connections in the background every 10 seconds when `AutoReconnect` is enabled without holding the client mutex or blocking agent startup, always wire `apiServer.SetMQTTClient` and `subscribeMQTTEvents` when MQTT is enabled, keep `GetStatus()` non-blocking with accurate `last_error`, and cleanly stop active retry loops on `Disconnect()` or context cancellation (#387).
+- Treat Community Applications build `2026.07.21` as a minimum supported version (`&gt;= 2026.07.21`, accepting optional lowercase hotfix suffixes such as `2026.07.21a` or `2026.11.22b`) instead of an exact version pin, report the host's actual parsed `ca_version` in search and inspect results, and update `ErrCatalogUnsupported` to state `CA 2026.07.21 and later` (#388).
+- Detect the NUT3 plugin (`/usr/local/emhttp/plugins/nut3`, `/boot/config/plugins/nut3/nut3.cfg`), generic NUT plugin layouts, and actively running NUT daemons (`upsd`/`upsmon` via PID files or `/proc/*/comm`) in `HardwareProbe.CheckNUT`/`CheckUPS` (preserving read-only, zero-subprocess capability probing) and `NUTCollector`, resolving `hardware.nut` remaining `absent` on NUT3 installations (#393).
+
+### Security
+
+- Upgrade `golang.org/x/net` to `v0.65.0` (and aligned `golang.org/x/*` dependencies) to remediate `GO-2026-7051` (excessive CPU consumption in IDNA processing).
 </CHANGES>
 
 <!--
