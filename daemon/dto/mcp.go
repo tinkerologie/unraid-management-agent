@@ -226,8 +226,19 @@ type MCPServiceActionArgs struct {
 
 // MCPProcessListArgs represents arguments for listing processes.
 type MCPProcessListArgs struct {
-	SortBy string `json:"sort_by,omitempty" jsonschema:"Sort by: cpu, memory, pid, or name (default: cpu)"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum number of processes to return (default: 50, max: 500)"`
+	SortBy  string `json:"sort_by,omitempty" jsonschema:"Sort by: cpu, memory, pid, or name (default: cpu)"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum number of processes to return (default: 50, max: 500)"`
+	Offset  int    `json:"offset,omitempty" jsonschema:"Zero-based pagination offset into the sorted match set (default: 0)"`
+	Name    string `json:"name,omitempty" jsonschema:"Case-insensitive substring filter matched against the process command line"`
+	Command string `json:"command,omitempty" jsonschema:"Case-insensitive substring filter matched against the process command line"`
+	PID     *int   `json:"pid,omitempty" jsonschema:"Exact process ID filter"`
+	User    string `json:"user,omitempty" jsonschema:"Exact username filter"`
+	Compact *bool  `json:"compact,omitempty" jsonschema:"Return only pid, user, cpu_percent, memory_percent, and command (defaults to true when any filter is set, false when unfiltered)"`
+}
+
+// MCPProcessIOArgs represents arguments for listing top processes by disk I/O.
+type MCPProcessIOArgs struct {
+	Limit int `json:"limit,omitempty" jsonschema:"Maximum number of processes to return (default: 20, max: 500)"`
 }
 
 // MCPContainerLogsArgs represents arguments for retrieving container logs.

@@ -333,26 +333,92 @@ func (p *HardwareProbe) CheckUPS(ctx context.Context) (dto.CapabilityState, stri
 	return dto.CapabilityAbsent, "no apcupsd or NUT UPS configured"
 }
 
-// CheckNUT reports whether the NUT plugin is installed and enabled or running.
+// CheckNUT reports whether NUT is running or a supported NUT plugin (NUT-DW,
+// NUT3, or generic NUT) is installed and enabled. It reads sysfs/procfs and
+// config files only and never executes external commands.
 func (p *HardwareProbe) CheckNUT(_ context.Context) (dto.CapabilityState, string) {
-	installed, err := exists(p.path(constants.NutPluginDir))
-	if err != nil {
-		return dto.CapabilityUnknown, fmt.Sprintf("cannot read NUT plugin: %v", err)
+	if procName, running := p.nutDaemonRunning(); running {
+		return dto.CapabilityPresent, fmt.Sprintf("NUT %s running", procName)
 	}
-	if !installed {
+
+	var (
+		anyInstalled bool
+		dirErr       error
+		cfgErr       error
+	)
+	for _, spec := range nutPluginSpecs {
+		installed, err := exists(p.path(spec.pluginDir))
+		if err != nil {
+			dirErr = errors.Join(dirErr, err)
+			continue
+		}
+		if !installed {
+			continue
+		}
+		anyInstalled = true
+		enabled, err := p.serviceEnabled(spec.cfgPath)
+		if enabled {
+			return dto.CapabilityPresent, "NUT enabled in plugin settings"
+		}
+		if err != nil {
+			cfgErr = errors.Join(cfgErr, err)
+		}
+	}
+
+	if !anyInstalled {
+		if dirErr != nil {
+			return dto.CapabilityUnknown, fmt.Sprintf("cannot read NUT plugin: %v", dirErr)
+		}
 		return dto.CapabilityAbsent, "NUT plugin not installed"
 	}
-	if running, _ := exists(p.path(constants.NutPidFile)); running {
-		return dto.CapabilityPresent, "NUT upsmon running"
-	}
-	enabled, err := p.serviceEnabled(constants.NutPluginCfg)
-	if enabled {
-		return dto.CapabilityPresent, "NUT enabled in plugin settings"
-	}
-	if err != nil {
-		return dto.CapabilityUnknown, fmt.Sprintf("cannot read NUT settings: %v", err)
+	if cfgErr != nil {
+		return dto.CapabilityUnknown, fmt.Sprintf("cannot read NUT settings: %v", cfgErr)
 	}
 	return dto.CapabilityAbsent, "NUT plugin installed but not enabled"
+}
+
+// nutDaemonRunning checks for a running NUT daemon via PID files or /proc/*/comm
+// without spawning subprocesses.
+func (p *HardwareProbe) nutDaemonRunning() (string, bool) {
+	for _, pidSpec := range nutPidFileSpecs {
+		if running, _ := exists(p.path(pidSpec.path)); running {
+			return pidSpec.daemon, true
+		}
+	}
+	entries, err := readDir(p.path("/proc"))
+	if err != nil {
+		return "", false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || !isNumericDir(e.Name()) {
+			continue
+		}
+		// #nosec G304 -- path is <root>/proc/<numeric-pid>/comm, bounded to procfs.
+		raw, err := os.ReadFile(filepath.Join(p.path("/proc"), e.Name(), "comm"))
+		if err != nil {
+			continue
+		}
+		switch strings.TrimSpace(string(raw)) {
+		case "upsd":
+			return "upsd", true
+		case "upsmon":
+			return "upsmon", true
+		}
+	}
+	return "", false
+}
+
+// isNumericDir reports whether name consists solely of ASCII decimal digits.
+func isNumericDir(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		if name[i] < '0' || name[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // serviceEnabled reports whether an Unraid plugin .cfg has SERVICE="enable".

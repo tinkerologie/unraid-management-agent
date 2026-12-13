@@ -4375,7 +4375,7 @@
         },
         "/processes": {
             "get": {
-                "description": "Get all running processes on the Unraid server",
+                "description": "Get running processes on the Unraid server with optional server-side filtering, pagination, and compact projection",
                 "produces": [
                     "application/json"
                 ],
@@ -4386,14 +4386,50 @@
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "Sort by: cpu, memory, or pid (default: cpu)",
+                        "description": "Sort by: cpu, memory, pid, or name (default: cpu)",
                         "name": "sort_by",
                         "in": "query"
                     },
                     {
                         "type": "integer",
-                        "description": "Max processes to return (default: 50)",
+                        "description": "Max processes to return (default: 50, max: 500)",
                         "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Zero-based pagination offset (default: 0)",
+                        "name": "offset",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter matched against process command",
+                        "name": "name",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Case-insensitive substring filter matched against process command",
+                        "name": "command",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Exact process ID filter",
+                        "name": "pid",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Exact username filter",
+                        "name": "user",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Compact output (pid, user, cpu_percent, memory_percent, command); defaults to true when filtering",
+                        "name": "compact",
                         "in": "query"
                     }
                 ],
@@ -4402,6 +4438,12 @@
                         "description": "Process list",
                         "schema": {
                             "$ref": "#/definitions/dto.ProcessList"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     },
                     "500": {
@@ -7809,6 +7851,14 @@
                     "type": "number",
                     "example": 5.2
                 },
+                "health": {
+                    "description": "Health describes the live runtime health state of the container when inspected.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/dto.ContainerHealthStatus"
+                        }
+                    ]
+                },
                 "id": {
                     "type": "string",
                     "example": "abc123def456"
@@ -7936,6 +7986,20 @@
                     "items": {
                         "$ref": "#/definitions/dto.VolumeMapping"
                     }
+                }
+            }
+        },
+        "dto.ContainerHealthStatus": {
+            "type": "object",
+            "properties": {
+                "failing_streak": {
+                    "type": "integer"
+                },
+                "last_check": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
                 }
             }
         },
@@ -12112,6 +12176,22 @@
         "dto.ProcessList": {
             "type": "object",
             "properties": {
+                "compact": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "has_more": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "limit": {
+                    "type": "integer",
+                    "example": 50
+                },
+                "offset": {
+                    "type": "integer",
+                    "example": 0
+                },
                 "processes": {
                     "type": "array",
                     "items": {

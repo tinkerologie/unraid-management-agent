@@ -130,6 +130,18 @@ func TestToolListProcessesDefaults(t *testing.T) {
 	if text == "" {
 		t.Error("Expected non-empty response")
 	}
+
+	// Invalid offset must be rejected before invoking ps
+	_, invalidOffset := callToolJSON(t, cs, "list_processes", map[string]any{"offset": -1})
+	if !strings.Contains(invalidOffset, "offset must be non-negative") {
+		t.Errorf("expected offset validation error, got %q", invalidOffset)
+	}
+
+	// Invalid sort_by must be rejected before invoking ps
+	_, invalidSort := callToolJSON(t, cs, "list_processes", map[string]any{"sort_by": "bogus"})
+	if !strings.Contains(invalidSort, "invalid sort_by") {
+		t.Errorf("expected sort_by validation error, got %q", invalidSort)
+	}
 }
 
 // ===== Control Tools (registerControlTools) =====

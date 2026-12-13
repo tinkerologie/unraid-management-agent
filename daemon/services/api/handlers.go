@@ -4065,23 +4065,31 @@ func (s *Server) handleServiceList(w http.ResponseWriter, _ *http.Request) {
 // handleProcessList godoc
 //
 //	@Summary		List running processes
-//	@Description	Get all running processes on the Unraid server
+//	@Description	Get running processes on the Unraid server with optional server-side filtering, pagination, and compact projection
 //	@Tags			System
 //	@Produce		json
-//	@Param			sort_by	query		string				false	"Sort by: cpu, memory, or pid (default: cpu)"
-//	@Param			limit	query		int					false	"Max processes to return (default: 50)"
+//	@Param			sort_by	query		string				false	"Sort by: cpu, memory, pid, or name (default: cpu)"
+//	@Param			limit	query		int					false	"Max processes to return (default: 50, max: 500)"
+//	@Param			offset	query		int					false	"Zero-based pagination offset (default: 0)"
+//	@Param			name	query		string				false	"Case-insensitive substring filter matched against process command"
+//	@Param			command	query		string				false	"Case-insensitive substring filter matched against process command"
+//	@Param			pid		query		int					false	"Exact process ID filter"
+//	@Param			user	query		string				false	"Exact username filter"
+//	@Param			compact	query		bool				false	"Compact output (pid, user, cpu_percent, memory_percent, command); defaults to true when filtering"
 //	@Success		200		{object}	dto.ProcessList		"Process list"
+//	@Failure		400		{object}	dto.Response		"Invalid query parameter"
 //	@Failure		500		{object}	dto.Response		"Failed to list processes"
 //	@Router			/processes [get]
 func (s *Server) handleProcessList(w http.ResponseWriter, r *http.Request) {
-	sortBy := r.URL.Query().Get("sort_by")
+	q := r.URL.Query()
+	sortBy := q.Get("sort_by")
 	if sortBy == "" {
 		sortBy = "cpu"
 	}
 
 	limit := 50
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := fmt.Sscanf(l, "%d", &limit); parsed != 1 || err != nil {
+	if l := q.Get("limit"); l != "" {
+		if parsed, err := fmt.Sscanf(l, "%d", &limit); parsed != 1 || err != nil || limit <= 0 {
 			limit = 50
 		}
 	}
@@ -4089,9 +4097,70 @@ func (s *Server) handleProcessList(w http.ResponseWriter, r *http.Request) {
 		limit = 500
 	}
 
+	offset := 0
+	if o := q.Get("offset"); o != "" {
+		parsed, err := strconv.Atoi(o)
+		if err != nil || parsed < 0 {
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   "offset must be a non-negative integer",
+				Timestamp: time.Now(),
+			})
+			return
+		}
+		offset = parsed
+	}
+
+	var pidPtr *int
+	if p := q.Get("pid"); p != "" {
+		parsed, err := strconv.Atoi(p)
+		if err != nil || parsed <= 0 {
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   "pid must be a positive integer",
+				Timestamp: time.Now(),
+			})
+			return
+		}
+		pidPtr = &parsed
+	}
+
+	var compactPtr *bool
+	if c := q.Get("compact"); c != "" {
+		parsed, err := strconv.ParseBool(c)
+		if err != nil {
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   "compact must be a boolean",
+				Timestamp: time.Now(),
+			})
+			return
+		}
+		compactPtr = &parsed
+	}
+
+	opts := dto.ProcessListOptions{
+		SortBy:  sortBy,
+		Name:    q.Get("name"),
+		Command: q.Get("command"),
+		PID:     pidPtr,
+		User:    q.Get("user"),
+		Offset:  offset,
+		Limit:   limit,
+		Compact: compactPtr,
+	}
+
 	controller := controllers.NewProcessController()
-	result, err := controller.ListProcesses(sortBy, limit)
+	result, err := controller.ListProcessesWithOptions(opts)
 	if err != nil {
+		if errors.Is(err, controllers.ErrInvalidProcessQuery) {
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   err.Error(),
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		logger.Error("API: Failed to list processes: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{
 			Success:   false,

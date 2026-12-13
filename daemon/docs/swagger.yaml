@@ -1032,6 +1032,11 @@ definitions:
       cpu_percent:
         example: 5.2
         type: number
+      health:
+        allOf:
+        - $ref: '#/definitions/dto.ContainerHealthStatus'
+        description: Health describes the live runtime health state of the container
+          when inspected.
       id:
         example: abc123def456
         type: string
@@ -1129,6 +1134,15 @@ definitions:
         items:
           $ref: '#/definitions/dto.VolumeMapping'
         type: array
+    type: object
+  dto.ContainerHealthStatus:
+    properties:
+      failing_streak:
+        type: integer
+      last_check:
+        type: string
+      status:
+        type: string
     type: object
   dto.ContainerInfo:
     properties:
@@ -4235,6 +4249,18 @@ definitions:
     type: object
   dto.ProcessList:
     properties:
+      compact:
+        example: false
+        type: boolean
+      has_more:
+        example: false
+        type: boolean
+      limit:
+        example: 50
+        type: integer
+      offset:
+        example: 0
+        type: integer
       processes:
         items:
           $ref: '#/definitions/dto.ProcessInfo'
@@ -9344,16 +9370,42 @@ paths:
       - Plugins
   /processes:
     get:
-      description: Get all running processes on the Unraid server
+      description: Get running processes on the Unraid server with optional server-side
+        filtering, pagination, and compact projection
       parameters:
-      - description: 'Sort by: cpu, memory, or pid (default: cpu)'
+      - description: 'Sort by: cpu, memory, pid, or name (default: cpu)'
         in: query
         name: sort_by
         type: string
-      - description: 'Max processes to return (default: 50)'
+      - description: 'Max processes to return (default: 50, max: 500)'
         in: query
         name: limit
         type: integer
+      - description: 'Zero-based pagination offset (default: 0)'
+        in: query
+        name: offset
+        type: integer
+      - description: Case-insensitive substring filter matched against process command
+        in: query
+        name: name
+        type: string
+      - description: Case-insensitive substring filter matched against process command
+        in: query
+        name: command
+        type: string
+      - description: Exact process ID filter
+        in: query
+        name: pid
+        type: integer
+      - description: Exact username filter
+        in: query
+        name: user
+        type: string
+      - description: Compact output (pid, user, cpu_percent, memory_percent, command);
+          defaults to true when filtering
+        in: query
+        name: compact
+        type: boolean
       produces:
       - application/json
       responses:
@@ -9361,6 +9413,10 @@ paths:
           description: Process list
           schema:
             $ref: '#/definitions/dto.ProcessList'
+        "400":
+          description: Invalid query parameter
+          schema:
+            $ref: '#/definitions/dto.Response'
         "500":
           description: Failed to list processes
           schema:

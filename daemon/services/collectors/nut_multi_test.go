@@ -202,6 +202,35 @@ func TestNUTCollectorCollectNotInstalledOrNotRunning(t *testing.T) {
 	if resp := collectNUTResponse(t, c); !resp.Running || resp.Status != nil || resp.Statuses != nil {
 		t.Errorf("running without devices: %+v", resp)
 	}
+
+	// NUT3 plugin directory with running upsd and UGREEN UPS (Issue #393).
+	c = newTestNUTCollector(map[string]string{
+		"pgrep -x upsd":            "1234\n",
+		"upsc -l localhost":        "ugreenups\n",
+		"upsc ugreenups@localhost": upscSmartUPSX3000,
+	})
+	c.stat = func(name string) (os.FileInfo, error) {
+		if name == constants.Nut3PluginDir {
+			return nil, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	resp := collectNUTResponse(t, c)
+	if !resp.Installed || !resp.Running || len(resp.Devices) != 1 || resp.Devices[0].Name != "ugreenups" || len(resp.Statuses) != 1 {
+		t.Errorf("NUT3 collection failed: %+v", resp)
+	}
+
+	// Generic running NUT daemon without any known plugin directory.
+	c = newTestNUTCollector(map[string]string{
+		"pgrep -x upsmon":          "5678\n",
+		"upsc -l localhost":        "ugreenups\n",
+		"upsc ugreenups@localhost": upscSmartUPSX3000,
+	})
+	c.stat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	resp = collectNUTResponse(t, c)
+	if !resp.Installed || !resp.Running || len(resp.Devices) != 1 || len(resp.Statuses) != 1 {
+		t.Errorf("generic running NUT collection failed: %+v", resp)
+	}
 }
 
 func TestNUTCollectorListDevices(t *testing.T) {

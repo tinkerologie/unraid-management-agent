@@ -62,6 +62,8 @@ type ContainerDetail struct {
 	ContainerInfo
 	// CatalogLink comes from the native Unraid user template. Omitted means unknown.
 	CatalogLink string `json:"catalog_link,omitempty" example:"https://example.com/templates/plex.xml"`
+	// Health describes the live runtime health state of the container when inspected.
+	Health *ContainerHealthStatus `json:"health,omitempty"`
 }
 
 // ContainerNetworkAttachment describes one Docker network endpoint.
@@ -137,7 +139,7 @@ type ContainerMountConfig struct {
 	Source      string `json:"source,omitempty"`
 	Destination string `json:"destination"`
 	Driver      string `json:"driver,omitempty"`
-	Mode        string `json:"mode,omitempty"`
+	Mode        string `json:"mode"`
 	RW          bool   `json:"rw"`
 	Propagation string `json:"propagation,omitempty"`
 }
@@ -170,13 +172,48 @@ type ContainerHealthcheckConfig struct {
 	Retries       int      `json:"retries,omitempty"`
 }
 
+// ContainerSecurityConfig describes the live runtime security and filesystem controls
+// applied to a Docker container from HostConfig / Config / AppArmorProfile.
+type ContainerSecurityConfig struct {
+	ReadOnly        bool     `json:"read_only"`
+	Privileged      bool     `json:"privileged"`
+	User            string   `json:"user"`
+	GroupAdd        []string `json:"group_add"`
+	CapAdd          []string `json:"cap_add"`
+	CapDrop         []string `json:"cap_drop"`
+	SecurityOpt     []string `json:"security_opt"`
+	NoNewPrivileges bool     `json:"no_new_privileges"`
+	Seccomp         string   `json:"seccomp"`
+	AppArmor        string   `json:"apparmor"`
+}
+
+// ContainerImageInfo describes the resolved image identity and platform of a container.
+type ContainerImageInfo struct {
+	Ref          string `json:"ref"`
+	ImageID      string `json:"image_id,omitempty"`
+	Digest       string `json:"digest,omitempty"`
+	Architecture string `json:"architecture,omitempty"`
+	OS           string `json:"os,omitempty"`
+}
+
+// ContainerHealthStatus describes the live runtime health state of a container.
+// Status is "starting", "healthy", "unhealthy", or "none" when no healthcheck is active.
+type ContainerHealthStatus struct {
+	Status        string     `json:"status"`
+	FailingStreak int        `json:"failing_streak"`
+	LastCheck     *time.Time `json:"last_check,omitempty"`
+}
+
 // ContainerConfigInfo holds the live inspected effective configuration of a container.
 type ContainerConfigInfo struct {
 	ContainerID   string                       `json:"container_id"`
 	FullID        string                       `json:"full_id"`
 	ContainerName string                       `json:"container_name"`
 	Image         string                       `json:"image"`
+	ImageInfo     *ContainerImageInfo          `json:"image_info,omitempty"`
 	State         string                       `json:"state"`
+	Health        ContainerHealthStatus        `json:"health"`
+	Security      ContainerSecurityConfig      `json:"security"`
 	Env           []ContainerEnvEntry          `json:"env"`
 	EnvRedacted   bool                         `json:"env_redacted"`
 	Labels        map[string]string            `json:"labels"`
