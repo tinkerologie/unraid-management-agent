@@ -48,6 +48,8 @@ type ContainerInfo struct {
 	ComposeService     string   `json:"compose_service,omitempty" example:"plex"`
 	ComposeWorkingDir  string   `json:"compose_working_dir,omitempty" example:"/boot/config/plugins/compose.manager/projects/media"`
 	ComposeConfigFiles []string `json:"compose_config_files,omitempty"`
+	// Resource icon — optional Unraid icon metadata; the local icon is served by /docker/{id}/icon.
+	ResourceIcon
 	// Update status — populated by merging the DockerUpdate collector's cache at read time.
 	UpdateStatus    string     `json:"update_status" example:"up_to_date"` // see UpdateStatus* constants
 	UpdateAvailable *bool      `json:"update_available,omitempty"`         // null when not yet checked / registry unreachable (field omitted in JSON)

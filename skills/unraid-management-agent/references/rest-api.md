@@ -21,9 +21,9 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/disks`, `/disks/{id}` | All disks / one disk (SMART) |
 | `/shares` | Network shares |
 | `/docker`, `/docker/{id}` | Containers / one container |
-| `/docker/{id}/logs`, `/docker/{id}/size` | Container logs / size |
+| `/docker/{id}/logs`, `/docker/{id}/size`, `/docker/{id}/icon` | Container logs / size / local icon image |
 | `/docker/stats`, `/docker/networks`, `/docker/updates` | Aggregate stats / networks / update status |
-| `/vm`, `/vm/{id}` | VMs / one VM |
+| `/vm`, `/vm/{id}`, `/vm/{id}/icon` | VMs / one VM / local icon image |
 | `/vm/{name}/snapshots` | VM snapshots |
 | `/gpu`, `/ups`, `/nut` | GPU / UPS / NUT status |
 | `/network/access-urls` | Access URLs (LAN/WAN/WireGuard/mDNS/IPv6) |

@@ -1973,6 +1973,35 @@ curl http://192.168.20.21:8043/api/v1/docker/jackett
 
 ---
 
+### GET /docker/{id}/icon
+
+Get a container's locally cached Unraid icon by ID or name.
+
+Container payloads (`GET /docker`, `GET /docker/{id}` and the `container_list_update` WebSocket
+event) carry optional resource icon fields:
+
+| Field            | Description                                                                            |
+| ---------------- | -------------------------------------------------------------------------------------- |
+| `icon_url`       | External `http`/`https` icon URL from the Docker Manager label or user template        |
+| `has_local_icon` | `true` when this endpoint can serve a validated local icon                             |
+| `icon_hash`      | Short SHA-256 digest of the local icon; equals the `ETag` value, use it to bust caches |
+
+The agent reads `<name>-icon.png` from Docker Manager's RAM and persistent icon caches. Containers
+without a configured icon, or with Unraid's `question.png` fallback, report no icon fields. Prefer
+the local icon and fall back to `icon_url`.
+
+The response holds the raw image bytes with the sniffed `Content-Type` (PNG, JPEG, WebP, GIF or
+ICO), a quoted `ETag`, `Cache-Control: private, max-age=3600` and `X-Content-Type-Options: nosniff`.
+A request whose `If-None-Match` matches the `ETag` returns `304 Not Modified`. A missing container
+or local icon returns `404` with a standard error body. The agent never serves SVG, non-image files,
+files over 2 MiB, or files outside the allowlisted icon directories.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -o plex.png http://192.168.20.21:8043/api/v1/docker/plex/icon
+```
+
+---
+
 ### POST /docker/{id}/start
 
 Start a Docker container.
@@ -2265,6 +2294,24 @@ Get a single VM by ID or name.
 
 ```bash
 curl http://192.168.20.21:8043/api/v1/vm/windows-10
+```
+
+---
+
+### GET /vm/{id}/icon
+
+Get a VM's Unraid OS or custom icon by ID or name.
+
+VM payloads (`GET /vm`, `GET /vm/{id}` and the `vm_list_update` WebSocket event) carry the same
+optional `icon_url`, `has_local_icon` and `icon_hash` fields as containers. The agent reads the
+`icon` attribute of the domain's Unraid `vmtemplate` metadata. Without one, it follows VM Manager:
+`windows.png` for a `localtime` clock offset and `linux.png` otherwise. Icons resolve from VM
+Manager's built-in template images and the user's custom images in
+`/boot/config/plugins/dynamix.vm.manager/templates/images`. VM Manager's generic `default.png` is not
+reported. Responses, caching headers and limits match `GET /docker/{id}/icon`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -o vm.png "http://192.168.20.21:8043/api/v1/vm/Windows%2011/icon"
 ```
 
 ---

@@ -35,6 +35,9 @@ type VMInfo struct {
 	PersistentState bool      `json:"persistent" example:"true"`
 	Timestamp       time.Time `json:"timestamp"`
 
+	// Resource icon — optional Unraid icon metadata; the local icon is served by /vm/{id}/icon.
+	ResourceIcon
+
 	SourceStatus *SourceStatus `json:"source_status,omitempty"`
 }
 

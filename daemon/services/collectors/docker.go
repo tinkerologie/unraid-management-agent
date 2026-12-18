@@ -20,6 +20,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/resourceicon"
 )
 
 // cpuSnapshot holds a point-in-time cgroup CPU usage reading for delta calculation.
@@ -45,6 +46,7 @@ type DockerCollector struct {
 	prevCPU      map[string]cpuSnapshot // keyed by full container ID
 	prevNet      map[string]netSnapshot // keyed by full container ID
 	memoryCaps   map[string]dockerMemoryCap
+	icons        *resourceicon.Resolver
 }
 
 // NewDockerCollector creates a new Docker SDK-based collector
@@ -55,6 +57,7 @@ func NewDockerCollector(ctx *domain.Context) *DockerCollector {
 		prevCPU:     make(map[string]cpuSnapshot),
 		prevNet:     make(map[string]netSnapshot),
 		memoryCaps:  make(map[string]dockerMemoryCap),
+		icons:       resourceicon.NewHost(),
 	}
 }
 
@@ -152,6 +155,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 		// Extract version from image tag
 		cont.Version = dockerImageVersion(apiContainer.Image)
 		lib.ApplyComposeMetadata(cont, apiContainer.Labels)
+		cont.ResourceIcon = c.icons.Docker(name, apiContainer.Labels)
 
 		containers = append(containers, cont)
 		containerMap[apiContainer.ID] = cont

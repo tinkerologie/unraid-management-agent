@@ -578,7 +578,7 @@ func TestPrimaryDisk(t *testing.T) {
 	}
 }
 
-func TestVMCollector_GetPrimaryDiskInfo(t *testing.T) {
+func TestVMCollector_GetDomainXMLInfo(t *testing.T) {
 	failure := errors.New("libvirt unavailable")
 	fileXML := `<domain><devices><disk device='disk'><source file='/vm/disk.qcow2'/><target dev='vda'/></disk></devices></domain>`
 	volumeXML := `<domain><devices><disk device='disk'><source pool='default' volume='guest.qcow2'/><target dev='vda'/></disk></devices></domain>`
@@ -608,7 +608,7 @@ func TestVMCollector_GetPrimaryDiskInfo(t *testing.T) {
 				dom := libvirt.Domain{Name: "guest"}
 				fake := &fakeLibvirtVM{t: t, requestedDomain: dom, description: tt.description, xmlErr: tt.xmlErr, blockErr: tt.blockErr, poolErr: tt.poolErr, volumeErr: tt.volumeErr, pathErr: tt.pathErr, volumePath: tt.volumePath}
 				vm := &dto.VMInfo{State: state, DiskPath: "stale", DiskSize: 999}
-				(&VMCollector{}).getPrimaryDiskInfo(fake, dom, vm)
+				NewVMCollector(&domain.Context{}).getDomainXMLInfo(fake, dom, vm)
 				if vm.DiskPath != tt.wantPath || vm.DiskSize != tt.wantSize {
 					t.Fatalf("disk = %q/%d, want %q/%d", vm.DiskPath, vm.DiskSize, tt.wantPath, tt.wantSize)
 				}

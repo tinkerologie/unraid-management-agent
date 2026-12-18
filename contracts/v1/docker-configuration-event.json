@@ -70,6 +70,9 @@
       "restart_policy": "",
       "uptime": "",
       "restart_count": 0,
+      "icon_url": "https://example.com/icons/unlimited.png",
+      "has_local_icon": true,
+      "icon_hash": "0123456789abcdef",
       "update_status": "",
       "timestamp": "2026-01-01T00:00:00Z"
     },
