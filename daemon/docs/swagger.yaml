@@ -1032,11 +1032,25 @@ definitions:
       cpu_percent:
         example: 5.2
         type: number
+      has_local_icon:
+        description: HasLocalIcon reports a validated local icon served by the resource's
+          icon endpoint.
+        example: true
+        type: boolean
       health:
         allOf:
         - $ref: '#/definitions/dto.ContainerHealthStatus'
         description: Health describes the live runtime health state of the container
           when inspected.
+      icon_hash:
+        description: IconHash is a short SHA-256 digest of the local icon, used as
+          its ETag and for cache busting.
+        example: c0ffee00c0ffee00
+        type: string
+      icon_url:
+        description: IconURL is a validated external http(s) icon URL without credentials.
+        example: https://example.com/icons/plex.png
+        type: string
       id:
         example: abc123def456
         type: string
@@ -1170,6 +1184,20 @@ definitions:
       cpu_percent:
         example: 5.2
         type: number
+      has_local_icon:
+        description: HasLocalIcon reports a validated local icon served by the resource's
+          icon endpoint.
+        example: true
+        type: boolean
+      icon_hash:
+        description: IconHash is a short SHA-256 digest of the local icon, used as
+          its ETag and for cache busting.
+        example: c0ffee00c0ffee00
+        type: string
+      icon_url:
+        description: IconURL is a validated external http(s) icon URL without credentials.
+        example: https://example.com/icons/plex.png
+        type: string
       id:
         example: abc123def456
         type: string
@@ -5958,12 +5986,26 @@ definitions:
           (0–100; 0 on the first sample after the VM starts).
         example: 25.5
         type: number
+      has_local_icon:
+        description: HasLocalIcon reports a validated local icon served by the resource's
+          icon endpoint.
+        example: true
+        type: boolean
       host_cpu_percent:
         description: |-
           HostCPUPercent is the VM's CPU time relative to the host's logical CPUs:
           its share of the whole server (0–100; 0 on the first sample).
         example: 12.3
         type: number
+      icon_hash:
+        description: IconHash is a short SHA-256 digest of the local icon, used as
+          its ETag and for cache busting.
+        example: c0ffee00c0ffee00
+        type: string
+      icon_url:
+        description: IconURL is a validated external http(s) icon URL without credentials.
+        example: https://example.com/icons/plex.png
+        type: string
       id:
         example: "1"
         type: string
@@ -7749,6 +7791,45 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Check a specific container for updates
+      tags:
+      - Docker
+  /docker/{id}/icon:
+    get:
+      description: Serve the container's locally cached Unraid icon. Only raster images
+        from Docker Manager's icon caches are served. Use icon_url from the container
+        payload when has_local_icon is absent.
+      parameters:
+      - description: Container ID or name
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: ETag from a previous response
+        in: header
+        name: If-None-Match
+        type: string
+      produces:
+      - image/png
+      - image/jpeg
+      - image/gif
+      - image/webp
+      - image/x-icon
+      responses:
+        "200":
+          description: Icon image
+          schema:
+            type: file
+        "304":
+          description: Icon unchanged
+        "404":
+          description: Container or local icon not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: Docker container information unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get Docker container icon
       tags:
       - Docker
   /docker/{id}/logs:
@@ -10216,6 +10297,40 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Get specific VM
+      tags:
+      - VMs
+  /vm/{id}/icon:
+    get:
+      description: Serve the VM's Unraid OS or custom icon. Only raster images from
+        VM Manager's built-in and user icon directories are served.
+      parameters:
+      - description: VM ID or name
+        in: path
+        name: id
+        required: true
+        type: string
+      - description: ETag from a previous response
+        in: header
+        name: If-None-Match
+        type: string
+      produces:
+      - image/png
+      - image/jpeg
+      - image/gif
+      - image/webp
+      - image/x-icon
+      responses:
+        "200":
+          description: Icon image
+          schema:
+            type: file
+        "304":
+          description: Icon unchanged
+        "404":
+          description: VM or local icon not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get VM icon
       tags:
       - VMs
   /vm/{name}/clone:

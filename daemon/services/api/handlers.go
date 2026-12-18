@@ -3474,8 +3474,18 @@ func (s *Server) handlePluginCheckUpdates(w http.ResponseWriter, _ *http.Request
 //	@Failure		500	{object}	dto.Response	"Check failed"
 //	@Router			/plugins/updates/refresh [post]
 func (s *Server) handlePluginUpdatesRefresh(w http.ResponseWriter, r *http.Request) {
-	controller := controllers.NewPluginController()
-	updates, err := controller.CheckPluginUpdates(r.Context())
+	// The check can outlive the server-wide WriteTimeout; extend this response's
+	// deadline only. Writers without deadline support keep the server default.
+	writeTimeout := controllers.PluginRefreshWriteTimeout
+	if s.pluginRefreshWriteTimeout != 0 {
+		writeTimeout = s.pluginRefreshWriteTimeout
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeTimeout))
+	refresh := controllers.NewPluginController().CheckPluginUpdates
+	if s.pluginRefreshFn != nil {
+		refresh = s.pluginRefreshFn
+	}
+	updates, err := refresh(r.Context())
 	if err != nil {
 		logger.Error("API: plugin update refresh failed: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{

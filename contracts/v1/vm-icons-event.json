@@ -1,0 +1,48 @@
+{
+  "event": "vm_list_update",
+  "timestamp": "2026-01-01T00:00:00Z",
+  "data": [
+    {
+      "id": "sample-vm-icon",
+      "name": "Windows 11",
+      "state": "running",
+      "cpu_count": 0,
+      "guest_cpu_percent": 0,
+      "host_cpu_percent": 0,
+      "memory_allocated_bytes": 0,
+      "memory_used_bytes": 0,
+      "memory_display": "",
+      "disk_path": "",
+      "disk_size_bytes": 0,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 0,
+      "network_rx_bytes": 0,
+      "network_tx_bytes": 0,
+      "autostart": false,
+      "persistent": false,
+      "timestamp": "2026-01-01T00:00:00Z",
+      "has_local_icon": true,
+      "icon_hash": "c0ffee00c0ffee00"
+    },
+    {
+      "id": "sample-vm-plain",
+      "name": "Appliance",
+      "state": "shut off",
+      "cpu_count": 0,
+      "guest_cpu_percent": 0,
+      "host_cpu_percent": 0,
+      "memory_allocated_bytes": 0,
+      "memory_used_bytes": 0,
+      "memory_display": "",
+      "disk_path": "",
+      "disk_size_bytes": 0,
+      "disk_read_bytes": 0,
+      "disk_write_bytes": 0,
+      "network_rx_bytes": 0,
+      "network_tx_bytes": 0,
+      "autostart": false,
+      "persistent": false,
+      "timestamp": "2026-01-01T00:00:00Z"
+    }
+  ]
+}

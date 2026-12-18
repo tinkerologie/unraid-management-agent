@@ -42,6 +42,17 @@ const (
 	// PluginsTempDir is the directory containing downloaded plugin updates.
 	PluginsTempDir = "/tmp/plugins"
 
+	// DockerIconRAMDir is Docker Manager's RAM cache of <container>-icon.png files.
+	DockerIconRAMDir = "/usr/local/emhttp/state/plugins/dynamix.docker.manager/images"
+	// DockerIconPersistentDir is Docker Manager's persistent icon cache.
+	DockerIconPersistentDir = "/var/lib/docker/unraid/images"
+	// DockerUserTemplatesDir holds the native my-<container>.xml user templates.
+	DockerUserTemplatesDir = "/boot/config/plugins/dockerMan/templates-user"
+	// VMTemplateImagesDir holds VM Manager's built-in OS icons.
+	VMTemplateImagesDir = "/usr/local/emhttp/plugins/dynamix.vm.manager/templates/images"
+	// VMUserTemplateImagesDir holds custom uploaded VM icons.
+	VMUserTemplateImagesDir = "/boot/config/plugins/dynamix.vm.manager/templates/images"
+
 	// DynamixCfg is the path to the dynamix plugin configuration (contains temp thresholds).
 	DynamixCfg = "/boot/config/plugins/dynamix/dynamix.cfg"
 	// ParityCheckCron is the path to the parity check schedule cron file.
@@ -218,6 +229,10 @@ const (
 	CapabilityMinRefreshInterval = 30 * time.Second
 	// CapabilityRefreshTimeout bounds one capability re-check.
 	CapabilityRefreshTimeout = 10 * time.Second
+
+	// PluginCheckTimeout bounds a whole plugin update check. Unraid 7.4+
+	// downloads full candidate archives during `plugin check` (issue #397).
+	PluginCheckTimeout = 3*time.Minute + 30*time.Second
 
 	// WSPingInterval is the WebSocket ping interval in seconds.
 	WSPingInterval = 30

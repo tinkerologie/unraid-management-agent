@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2026.12.03] - 2026-12-18
+
+### Added
+
+- Expose Docker container and VM resource icons: container and VM payloads (REST and WebSocket) gain optional `icon_url`, `has_local_icon` and `icon_hash` fields, and new authenticated `GET /api/v1/docker/{id}/icon` and `GET /api/v1/vm/{id}/icon` endpoints serve Unraid's locally cached Docker icons and built-in or custom VM icons with `ETag`/`304`, `Cache-Control` and `nosniff`. Local serving is confined to Unraid's icon directories (symlink escapes rejected), capped at 2 MiB and limited to raster images (no SVG); Unraid's `question.png` and `default.png` fallbacks are suppressed. A container without an icon label falls back to the icon of its native user template, found by `<Name>` under any filename (#398).
+
+### Fixed
+
+- Remove the `/tmp/validate-plugin-*` and `/tmp/plugins/plugin-manifest-*` files abandoned when a cancelled `plugin check` is killed, so failed plugin update checks no longer fill Unraid's RAM-backed rootfs. Only files that the stopped check's own process group has open or names on its command line are removed. `.plg` and `.invalid` metadata, files from concurrent native checks, and older orphans are left alone. Per-target check timeouts rise to 60s, the shared download budget to 3m and the overall check deadline to 3m30s for Unraid 7.4+ archive validation. Failed or timed-out targets are logged as warnings. Scheduled checks skip plugins with a pending update or failed validation whose installed version was checked cleanly within the last 6 hours, while forced refreshes (`POST /api/v1/plugins/updates/refresh`, MCP `refresh_plugin_updates`) still check every plugin. These forced refreshes, and other MCP POST requests, get a bounded 4-minute response write deadline so the longer check is not cut off by the server-wide 30s write timeout (#397).
+
 ## [2026.12.02] - 2026-12-13
 
 ### Added

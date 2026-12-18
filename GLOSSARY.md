@@ -18,6 +18,10 @@ _Avoid_: Management Agent when referring specifically to the assistant.
 **VM guest telemetry**:
 Measurements taken inside a configured virtual machine, distinct from the host's view of that VM.
 
+**Resource icon**:
+The icon Unraid associates with a container or VM: a locally cached or installed image, or an external icon URL.
+_Avoid_: Fallback icon, consumer icon.
+
 ### Collection and source health
 
 **Collector**:

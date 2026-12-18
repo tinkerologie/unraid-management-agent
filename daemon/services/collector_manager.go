@@ -17,6 +17,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/resourceicon"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/scheduler"
 )
 
@@ -75,6 +76,14 @@ type CollectorManager struct {
 	floors  atomic.Pointer[map[string]bool]
 	// eventSources returns a collector's change-event sources in Dynamic mode.
 	eventSources func(name string) []eventSource
+	// resourceIcons is shared with the API server; set before registration.
+	resourceIcons *resourceicon.Resolver
+}
+
+// SetResourceIcons sets the resolver the Docker and VM collectors use. Call it
+// before RegisterAllCollectors.
+func (cm *CollectorManager) SetResourceIcons(icons *resourceicon.Resolver) {
+	cm.resourceIcons = icons
 }
 
 func (cm *CollectorManager) stopCollectorLocked(mc *ManagedCollector) {
@@ -728,12 +737,12 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 
 	// Docker collector - uses Docker SDK for fast container info collection
 	cm.Register("docker", func(ctx *domain.Context) Collector {
-		return collectors.NewDockerCollector(ctx)
+		return collectors.NewDockerCollector(ctx, cm.resourceIcons)
 	}, intervals.Docker, false)
 
 	// VM collector - uses libvirt API for fast VM info collection
 	cm.Register("vm", func(ctx *domain.Context) Collector {
-		return collectors.NewVMCollector(ctx)
+		return collectors.NewVMCollector(ctx, cm.resourceIcons)
 	}, intervals.VM, false)
 
 	// UPS collector
@@ -849,7 +858,7 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 		c := collectors.NewPluginUpdateCollector(ctx)
 		c.CheckFn = func(checkCtx context.Context) (*dto.PluginList, error) {
 			pc := controllers.NewPluginController()
-			updates, err := pc.CheckPluginUpdates(checkCtx)
+			updates, err := pc.CheckPluginUpdatesScheduled(checkCtx)
 			if err != nil {
 				return nil, err
 			}

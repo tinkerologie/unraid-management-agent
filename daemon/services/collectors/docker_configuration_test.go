@@ -85,7 +85,7 @@ func TestDockerPublishesConfiguredMemoryForStoppedContainers(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	t.Setenv("DOCKER_HOST", server.URL)
-	collector := NewDockerCollector(&domain.Context{Hub: hub})
+	collector := NewDockerCollector(&domain.Context{Hub: hub}, nil)
 	t.Cleanup(collector.Close)
 	for range 2 {
 		if err := collector.Refresh(t.Context()); err != nil {
@@ -144,7 +144,7 @@ func TestDockerPublishesSortedNetworksAndPrimaryAddress(t *testing.T) {
 	hub := domain.NewEventBus(10)
 	sub := hub.Sub(constants.TopicContainerListUpdate.Name)
 	t.Cleanup(func() { hub.Unsub(sub) })
-	collector := NewDockerCollector(&domain.Context{Hub: hub})
+	collector := NewDockerCollector(&domain.Context{Hub: hub}, nil)
 	t.Cleanup(collector.Close)
 	for range 4 {
 		if err := collector.Refresh(t.Context()); err != nil {
@@ -192,7 +192,7 @@ func TestStoppedMemoryInspectionsBudgetAndCachePruning(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	t.Setenv("DOCKER_HOST", server.URL)
-	collector := NewDockerCollector(&domain.Context{})
+	collector := NewDockerCollector(&domain.Context{}, nil)
 	t.Cleanup(collector.Close)
 	if err := collector.initClient(); err != nil {
 		t.Fatal(err)

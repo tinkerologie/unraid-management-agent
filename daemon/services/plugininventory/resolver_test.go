@@ -108,8 +108,17 @@ func TestResolverUsesNativePluginInventoryAndUpdateRules(t *testing.T) {
 		},
 	}
 	targets, err := resolver.CheckTargets(t.Context())
-	if err != nil || !slices.Equal(targets, []string{"absent.plg", "available.plg", "fresh.plg", "incompatible.plg", "invalid.plg", "malformed.plg", "stale.plg"}) {
-		t.Fatalf("unexpected registered refresh targets %v: %v", targets, err)
+	wantTargets := []CheckTarget{
+		{Link: "absent.plg", Version: "2026.10.01", UpdateStatus: "not_available"},
+		{Link: "available.plg", Version: "2026.10.01", UpdateStatus: "update_available"},
+		{Link: "fresh.plg", Version: "2026.10.01", UpdateStatus: "up_to_date"},
+		{Link: "incompatible.plg", Version: "2026.10.01", UpdateStatus: "update_incompatible"},
+		{Link: "invalid.plg", Version: "2026.10.01", UpdateStatus: "validation_failed"},
+		{Link: "malformed.plg", Version: "2026.10.01", UpdateStatus: "need_check"},
+		{Link: "stale.plg", Version: "2026.10.01", UpdateStatus: "need_check"},
+	}
+	if err != nil || !slices.Equal(targets, wantTargets) {
+		t.Fatalf("unexpected registered refresh targets %+v: %v", targets, err)
 	}
 	got, err := resolver.Resolve(t.Context())
 	if err != nil {
@@ -240,5 +249,36 @@ func TestResolverUsesDeclaredNamesAndRejectsInvalidVersionSources(t *testing.T) 
 	if err != nil || len(got.Plugins) != 2 || got.Plugins[0].Name != "duplicate" ||
 		got.Plugins[0].Version != "1" || got.Plugins[1].Name != "fallback" {
 		t.Fatalf("unexpected registered inventory %+v: %v", got, err)
+	}
+}
+
+func TestCheckTargetsSkipsPluginsWithoutUpdateURL(t *testing.T) {
+	runtimeDir := t.TempDir()
+	for name, contents := range map[string]string{
+		"local.plg":  `<PLUGIN name="local" version="1"/>`,
+		"remote.plg": `<PLUGIN name="remote" version="2" pluginURL="https://example.test/remote.plg"/>`,
+	} {
+		if err := os.Symlink(writePluginFixture(t, contents), filepath.Join(runtimeDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolver := NewResolver()
+	resolver.RuntimeDir = runtimeDir
+	resolver.CandidateDir = t.TempDir()
+	targets, err := resolver.CheckTargets(t.Context())
+	want := []CheckTarget{{Link: "remote.plg", Version: "2", UpdateStatus: "not_available"}}
+	if err != nil || !slices.Equal(targets, want) {
+		t.Fatalf("CheckTargets = %+v, %v; want %+v", targets, err, want)
+	}
+}
+
+func TestCheckTargetPending(t *testing.T) {
+	for status, want := range map[string]bool{
+		"update_available": true, "update_incompatible": true, "validation_failed": true,
+		"up_to_date": false, "need_check": false, "not_available": false, "": false,
+	} {
+		if got := (CheckTarget{UpdateStatus: status}).Pending(); got != want {
+			t.Errorf("Pending() for %q = %v, want %v", status, got, want)
+		}
 	}
 }

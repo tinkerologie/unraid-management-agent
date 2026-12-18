@@ -405,7 +405,8 @@ func (s *Server) SetTuningController(tc *controllers.TuningController) {
 // Streamable HTTP clients probing for a sessionless listen stream fall back to POST
 // without hanging. For GET requests carrying a session ID, it clears the HTTP server's
 // read and write deadlines via http.ResponseController before delegating to the SDK
-// so long-lived SSE streams are not terminated after 30 seconds.
+// so long-lived SSE streams are not terminated after 30 seconds. POST requests get
+// the bounded mcpPostWriteTimeout instead.
 func (s *Server) GetHTTPHandler() http.Handler {
 	if s.httpHandler == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -413,7 +414,7 @@ func (s *Server) GetHTTPHandler() http.Handler {
 		})
 	}
 	handler := s.httpHandler
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return extendPostWriteDeadline(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			if sessionID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessionID != "" {
 				s.toolsListLoggedSessions.Delete(sessionID)
@@ -437,6 +438,24 @@ func (s *Server) GetHTTPHandler() http.Handler {
 			_ = rc.SetWriteDeadline(time.Time{})
 		}
 		handler.ServeHTTP(w, r)
+	}))
+}
+
+// mcpPostWriteTimeout bounds POST responses, which carry tool results such as
+// a forced plugin refresh that outlives the server-wide WriteTimeout. It
+// applies to every POST because the tool a JSON-RPC request calls is only known
+// once the SDK has read the body; the deadline stays bounded, and quick tools
+// finish well within it.
+var mcpPostWriteTimeout = controllers.PluginRefreshWriteTimeout
+
+// extendPostWriteDeadline gives POST requests a bounded, longer write deadline.
+// Writers without deadline support keep the server default.
+func extendPostWriteDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(mcpPostWriteTimeout))
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -447,7 +466,7 @@ func (s *Server) GetStatelessHTTPHandler() http.Handler {
 			http.Error(w, "MCP server not initialized", http.StatusInternalServerError)
 		})
 	}
-	return s.statelessHTTPHandler
+	return extendPostWriteDeadline(s.statelessHTTPHandler)
 }
 
 // GetMCPServer returns the underlying MCP server instance.

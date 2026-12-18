@@ -80,17 +80,39 @@ func (r Resolver) Resolve(ctx context.Context) (*dto.PluginList, error) {
 	return list, nil
 }
 
-// CheckTargets returns registered user-plugin filenames with an update URL.
-func (r Resolver) CheckTargets(ctx context.Context) ([]string, error) {
+// CheckTarget is a registered user plugin that `plugin check` can refresh,
+// with its installed version and the update status of the cached candidate.
+type CheckTarget struct {
+	Link         string
+	Version      string
+	UpdateStatus string
+}
+
+// Pending reports whether the target's cached candidate awaits installation
+// or failed validation, so rechecking it re-downloads the candidate.
+func (t CheckTarget) Pending() bool {
+	switch t.UpdateStatus {
+	case updateAvailable, updateIncompatible, validationFailed:
+		return true
+	}
+	return false
+}
+
+// CheckTargets returns registered user plugins with an update URL.
+func (r Resolver) CheckTargets(ctx context.Context) ([]CheckTarget, error) {
 	installed, err := r.installed(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var targets []string
+	now, osVersion := r.Now(), r.osVersion()
+	var targets []CheckTarget
 	for _, item := range installed {
-		if item.URL != "" {
-			targets = append(targets, item.link)
+		if item.URL == "" {
+			continue
 		}
+		plugin := dto.PluginInfo{Version: item.Version, URL: item.URL, UpdateStatus: notAvailable}
+		r.resolveUpdate(&plugin, item.target, osVersion, now)
+		targets = append(targets, CheckTarget{Link: item.link, Version: item.Version, UpdateStatus: plugin.UpdateStatus})
 	}
 	return targets, nil
 }

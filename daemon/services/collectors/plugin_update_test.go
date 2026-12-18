@@ -146,14 +146,20 @@ func TestPluginUpdateCollector_CheckFnContextHasDeadline(t *testing.T) {
 	hub := domain.NewEventBus(16)
 	c := NewPluginUpdateCollector(&domain.Context{Hub: hub})
 
+	var deadline time.Time
 	var gotDeadline bool
 	c.CheckFn = func(ctx context.Context) (*dto.PluginList, error) {
-		_, gotDeadline = ctx.Deadline()
+		deadline, gotDeadline = ctx.Deadline()
 		return nil, nil
 	}
+	start := time.Now()
 	c.Collect(context.Background())
 	if !gotDeadline {
 		t.Fatal("CheckFn context must carry a deadline so the check command fails fast")
+	}
+	// Unraid 7.4+ archive validation needs the controller's 3m30s budget.
+	if budget := deadline.Sub(start); budget < 3*time.Minute+29*time.Second || budget > 3*time.Minute+31*time.Second {
+		t.Fatalf("check deadline %v, want 3m30s", budget)
 	}
 }
 

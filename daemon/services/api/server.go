@@ -26,6 +26,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/communityapps"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/resourceicon"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
@@ -84,9 +85,14 @@ type Server struct {
 
 	communityAppsCatalog *communityapps.Catalog
 	communityAppsService *communityapps.Service
+	resourceIcons        *resourceicon.Resolver
 
 	// diskSpinFn replaces the array controller's spin calls in tests.
 	diskSpinFn func(diskID string, up bool) error
+	// pluginRefreshFn and pluginRefreshWriteTimeout replace the forced plugin
+	// check and its response write deadline in tests.
+	pluginRefreshFn           func(ctx context.Context) ([]dto.PluginInfo, error)
+	pluginRefreshWriteTimeout time.Duration
 
 	// collectDiagnosticsFn and writeArchiveFn replace bundle collection and archive creation in tests.
 	collectDiagnosticsFn func(ctx context.Context, appCtx *domain.Context) (*dto.DiagnosticBundle, error)
@@ -208,10 +214,12 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/docker/{id}/check-update", s.handleDockerCheckUpdate).Methods("GET")
 	api.HandleFunc("/docker/{id}/size", s.handleDockerSize).Methods("GET")
 	api.HandleFunc("/docker/{id}/logs", s.handleDockerLogs).Methods("GET")
+	api.HandleFunc("/docker/{id}/icon", s.handleDockerIcon).Methods("GET")
 	api.HandleFunc("/docker/{id}/update", s.handleDockerUpdate).Methods("POST")
 	api.HandleFunc("/vm", s.handleVMList).Methods("GET")
 	api.HandleFunc("/vm/guest", s.handleVMGuestList).Methods("GET")
 	api.HandleFunc("/vm/{id}", s.handleVMInfo).Methods("GET")
+	api.HandleFunc("/vm/{id}/icon", s.handleVMIcon).Methods("GET")
 	api.HandleFunc("/ups", s.handleUPS).Methods("GET")
 	// Read-only PSU hardware telemetry.
 	api.HandleFunc("/psu", s.handlePSU).Methods("GET")
@@ -881,6 +889,11 @@ func (s *Server) GetHealthStatus() map[string]any {
 	health["total_vms"] = len(vms)
 
 	return health
+}
+
+// SetResourceIcons sets the resolver shared with the Docker and VM collectors.
+func (s *Server) SetResourceIcons(icons *resourceicon.Resolver) {
+	s.resourceIcons = icons
 }
 
 // SetMQTTClient sets the MQTT client for API integration.

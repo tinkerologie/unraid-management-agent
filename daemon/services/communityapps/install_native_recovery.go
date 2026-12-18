@@ -7,6 +7,8 @@ import (
 	"io/fs"
 	"os"
 	"syscall"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/usertemplate"
 )
 
 const maxStartedTemplateRead = 1 << 20
@@ -44,9 +46,10 @@ func observePublishedNativeTemplate(
 	if err != nil {
 		return startUnobserved, ErrNativeTemplate
 	}
-	var template catalogLinkTemplate
-	if len(data) > maxStartedTemplateRead || decodeCatalogLinkTemplate(bytes.NewReader(data), &template) != nil ||
-		!template.matchesName(installedName) {
+	if len(data) > maxStartedTemplateRead {
+		return startTemplateMissing, nil
+	}
+	if template, err := usertemplate.Decode(bytes.NewReader(data)); err != nil || !template.Named(installedName) {
 		return startTemplateMissing, nil
 	}
 	// A previous restore may have renamed the template and then lost its
