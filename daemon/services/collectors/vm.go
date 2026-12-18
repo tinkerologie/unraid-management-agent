@@ -15,6 +15,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/resourceicon"
 )
 
 // vmCPUStats holds CPU usage tracking data for a VM
@@ -30,6 +31,7 @@ type VMCollector struct {
 	cpuStatsMutex sync.RWMutex
 	previousStats map[string]*vmCPUStats // vmName -> previous CPU stats
 	guests        *sync.WaitGroup        // guest-agent poller started by Open (Dynamic mode)
+	icons         *resourceicon.Resolver
 }
 
 // NewVMCollector creates a new libvirt-based VM collector
@@ -37,6 +39,7 @@ func NewVMCollector(ctx *domain.Context) *VMCollector {
 	return &VMCollector{
 		appCtx:        ctx,
 		previousStats: make(map[string]*vmCPUStats),
+		icons:         resourceicon.NewHost(),
 	}
 }
 
@@ -101,7 +104,7 @@ func (c *VMCollector) Collect() {
 		}
 
 		c.getMemoryInfo(l, domain, vm)
-		c.getPrimaryDiskInfo(l, domain, vm)
+		c.getDomainXMLInfo(l, domain, vm)
 
 		// Check autostart
 		autostart, err := l.DomainGetAutostart(domain)
@@ -260,13 +263,16 @@ func primaryDisk(description string) vmDisk {
 	return vmDisk{}
 }
 
-// getPrimaryDiskInfo is best effort for active and inactive domains alike.
-func (c *VMCollector) getPrimaryDiskInfo(l vmInfoGetter, domain libvirt.Domain, vm *dto.VMInfo) {
+// getDomainXMLInfo reads the primary disk and resource icon from one domain
+// XML fetch. It is best effort for active and inactive domains alike.
+func (c *VMCollector) getDomainXMLInfo(l vmInfoGetter, domain libvirt.Domain, vm *dto.VMInfo) {
 	vm.DiskPath, vm.DiskSize = "", 0
+	vm.ResourceIcon = dto.ResourceIcon{}
 	description, err := l.DomainGetXMLDesc(domain, 0)
 	if err != nil {
 		return
 	}
+	vm.ResourceIcon = c.icons.VM(description)
 	disk := primaryDisk(description)
 	if disk.Source == nil {
 		return

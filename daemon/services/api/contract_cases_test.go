@@ -52,6 +52,8 @@ func unraidCompatibilityContracts() []contractCapture {
 		{ID: "samplecapped", Name: "capped", State: "exited", ConfiguredMemoryLimit: new(uint64(268435456)), Timestamp: contractTime},
 		{ID: "samplenocap", Name: "unlimited", State: "running", ConfiguredMemoryLimit: new(uint64(0)), Timestamp: contractTime,
 			NetworkMode: "zulu", IPAddress: "198.51.100.2",
+			ResourceIcon: dto.ResourceIcon{IconURL: "https://example.com/icons/unlimited.png", HasLocalIcon: true,
+				IconHash: "0123456789abcdef", LocalIconPath: "/var/lib/docker/unraid/images/unlimited-icon.png"},
 			Networks: []dto.ContainerNetworkAttachment{
 				{Network: "alpha", NetworkID: "net-a", IPAddress: "192.0.2.2"},
 				{Network: "zulu", NetworkID: "net-z", IPAddress: "198.51.100.2", IPv6Address: "2001:db8::2"},
@@ -62,6 +64,13 @@ func unraidCompatibilityContracts() []contractCapture {
 	for i := range containers {
 		containerEvent = append(containerEvent, &containers[i])
 	}
+	vms := []dto.VMInfo{
+		{ID: "sample-vm-icon", Name: "Windows 11", State: "running", Timestamp: contractTime,
+			ResourceIcon: dto.ResourceIcon{HasLocalIcon: true, IconHash: "c0ffee00c0ffee00",
+				LocalIconPath: "/usr/local/emhttp/plugins/dynamix.vm.manager/templates/images/windows.png"}},
+		{ID: "sample-vm-plain", Name: "Appliance", State: "shut off", Timestamp: contractTime},
+	}
+	vmEvent := []*dto.VMInfo{&vms[0], &vms[1]}
 	networks := &dto.DockerNetworkList{Networks: []dto.DockerNetworkInfo{
 		{ID: "net-a", Name: "alpha", Driver: "bridge", ContainerNames: []string{"unlimited"}, Timestamp: contractTime},
 		{ID: "net-z", Name: "zulu", Driver: "bridge", ContainerNames: []string{"unlimited"}, Timestamp: contractTime},
@@ -80,6 +89,10 @@ func unraidCompatibilityContracts() []contractCapture {
 			func(s *Server) { s.dockerCache.Store(&containers) }, "list", "zero", "omitted")),
 		syntheticContract(eventContract("docker-configuration-event", "container_list_update", "[]*dto.ContainerInfo", "Container configuration update",
 			constants.TopicContainerListUpdate, containerEvent, "list", "zero", "omitted")),
+		syntheticContract(restContract("vm-icons", "/vm", "[]dto.VMInfo", "Local resource icon and no icon", 200,
+			func(s *Server) { s.vmsCache.Store(&vms) }, "list", "zero", "omitted")),
+		syntheticContract(eventContract("vm-icons-event", "vm_list_update", "[]*dto.VMInfo", "VM list update with resource icons",
+			constants.TopicVMListUpdate, vmEvent, "list", "zero", "omitted")),
 		syntheticContract(restContract("docker-networks", "/docker/networks", "dto.DockerNetworkList", "Known and unavailable network membership", 200,
 			func(s *Server) { s.dockerNetworksCache.Store(networks) }, "list")),
 		syntheticContract(eventContract("docker-networks-event", "docker_networks_update", "*dto.DockerNetworkList", "Network membership update",

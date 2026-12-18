@@ -10,3 +10,4 @@ Domain terminology lives in the [glossary](../../GLOSSARY.md).
 - [0003: Capability presence and source health](0003-separate-capability-presence-and-source-health.md)
 - [0004: Portable static Unraid artifact](0004-portable-static-unraid-artifact.md)
 - [0005: Network write access and MCP tool policy](0005-separate-network-write-access-and-mcp-tool-policy.md)
+- [0006: Local-first resource icons with a raster allowlist](0006-local-first-resource-icons-with-raster-allowlist.md)

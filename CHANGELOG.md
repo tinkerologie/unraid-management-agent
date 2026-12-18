@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Expose Docker container and VM resource icons: container and VM payloads (REST and WebSocket) gain optional `icon_url`, `has_local_icon` and `icon_hash` fields, and new authenticated `GET /api/v1/docker/{id}/icon` and `GET /api/v1/vm/{id}/icon` endpoints serve Unraid's locally cached Docker icons and built-in or custom VM icons with `ETag`/`304`, `Cache-Control` and `nosniff`. Local serving is confined to Unraid's icon directories (symlink escapes rejected), capped at 2 MiB and limited to raster images (no SVG); Unraid's `question.png` and `default.png` fallbacks are suppressed (#398).
+
 ## [2026.12.02] - 2026-12-13
 
 ### Added

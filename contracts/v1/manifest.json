@@ -87,7 +87,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "docker-configuration.json",
-      "sha256": "7f332bc687f02fa6360fff400cbb896f2abf3f938018a9f5e8713b918b9e9667"
+      "sha256": "3b9a648698eaf32e43383c201ed30263571342d4d81fe34bd04eeabf000b4e82"
     },
     {
       "id": "docker-configuration-event",
@@ -103,7 +103,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "docker-configuration-event.json",
-      "sha256": "d04ba3de33b3120c5c962b9134a152def7b19ae2498a990c46eea3e5c3bb3387"
+      "sha256": "f2e46c666b84877608d42650703993cae6e93141dc1897bc03920e8472825a96"
     },
     {
       "id": "docker-networks",
@@ -610,6 +610,39 @@
       "origin": "producer-reachable",
       "fixture": "ups-measurements.json",
       "sha256": "0e036aff24dda21833c5d0c0dee8dbe9ed9890fd9822501ff29099b2970d68ba"
+    },
+    {
+      "id": "vm-icons",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/vm",
+      "status": 200,
+      "model": "[]dto.VMInfo",
+      "case": "Local resource icon and no icon",
+      "semantics": [
+        "list",
+        "zero",
+        "omitted"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "vm-icons.json",
+      "sha256": "fc652eef1a745ffa7d999a361f22c427a5b5630b4e6e872884572829963c059d"
+    },
+    {
+      "id": "vm-icons-event",
+      "transport": "websocket",
+      "event": "vm_list_update",
+      "envelope": "dto.WSEvent",
+      "model": "[]*dto.VMInfo",
+      "case": "VM list update with resource icons",
+      "semantics": [
+        "list",
+        "zero",
+        "omitted"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "vm-icons-event.json",
+      "sha256": "2301adbd0cb8efb8aa4cf520279c94b302a4bb9dca61c3d89c247dae39e70c53"
     },
     {
       "id": "zfs-pool",

@@ -2116,6 +2116,54 @@ const docTemplate = `{
                 }
             }
         },
+        "/docker/{id}/icon": {
+            "get": {
+                "description": "Serve the container's locally cached Unraid icon. Only raster images from Docker Manager's icon caches are served. Use icon_url from the container payload when has_local_icon is absent.",
+                "produces": [
+                    "image/png",
+                    "image/jpeg",
+                    "image/gif",
+                    "image/webp",
+                    "image/x-icon"
+                ],
+                "tags": [
+                    "Docker"
+                ],
+                "summary": "Get Docker container icon",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Container ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "ETag from a previous response",
+                        "name": "If-None-Match",
+                        "in": "header"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Icon image",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "304": {
+                        "description": "Icon unchanged"
+                    },
+                    "404": {
+                        "description": "Container or local icon not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/docker/{id}/logs": {
             "get": {
                 "description": "Read stdout/stderr logs from a specific Docker container. Supports legacy tail mode and forward-window pagination via until, contains, cursor, and limit.",
@@ -5658,6 +5706,54 @@ const docTemplate = `{
                 }
             }
         },
+        "/vm/{id}/icon": {
+            "get": {
+                "description": "Serve the VM's Unraid OS or custom icon. Only raster images from VM Manager's built-in and user icon directories are served.",
+                "produces": [
+                    "image/png",
+                    "image/jpeg",
+                    "image/gif",
+                    "image/webp",
+                    "image/x-icon"
+                ],
+                "tags": [
+                    "VMs"
+                ],
+                "summary": "Get VM icon",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "VM ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "ETag from a previous response",
+                        "name": "If-None-Match",
+                        "in": "header"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Icon image",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "304": {
+                        "description": "Icon unchanged"
+                    },
+                    "404": {
+                        "description": "VM or local icon not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/vm/{name}/clone": {
             "post": {
                 "description": "Clone a VM including disk images (source VM must be shut off)",
@@ -7853,6 +7949,11 @@ const docTemplate = `{
                     "type": "number",
                     "example": 5.2
                 },
+                "has_local_icon": {
+                    "description": "HasLocalIcon reports a validated local icon served by the resource's icon endpoint.",
+                    "type": "boolean",
+                    "example": true
+                },
                 "health": {
                     "description": "Health describes the live runtime health state of the container when inspected.",
                     "allOf": [
@@ -7860,6 +7961,16 @@ const docTemplate = `{
                             "$ref": "#/definitions/dto.ContainerHealthStatus"
                         }
                     ]
+                },
+                "icon_hash": {
+                    "description": "IconHash is a short SHA-256 digest of the local icon, used as its ETag and for cache busting.",
+                    "type": "string",
+                    "example": "c0ffee00c0ffee00"
+                },
+                "icon_url": {
+                    "description": "IconURL is a validated external http(s) icon URL without credentials.",
+                    "type": "string",
+                    "example": "https://example.com/icons/plex.png"
                 },
                 "id": {
                     "type": "string",
@@ -8035,6 +8146,21 @@ const docTemplate = `{
                 "cpu_percent": {
                     "type": "number",
                     "example": 5.2
+                },
+                "has_local_icon": {
+                    "description": "HasLocalIcon reports a validated local icon served by the resource's icon endpoint.",
+                    "type": "boolean",
+                    "example": true
+                },
+                "icon_hash": {
+                    "description": "IconHash is a short SHA-256 digest of the local icon, used as its ETag and for cache busting.",
+                    "type": "string",
+                    "example": "c0ffee00c0ffee00"
+                },
+                "icon_url": {
+                    "description": "IconURL is a validated external http(s) icon URL without credentials.",
+                    "type": "string",
+                    "example": "https://example.com/icons/plex.png"
                 },
                 "id": {
                     "type": "string",
@@ -14335,10 +14461,25 @@ const docTemplate = `{
                     "type": "number",
                     "example": 25.5
                 },
+                "has_local_icon": {
+                    "description": "HasLocalIcon reports a validated local icon served by the resource's icon endpoint.",
+                    "type": "boolean",
+                    "example": true
+                },
                 "host_cpu_percent": {
                     "description": "HostCPUPercent is the VM's CPU time relative to the host's logical CPUs:\nits share of the whole server (0–100; 0 on the first sample).",
                     "type": "number",
                     "example": 12.3
+                },
+                "icon_hash": {
+                    "description": "IconHash is a short SHA-256 digest of the local icon, used as its ETag and for cache busting.",
+                    "type": "string",
+                    "example": "c0ffee00c0ffee00"
+                },
+                "icon_url": {
+                    "description": "IconURL is a validated external http(s) icon URL without credentials.",
+                    "type": "string",
+                    "example": "https://example.com/icons/plex.png"
                 },
                 "id": {
                     "type": "string",
