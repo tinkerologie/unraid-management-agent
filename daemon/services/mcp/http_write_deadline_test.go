@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
-	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
 func deliverWithin(t *testing.T, handler http.Handler, serverWriteTimeout time.Duration, method string) bool {
@@ -32,8 +32,8 @@ func deliverWithin(t *testing.T, handler http.Handler, serverWriteTimeout time.D
 }
 
 func TestMCPPostWriteTimeoutCoversPluginCheckBudget(t *testing.T) {
-	if mcpPostWriteTimeout != controllers.PluginCheckTimeout+30*time.Second {
-		t.Fatalf("MCP POST write timeout %v must cover the %v plugin check budget plus margin", mcpPostWriteTimeout, controllers.PluginCheckTimeout)
+	if mcpPostWriteTimeout != constants.PluginCheckTimeout+30*time.Second {
+		t.Fatalf("MCP POST write timeout %v must cover the %v plugin check budget plus margin", mcpPostWriteTimeout, constants.PluginCheckTimeout)
 	}
 }
 

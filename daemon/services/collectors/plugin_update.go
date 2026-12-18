@@ -10,13 +10,6 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
-// pluginUpdateCheckTimeout bounds a full plugin update check. The check shells
-// out to `plugin check`, which downloads update metadata and, on Unraid 7.4+,
-// whole candidate archives for validation (issue #397). It matches the plugin
-// controller's overall budget; offline targets still fail at their own
-// per-target timeout (issue #123).
-const pluginUpdateCheckTimeout = 3*time.Minute + 30*time.Second
-
 // PluginUpdateCollector periodically checks all plugins for available updates
 // and publishes the result. It runs on a long interval because the check
 // command downloads update metadata from the network.
@@ -53,7 +46,7 @@ func (c *PluginUpdateCollector) Collect(parentCtx context.Context) {
 		logger.Warning("PluginUpdate: CheckFn not set, skipping collect")
 		return
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, pluginUpdateCheckTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, constants.PluginCheckTimeout)
 	defer cancel()
 	result, err := c.CheckFn(ctx)
 	if err != nil {

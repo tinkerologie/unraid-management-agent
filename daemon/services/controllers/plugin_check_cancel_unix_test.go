@@ -83,7 +83,7 @@ func (f cancelFixture) assertCleaned(t *testing.T) {
 
 func TestTargetTimeoutRemovesOwnedCheckFiles(t *testing.T) {
 	f := newCancelFixture(t)
-	err := refreshPluginTargets(t.Context(), checkTargets("slow.plg", "healthy.plg"), time.Second, false, time.Now())
+	err := refreshPluginTargets(t.Context(), checkTargets("slow.plg", "healthy.plg"), time.Second, false, time.Now)
 	if err != nil {
 		t.Fatalf("healthy target should keep the refresh successful: %v", err)
 	}
@@ -103,7 +103,7 @@ func TestSharedBudgetExpiryRemovesOwnedCheckFiles(t *testing.T) {
 		}
 		cancel()
 	}()
-	err := refreshPluginTargets(ctx, checkTargets("slow.plg", "never.plg"), time.Minute, false, time.Now())
+	err := refreshPluginTargets(ctx, checkTargets("slow.plg", "never.plg"), time.Minute, false, time.Now)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected budget cancellation, got %v", err)
 	}

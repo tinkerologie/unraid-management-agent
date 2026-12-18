@@ -230,6 +230,10 @@ const (
 	// CapabilityRefreshTimeout bounds one capability re-check.
 	CapabilityRefreshTimeout = 10 * time.Second
 
+	// PluginCheckTimeout bounds a whole plugin update check. Unraid 7.4+
+	// downloads full candidate archives during `plugin check` (issue #397).
+	PluginCheckTimeout = 3*time.Minute + 30*time.Second
+
 	// WSPingInterval is the WebSocket ping interval in seconds.
 	WSPingInterval = 30
 	// WSMaxClients is the maximum number of concurrent WebSocket clients.

@@ -198,3 +198,26 @@ func TestPluginTempScannerRemoveKeepsGoingAfterUnlinkFailure(t *testing.T) {
 		t.Fatal("a failed unlink must not stop removal of other owned files")
 	}
 }
+
+func TestPluginTempScannerUnquotesShellArguments(t *testing.T) {
+	s, tmpDir, plugins := newTestTempScanner(t)
+	single := filepath.Join(tmpDir, "validate-plugin-single")
+	double := filepath.Join(tmpDir, "validate-plugin-double")
+	attached := filepath.Join(tmpDir, "validate-plugin-attached")
+	attachedQuoted := filepath.Join(tmpDir, "validate-plugin-attachedq")
+	option := filepath.Join(plugins, "plugin-manifest-option")
+	writeFakeProc(t, s.procRoot,
+		fakeProc{pid: 100, pgid: 100, comm: "sh", cmdline: []string{"sh", "-c",
+			"wget -O '" + single + "' -O \"" + double + "\" -O" + attached + " -O'" + attachedQuoted + "' --output-document='" + option + "' 2>&1"}},
+		// Quotes do not widen the allowlist.
+		fakeProc{pid: 101, pgid: 100, comm: "sh", cmdline: []string{"sh", "-c",
+			"wget -O '" + filepath.Join(tmpDir, "other-1") + "' -O'" + filepath.Join(tmpDir, "nested", "validate-plugin-1") + "' -O'relative' ''"}},
+	)
+	got := s.ownedFiles(100)
+	slices.Sort(got)
+	want := []string{single, double, attached, attachedQuoted, option}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("ownedFiles = %v, want %v", got, want)
+	}
+}

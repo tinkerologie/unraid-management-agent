@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/plugininventory"
 )
@@ -19,6 +20,7 @@ type cooldownHarness struct {
 	targets []plugininventory.CheckTarget
 	failing map[string]bool
 	checked []string
+	step    time.Duration // clock advance per native check
 	pc      *PluginController
 }
 
@@ -31,6 +33,7 @@ func newCooldownHarness(t *testing.T, targets ...plugininventory.CheckTarget) *c
 	h := &cooldownHarness{t: t, now: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC), targets: targets, failing: map[string]bool{}}
 	pluginCheckExec = func(_ context.Context, _ string, args ...string) (string, error) {
 		h.checked = append(h.checked, args[1])
+		h.now = h.now.Add(h.step)
 		if h.failing[args[1]] {
 			return "", errors.New("fixture check failed")
 		}
@@ -91,6 +94,23 @@ func TestScheduledRefreshSkipsRecentlyCheckedPendingTargets(t *testing.T) {
 	}
 }
 
+func TestCooldownStartsWhenEachTargetFinishes(t *testing.T) {
+	h := newCooldownHarness(t, target("first.plg", "1", "update_available"), target("second.plg", "1", "update_available"))
+	start := h.now
+	h.step = time.Hour
+	h.run(true)
+	h.step = 0
+	// first finished at start+1h and second at start+2h, not at the run's start.
+	h.now = start.Add(pluginCheckCooldown + 30*time.Minute)
+	if got := h.run(true); len(got) != 0 {
+		t.Fatalf("targets cooled down from the run's start, checked %v", got)
+	}
+	h.now = start.Add(pluginCheckCooldown + 90*time.Minute)
+	if got := h.run(true); !slices.Equal(got, []string{"first.plg"}) {
+		t.Fatalf("only first.plg's cooldown has expired, checked %v", got)
+	}
+}
+
 func TestForcedRefreshBypassesAndRecordsCooldown(t *testing.T) {
 	h := newCooldownHarness(t, target("available.plg", "1", "update_available"))
 	if got := h.run(false); !slices.Equal(got, []string{"available.plg"}) {
@@ -139,8 +159,8 @@ func TestScheduledRefreshWithAllTargetsCoolingDownStillResolves(t *testing.T) {
 
 func TestPluginCheckBudgetsMatchUnraidArchiveValidation(t *testing.T) {
 	if pluginTargetTimeout != 60*time.Second || pluginDownloadBudget != 3*time.Minute ||
-		PluginCheckTimeout != 3*time.Minute+30*time.Second || pluginCheckCooldown != 6*time.Hour {
+		constants.PluginCheckTimeout != 3*time.Minute+30*time.Second || pluginCheckCooldown != 6*time.Hour {
 		t.Fatalf("unexpected budgets: target=%v download=%v overall=%v cooldown=%v",
-			pluginTargetTimeout, pluginDownloadBudget, PluginCheckTimeout, pluginCheckCooldown)
+			pluginTargetTimeout, pluginDownloadBudget, constants.PluginCheckTimeout, pluginCheckCooldown)
 	}
 }

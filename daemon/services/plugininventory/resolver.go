@@ -88,6 +88,16 @@ type CheckTarget struct {
 	UpdateStatus string
 }
 
+// Pending reports whether the target's cached candidate awaits installation
+// or failed validation, so rechecking it re-downloads the candidate.
+func (t CheckTarget) Pending() bool {
+	switch t.UpdateStatus {
+	case updateAvailable, updateIncompatible, validationFailed:
+		return true
+	}
+	return false
+}
+
 // CheckTargets returns registered user plugins with an update URL.
 func (r Resolver) CheckTargets(ctx context.Context) ([]CheckTarget, error) {
 	installed, err := r.installed(ctx)

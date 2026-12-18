@@ -271,3 +271,14 @@ func TestCheckTargetsSkipsPluginsWithoutUpdateURL(t *testing.T) {
 		t.Fatalf("CheckTargets = %+v, %v; want %+v", targets, err, want)
 	}
 }
+
+func TestCheckTargetPending(t *testing.T) {
+	for status, want := range map[string]bool{
+		"update_available": true, "update_incompatible": true, "validation_failed": true,
+		"up_to_date": false, "need_check": false, "not_available": false, "": false,
+	} {
+		if got := (CheckTarget{UpdateStatus: status}).Pending(); got != want {
+			t.Errorf("Pending() for %q = %v, want %v", status, got, want)
+		}
+	}
+}

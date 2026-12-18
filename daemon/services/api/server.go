@@ -89,6 +89,10 @@ type Server struct {
 
 	// diskSpinFn replaces the array controller's spin calls in tests.
 	diskSpinFn func(diskID string, up bool) error
+	// pluginRefreshFn and pluginRefreshWriteTimeout replace the forced plugin
+	// check and its response write deadline in tests.
+	pluginRefreshFn           func(ctx context.Context) ([]dto.PluginInfo, error)
+	pluginRefreshWriteTimeout time.Duration
 
 	// collectDiagnosticsFn and writeArchiveFn replace bundle collection and archive creation in tests.
 	collectDiagnosticsFn func(ctx context.Context, appCtx *domain.Context) (*dto.DiagnosticBundle, error)

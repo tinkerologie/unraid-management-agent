@@ -442,7 +442,10 @@ func (s *Server) GetHTTPHandler() http.Handler {
 }
 
 // mcpPostWriteTimeout bounds POST responses, which carry tool results such as
-// a forced plugin refresh that outlives the server-wide WriteTimeout.
+// a forced plugin refresh that outlives the server-wide WriteTimeout. It
+// applies to every POST because the tool a JSON-RPC request calls is only known
+// once the SDK has read the body; the deadline stays bounded, and quick tools
+// finish well within it.
 var mcpPostWriteTimeout = controllers.PluginRefreshWriteTimeout
 
 // extendPostWriteDeadline gives POST requests a bounded, longer write deadline.
