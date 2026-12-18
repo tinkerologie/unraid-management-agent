@@ -10,8 +10,8 @@
     <!ENTITY launch      "Settings/unraid-management-agent">
     <!ENTITY bundle      "&name;-&version;.tgz">
     <!ENTITY bundleURL   "&gitURL;/releases/download/v&version;/&bundle;">
-    <!ENTITY md5         "2ec7281c0155f7bd6928f492285064b1"> <!-- pragma: allowlist secret -->
-    <!ENTITY sha256      "f183e8c1ff40f304ac51164adf13eb36ad7c05bf84f83397935885886c886f7f"> <!-- pragma: allowlist secret -->
+    <!ENTITY md5         "6c5d7d22a686d9b1629a18c4c5f28b7e"> <!-- pragma: allowlist secret -->
+    <!ENTITY sha256      "0d3d8ce7893e2129a8109a16d2ea5e4539afc8613a4e41193645c85d13be188e"> <!-- pragma: allowlist secret -->
 ]>
 
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" icon="server" min="7.2.0" pluginURL="&pluginURL;" support="&supportURL;" project="&gitURL;" readme="&gitURL;#readme">
@@ -21,22 +21,15 @@ Monitor and control your Unraid system via REST API, WebSocket, MCP, Prometheus,
 </DESCRIPTION>
 
 <CHANGES>
-### 2026.12.02
+### 2026.12.03
 
 ### Added
 
-- Extend `get_container_config` with live `HostConfig` security controls (`security`: `read_only`, `privileged`, `user`, `group_add`, `cap_add`, `cap_drop`, `security_opt`, `no_new_privileges`, `seccomp`, `apparmor`), resolved `image_info` (`ref`, `image_id`, `digest`, `architecture`, `os`), structured runtime `health` (`status`, `failing_streak`, `last_check` with explicit `"none"` when unconfigured, also exposed on `get_container_info` / `GET /api/v1/docker/{id}`), and normalized `"ro"`/`"rw"` mount modes including Docker secret bind mounts (#391).
-- Add server-side filtering (`name`, `command`, `pid`, `user`), deterministic `offset`/`limit` pagination (`total_count`, `offset`, `limit`, `has_more`), `compact` projection (defaulting to `true` for filtered lookups and `false` for unfiltered top-N calls), and working `sort_by="name"` sorting to MCP `list_processes` and `GET /api/v1/processes`, while separating `list_process_io` into its own `MCPProcessIOArgs` schema (#392).
+- Expose Docker container and VM resource icons: container and VM payloads (REST and WebSocket) gain optional `icon_url`, `has_local_icon` and `icon_hash` fields, and new authenticated `GET /api/v1/docker/{id}/icon` and `GET /api/v1/vm/{id}/icon` endpoints serve Unraid's locally cached Docker icons and built-in or custom VM icons with `ETag`/`304`, `Cache-Control` and `nosniff`. Local serving is confined to Unraid's icon directories (symlink escapes rejected), capped at 2 MiB and limited to raster images (no SVG); Unraid's `question.png` and `default.png` fallbacks are suppressed. A container without an icon label falls back to the icon of its native user template, found by `&lt;Name&gt;` under any filename (#398).
 
 ### Fixed
 
-- Retry failed initial MQTT broker connections in the background every 10 seconds when `AutoReconnect` is enabled without holding the client mutex or blocking agent startup, always wire `apiServer.SetMQTTClient` and `subscribeMQTTEvents` when MQTT is enabled, keep `GetStatus()` non-blocking with accurate `last_error`, and cleanly stop active retry loops on `Disconnect()` or context cancellation (#387).
-- Treat Community Applications build `2026.07.21` as a minimum supported version (`&gt;= 2026.07.21`, accepting optional lowercase hotfix suffixes such as `2026.07.21a` or `2026.11.22b`) instead of an exact version pin, report the host's actual parsed `ca_version` in search and inspect results, and update `ErrCatalogUnsupported` to state `CA 2026.07.21 and later` (#388).
-- Detect the NUT3 plugin (`/usr/local/emhttp/plugins/nut3`, `/boot/config/plugins/nut3/nut3.cfg`), generic NUT plugin layouts, and actively running NUT daemons (`upsd`/`upsmon` via PID files or `/proc/*/comm`) in `HardwareProbe.CheckNUT`/`CheckUPS` (preserving read-only, zero-subprocess capability probing) and `NUTCollector`, resolving `hardware.nut` remaining `absent` on NUT3 installations (#393).
-
-### Security
-
-- Upgrade `golang.org/x/net` to `v0.65.0` (and aligned `golang.org/x/*` dependencies) to remediate `GO-2026-7051` (excessive CPU consumption in IDNA processing).
+- Remove the `/tmp/validate-plugin-*` and `/tmp/plugins/plugin-manifest-*` files abandoned when a cancelled `plugin check` is killed, so failed plugin update checks no longer fill Unraid's RAM-backed rootfs. Only files that the stopped check's own process group has open or names on its command line are removed. `.plg` and `.invalid` metadata, files from concurrent native checks, and older orphans are left alone. Per-target check timeouts rise to 60s, the shared download budget to 3m and the overall check deadline to 3m30s for Unraid 7.4+ archive validation. Failed or timed-out targets are logged as warnings. Scheduled checks skip plugins with a pending update or failed validation whose installed version was checked cleanly within the last 6 hours, while forced refreshes (`POST /api/v1/plugins/updates/refresh`, MCP `refresh_plugin_updates`) still check every plugin. These forced refreshes, and other MCP POST requests, get a bounded 4-minute response write deadline so the longer check is not cut off by the server-wide 30s write timeout (#397).
 </CHANGES>
 
 <!--
