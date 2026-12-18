@@ -485,3 +485,44 @@ func TestReadRejectsRemovedRoot(t *testing.T) {
 		t.Error("Digest() below removed root succeeded")
 	}
 }
+
+func TestDockerTemplateIconFoundByName(t *testing.T) {
+	const radarr = "<Container><Name>radarr</Name><Icon>https://example.com/radarr.png</Icon></Container>"
+	tests := []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"my-<name>.xml", map[string]string{"my-radarr.xml": radarr}, "https://example.com/radarr.png"},
+		{"other filename", map[string]string{"Radarr-custom.xml": radarr}, "https://example.com/radarr.png"},
+		{"subdirectory", map[string]string{"backup/radarr.xml": radarr}, "https://example.com/radarr.png"},
+		{"duplicate names are ambiguous", map[string]string{"my-radarr.xml": radarr, "more/radarr.xml": radarr}, ""},
+		{"hidden file ignored", map[string]string{".radarr.xml": radarr}, ""},
+		{"hidden directory ignored", map[string]string{".old/my-radarr.xml": radarr}, ""},
+		{"directive rejected", map[string]string{"my-radarr.xml": "<!DOCTYPE Container>" + radarr}, ""},
+		{"multiple icons rejected", map[string]string{"my-radarr.xml": "<Container><Name>radarr</Name><Icon>https://example.com/a.png</Icon><Icon>https://example.com/b.png</Icon></Container>"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			roots, _ := testRoots(t)
+			for rel, content := range tt.files {
+				writeFile(t, filepath.Join(roots.DockerTemplates, rel), []byte(content))
+			}
+			if got := New(roots).Docker("radarr", nil).IconURL; got != tt.want {
+				t.Errorf("IconURL = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDockerTemplateIconRejectsSymlinkedTemplate(t *testing.T) {
+	roots, base := testRoots(t)
+	target := filepath.Join(base, "elsewhere/radarr.xml")
+	writeFile(t, target, []byte("<Container><Name>radarr</Name><Icon>https://example.com/radarr.png</Icon></Container>"))
+	if err := os.Symlink(target, filepath.Join(roots.DockerTemplates, "my-radarr.xml")); err != nil {
+		t.Fatal(err)
+	}
+	if got := New(roots).Docker("radarr", nil); got != (dto.ResourceIcon{}) {
+		t.Errorf("Docker() with symlinked template = %+v, want no icon", got)
+	}
+}

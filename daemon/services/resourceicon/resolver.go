@@ -5,11 +5,13 @@
 package resourceicon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,6 +23,7 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/usertemplate"
 )
 
 const (
@@ -30,8 +33,8 @@ const (
 	DockerIconLabel = "net.unraid.docker.icon"
 
 	maxURLLength      = 2048
-	maxTemplateBytes  = 1 << 20
 	maxKnownIcons     = 256
+	maxKnownTemplates = 1024
 	hashLength        = 16
 	dockerUnknownIcon = "/plugins/dynamix.docker.manager/images/question.png"
 	vmDefaultIcon     = "default.png"
@@ -76,14 +79,20 @@ func (k known) matches(info os.FileInfo) bool {
 	return k.size == info.Size() && k.modTime.Equal(info.ModTime())
 }
 
+// knownTemplate is a parsed user template, valid while its size and mtime hold.
+type knownTemplate struct {
+	known
+	template usertemplate.Template
+}
+
 // Resolver resolves and reads resource icons below its roots. A nil Resolver
 // reports no icons.
 type Resolver struct {
 	roots     Roots
 	mu        sync.Mutex
-	realRoots map[string]string // resolved icon roots, by configured root
-	digests   map[string]known  // icon digests by path below a resolved root
-	templates map[string]known  // user template icons by template path
+	realRoots map[string]string        // resolved icon roots, by configured root
+	digests   map[string]known         // icon digests by path below a resolved root
+	templates map[string]knownTemplate // parsed user templates by path
 }
 
 // New returns a resolver confined to roots.
@@ -92,7 +101,7 @@ func New(roots Roots) *Resolver {
 		roots:     roots,
 		realRoots: make(map[string]string),
 		digests:   make(map[string]known),
-		templates: make(map[string]known),
+		templates: make(map[string]knownTemplate),
 	}
 }
 
@@ -235,7 +244,7 @@ func (r *Resolver) Read(path string) (Asset, error) {
 	sum := sha256.Sum256(data)
 	asset := Asset{Data: data, ContentType: contentType, Hash: hex.EncodeToString(sum[:])[:hashLength]}
 	r.mu.Lock()
-	remember(r.digests, filepath.Join(root, rel), known{size: info.Size(), modTime: info.ModTime(), value: asset.Hash})
+	remember(r.digests, filepath.Join(root, rel), known{size: info.Size(), modTime: info.ModTime(), value: asset.Hash}, maxKnownIcons)
 	r.mu.Unlock()
 	return asset, nil
 }
@@ -324,52 +333,43 @@ func iconFile(info os.FileInfo) bool {
 	return info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= MaxIconBytes
 }
 
-// templateIcon returns the Icon of the native my-<name>.xml user template,
-// parsing the template again only when it changes.
+// templateIcon returns the Icon of the one native user template named name,
+// parsing a template file again only when its size or mtime changes.
 func (r *Resolver) templateIcon(name string) string {
 	if !singleElement(name) || r.roots.DockerTemplates == "" {
 		return ""
 	}
-	path := filepath.Join(r.roots.DockerTemplates, "my-"+name+".xml")
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
+	template, ok := usertemplate.Find(context.Background(), r.roots.DockerTemplates, name, r.readTemplate)
+	if !ok || len(template.Icons) != 1 {
 		return ""
+	}
+	return strings.TrimSpace(template.Icons[0])
+}
+
+// readTemplate reads the template at path, reusing the parse of an unchanged
+// file. Unreadable templates are remembered as empty.
+func (r *Resolver) readTemplate(path string, entry fs.DirEntry) (usertemplate.Template, error) {
+	info, err := entry.Info()
+	if err != nil {
+		return usertemplate.Template{}, err
 	}
 	r.mu.Lock()
 	cached, ok := r.templates[path]
 	r.mu.Unlock()
 	if ok && cached.matches(info) {
-		return cached.value
+		return cached.template, nil
 	}
-	icon := readTemplateIcon(path, name)
+	template, _ := usertemplate.Read(path)
 	r.mu.Lock()
-	remember(r.templates, path, known{size: info.Size(), modTime: info.ModTime(), value: icon})
+	remember(r.templates, path, knownTemplate{known: known{size: info.Size(), modTime: info.ModTime()}, template: template}, maxKnownTemplates)
 	r.mu.Unlock()
-	return icon
+	return template, nil
 }
 
-// readTemplateIcon parses the Icon of the user template at path for name.
-func readTemplateIcon(path, name string) string {
-	file, err := os.Open(path) //nolint:gosec // G304: name is one path element below the templates root
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = file.Close() }()
-	var template struct {
-		XMLName xml.Name `xml:"Container"`
-		Name    string   `xml:"Name"`
-		Icon    string   `xml:"Icon"`
-	}
-	if err := xml.NewDecoder(io.LimitReader(file, maxTemplateBytes)).Decode(&template); err != nil ||
-		strings.TrimSpace(template.Name) != name {
-		return ""
-	}
-	return strings.TrimSpace(template.Icon)
-}
-
-// remember records value under key, bounding the cache. Callers hold r.mu.
-func remember(cache map[string]known, key string, value known) {
-	if len(cache) >= maxKnownIcons {
+// remember records value under key, bounding the cache to limit entries.
+// Callers hold r.mu.
+func remember[V any](cache map[string]V, key string, value V, limit int) {
+	if len(cache) >= limit {
 		clear(cache)
 	}
 	cache[key] = value
