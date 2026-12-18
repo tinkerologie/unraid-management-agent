@@ -138,6 +138,33 @@ func ExecCommandOutputWithContext(ctx context.Context, command string, args ...s
 	return string(output), nil
 }
 
+// ExecCommandOutputWithCancelHook behaves like ExecCommandOutputWithContext,
+// but when ctx is cancelled it freezes the child's process group, calls inspect
+// with the group id, kills the group, and runs the cleanup returned by inspect
+// once the command has exited. inspect runs only on cancellation.
+func ExecCommandOutputWithCancelHook(ctx context.Context, inspect func(pgid int) func(), command string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	var cleanup func()
+	cancelProcessGroupWithHook(cmd, func(pgid int) {
+		if inspect != nil {
+			cleanup = inspect(pgid)
+		}
+	})
+	cmd.WaitDelay = time.Second
+	output, err := cmd.CombinedOutput()
+	// Wait returns only after Cancel has finished, so cleanup is visible here.
+	if cleanup != nil {
+		cleanup()
+	}
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil {
+		return string(output), fmt.Errorf("command failed: %w", ctxErr)
+	}
+	if err != nil {
+		return string(output), fmt.Errorf("command failed: %w", err)
+	}
+	return string(output), nil
+}
+
 // ExecCommandWithEnvAndDir executes a command directly without shell expansion
 // using an explicit working directory (when non-empty) and explicit allowlisted
 // environment slice, returning combined stdout and stderr verbatim.

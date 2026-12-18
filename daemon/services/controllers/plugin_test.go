@@ -9,6 +9,7 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/plugininventory"
 )
 
 func TestNewPluginController(t *testing.T) {
@@ -32,8 +33,8 @@ func TestPluginControllerChecksOnlyRegisteredTargets(t *testing.T) {
 	}
 
 	pc := NewPluginController()
-	pc.targets = func(context.Context) ([]string, error) {
-		return []string{"fixture.plg", "--invalid.plg", "invalid;target.plg"}, nil
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) {
+		return checkTargets("fixture.plg", "--invalid.plg", "invalid;target.plg"), nil
 	}
 	if _, err := pc.CheckPluginUpdates(t.Context()); err != nil {
 		t.Fatalf("CheckPluginUpdates returned error: %v", err)
@@ -63,7 +64,7 @@ func TestPluginControllerCancellationReleasesSlotWithoutResolvingStaleData(t *te
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	pc := NewPluginController()
-	pc.targets = func(context.Context) ([]string, error) { return []string{"fixture.plg"}, nil }
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) { return checkTargets("fixture.plg"), nil }
 	pc.resolve = func(context.Context) (*dto.PluginList, error) {
 		return nil, errors.New("canceled refresh must not resolve cached data")
 	}
@@ -102,11 +103,11 @@ func TestPluginControllerCancellationReleasesSlotWithoutResolvingStaleData(t *te
 func TestPluginControllerReportsInventoryErrorsAndOnlyInstallableUpdates(t *testing.T) {
 	pc := NewPluginController()
 	offline := errors.New("fixture inventory unavailable")
-	pc.targets = func(context.Context) ([]string, error) { return nil, offline }
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) { return nil, offline }
 	if _, err := pc.CheckPluginUpdates(t.Context()); !errors.Is(err, offline) {
 		t.Fatal("expected registration error:", err)
 	}
-	pc.targets = func(context.Context) ([]string, error) { return nil, nil }
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) { return nil, nil }
 	pc.resolve = func(context.Context) (*dto.PluginList, error) { return nil, offline }
 	if _, err := pc.CheckPluginUpdates(t.Context()); !errors.Is(err, offline) {
 		t.Fatal("expected resolution error:", err)
@@ -133,8 +134,8 @@ func TestPluginControllerDoesNotPublishCachedUpdatesAfterTotalRefreshFailure(t *
 		return "", offline
 	}
 	pc := NewPluginController()
-	pc.targets = func(context.Context) ([]string, error) {
-		return []string{"first.plg", "second.plg"}, nil
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) {
+		return checkTargets("first.plg", "second.plg"), nil
 	}
 	pc.resolve = func(context.Context) (*dto.PluginList, error) {
 		t.Fatal("a total refresh failure must not publish cached results")
@@ -158,8 +159,8 @@ func TestPluginControllerAllowsResultsAfterPartialRefreshFailure(t *testing.T) {
 		return "", nil
 	}
 	pc := NewPluginController()
-	pc.targets = func(context.Context) ([]string, error) {
-		return []string{"offline.plg", "validated.plg"}, nil
+	pc.targets = func(context.Context) ([]plugininventory.CheckTarget, error) {
+		return checkTargets("offline.plg", "validated.plg"), nil
 	}
 	pc.resolve = func(context.Context) (*dto.PluginList, error) {
 		return &dto.PluginList{Plugins: []dto.PluginInfo{
@@ -185,7 +186,7 @@ func TestPluginRefreshContinuesAfterTargetDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := refreshPluginTargets(ctx, []string{"slow.plg", "healthy.plg"}, 20*time.Millisecond); err != nil ||
+	if err := refreshPluginTargets(ctx, checkTargets("slow.plg", "healthy.plg"), 20*time.Millisecond, false, time.Now()); err != nil ||
 		!slices.Equal(targets, []string{"slow.plg", "healthy.plg"}) || ctx.Err() != nil {
 		t.Fatalf("slow target interrupted refresh: targets=%v, err=%v", targets, err)
 	}
@@ -206,7 +207,15 @@ func TestPluginRefreshRetainsSuccessfulChecksWhenDownloadBudgetExpires(t *testin
 		cancel()
 		return "", ctx.Err()
 	}
-	if err := refreshPluginTargets(ctx, []string{"successful.plg", "pending.plg", "skipped.plg"}, time.Second); err != nil {
+	if err := refreshPluginTargets(ctx, checkTargets("successful.plg", "pending.plg", "skipped.plg"), time.Second, false, time.Now()); err != nil {
 		t.Fatal("successful checks were discarded:", err)
 	}
+}
+
+func checkTargets(links ...string) []plugininventory.CheckTarget {
+	targets := make([]plugininventory.CheckTarget, 0, len(links))
+	for _, link := range links {
+		targets = append(targets, plugininventory.CheckTarget{Link: link, Version: "1", UpdateStatus: "up_to_date"})
+	}
+	return targets
 }

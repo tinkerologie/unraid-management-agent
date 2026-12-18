@@ -849,7 +849,7 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 		c := collectors.NewPluginUpdateCollector(ctx)
 		c.CheckFn = func(checkCtx context.Context) (*dto.PluginList, error) {
 			pc := controllers.NewPluginController()
-			updates, err := pc.CheckPluginUpdates(checkCtx)
+			updates, err := pc.CheckPluginUpdatesScheduled(checkCtx)
 			if err != nil {
 				return nil, err
 			}
