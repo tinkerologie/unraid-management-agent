@@ -465,3 +465,23 @@ func TestNilResolverReportsNoIcons(t *testing.T) {
 		t.Error("Digest() succeeded")
 	}
 }
+
+func TestReadRejectsRemovedRoot(t *testing.T) {
+	roots, _ := testRoots(t)
+	path := filepath.Join(roots.DockerRAM, "plex-icon.png")
+	writeFile(t, path, testPNG)
+	resolver := New(roots)
+	if _, err := resolver.Read(path); err != nil {
+		t.Fatal(err)
+	}
+	// Docker Manager's RAM cache disappears when Docker stops.
+	if err := os.RemoveAll(roots.DockerRAM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Read(path); err == nil {
+		t.Error("Read() below removed root succeeded")
+	}
+	if _, ok := resolver.Digest(path); ok {
+		t.Error("Digest() below removed root succeeded")
+	}
+}
