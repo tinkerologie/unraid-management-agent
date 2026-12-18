@@ -47,12 +47,25 @@ func iconTestServer(t *testing.T) (*Server, string) {
 
 	server := NewServer(&domain.Context{Config: domain.Config{APIToken: iconTestToken, WebSocketDisabled: true}})
 	t.Cleanup(server.Stop)
-	server.resourceIcons = resourceicon.New(roots)
+	server.SetResourceIcons(resourceicon.New(roots))
+	if err := os.WriteFile(filepath.Join(roots.DockerRAM, "fresh-icon.png"), iconTestPNG, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The live Engine resolves names, IDs and unique ID prefixes, as for GET /docker/{id}.
+	plex := `{"Id":"abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123","Name":"/plex","State":{"Status":"running"},"Config":{"Image":"plex"}}` // pragma: allowlist secret
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"plex": plex, "abc123def456": plex, "abc1": plex,
+		"abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123": plex, // pragma: allowlist secret
+		"plain":    `{"Id":"fed321cba654","Name":"/plain","State":{"Status":"exited"},"Config":{"Image":"plain"}}`, // pragma: allowlist secret
+		"tampered": `{"Id":"0a0a0a0a0a0a","Name":"/tampered","State":{"Status":"exited"},"Config":{"Image":"tampered"}}`,
+		"fresh": `{"Id":"1b1b1b1b1b1b","Name":"/fresh","State":{"Status":"running"},
+			"Config":{"Image":"fresh","Labels":{"net.unraid.docker.icon":"https://example.com/fresh.png"}}}`,
+	})
 	containers := []dto.ContainerInfo{
 		{ID: "abc123def456", FullID: "abc123def456" + "0123456789abcdef0123456789abcdef0123456789abcdef0123", Name: "plex", State: "running", // pragma: allowlist secret
 			ResourceIcon: dto.ResourceIcon{IconURL: "https://example.com/plex.png", HasLocalIcon: true, IconHash: hash, LocalIconPath: dockerIcon}},
-		{ID: "fed321cba654", Name: "plain", State: "exited"}, // pragma: allowlist secret
-		{ID: "0a0a0a0a0a0a", Name: "tampered", State: "exited",
+		{ID: "fed321cba654", FullID: "fed321cba654", Name: "plain", State: "exited"}, // pragma: allowlist secret
+		{ID: "0a0a0a0a0a0a", FullID: "0a0a0a0a0a0a", Name: "tampered", State: "exited",
 			ResourceIcon: dto.ResourceIcon{HasLocalIcon: true, IconHash: hash, LocalIconPath: outside}},
 	}
 	server.dockerCache.Store(&containers)
@@ -60,6 +73,8 @@ func iconTestServer(t *testing.T) (*Server, string) {
 		{ID: "6a1f", Name: "Windows 11", State: "running",
 			ResourceIcon: dto.ResourceIcon{HasLocalIcon: true, IconHash: hash, LocalIconPath: vmIcon}},
 		{ID: "7b2e", Name: "Unknown OS", State: "shut off"},
+		{ID: "8c3f", Name: "evil;name", State: "running",
+			ResourceIcon: dto.ResourceIcon{HasLocalIcon: true, IconHash: hash, LocalIconPath: vmIcon}},
 	}
 	server.vmsCache.Store(&vms)
 	return server, hash
@@ -135,6 +150,8 @@ func TestResourceIconEndpoints(t *testing.T) {
 		{"docker by name", "/api/v1/docker/plex/icon", "", http.StatusOK},
 		{"docker by short id", "/api/v1/docker/abc123def456/icon", "", http.StatusOK},
 		{"docker by full id", "/api/v1/docker/abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123/icon", "", http.StatusOK},
+		{"docker by unique id prefix", "/api/v1/docker/abc1/icon", "", http.StatusOK},
+		{"docker not yet collected", "/api/v1/docker/fresh/icon", "", http.StatusOK},
 		{"vm by name", "/api/v1/vm/Windows%2011/icon", "", http.StatusOK},
 		{"vm by id", "/api/v1/vm/6a1f/icon", "", http.StatusOK},
 		{"docker not modified", "/api/v1/docker/plex/icon", etag, http.StatusNotModified},
@@ -148,6 +165,7 @@ func TestResourceIconEndpoints(t *testing.T) {
 		{"docker path outside roots", "/api/v1/docker/tampered/icon", "", http.StatusNotFound},
 		{"vm without icon", "/api/v1/vm/Unknown%20OS/icon", "", http.StatusNotFound},
 		{"vm unknown", "/api/v1/vm/missing/icon", "", http.StatusNotFound},
+		{"vm invalid name", "/api/v1/vm/evil;name/icon", "", http.StatusNotFound},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -235,7 +253,7 @@ func TestDockerDetailIncludesResourceIcon(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ram, "heimdall-icon.png"), iconTestPNG, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	server.resourceIcons = resourceicon.New(resourceicon.Roots{DockerRAM: ram})
+	server.SetResourceIcons(resourceicon.New(resourceicon.Roots{DockerRAM: ram}))
 	sum := sha256.Sum256(iconTestPNG)
 	current := `{"Id":"3333333333331111111111111111111111111111111111111111111111111111","Name":"/heimdall",
 		"State":{"Status":"running","Running":true},
@@ -253,5 +271,35 @@ func TestDockerDetailIncludesResourceIcon(t *testing.T) {
 	if detail["icon_url"] != "https://example.com/heimdall.png" || detail["has_local_icon"] != true ||
 		detail["icon_hash"] != hex.EncodeToString(sum[:])[:16] {
 		t.Errorf("detail icon = %v %v %v", detail["icon_url"], detail["has_local_icon"], detail["icon_hash"])
+	}
+}
+
+func TestResourceIconNotModifiedWithoutReadingUnchangedFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	server, hash := iconTestServer(t)
+	if rr := iconRequest(t, server, "/api/v1/vm/6a1f/icon", nil); rr.Code != http.StatusOK {
+		t.Fatalf("first request status = %d", rr.Code)
+	}
+	path := server.GetVMsCache()[0].LocalIconPath
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+	rr := iconRequest(t, server, "/api/v1/vm/6a1f/icon", map[string]string{"If-None-Match": `"` + hash + `"`})
+	if rr.Code != http.StatusNotModified || rr.Header().Get("ETag") != `"`+hash+`"` {
+		t.Errorf("revalidation status = %d ETag %q, want 304 without reading the file", rr.Code, rr.Header().Get("ETag"))
+	}
+	if rr := iconRequest(t, server, "/api/v1/vm/6a1f/icon", map[string]string{"If-None-Match": `"stale"`}); rr.Code != http.StatusNotFound {
+		t.Errorf("stale revalidation of unreadable file status = %d, want 404", rr.Code)
+	}
+}
+
+func TestDockerIconUnavailableWhenEngineFails(t *testing.T) {
+	server, _ := iconTestServer(t)
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+	if rr := iconRequest(t, server, "/api/v1/docker/plex/icon", nil); rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503", rr.Code)
 	}
 }

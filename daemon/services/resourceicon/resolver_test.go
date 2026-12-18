@@ -352,7 +352,116 @@ func TestResolverBoundsRememberedDigests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := len(resolver.known); n > maxKnownIcons {
+	if n := len(resolver.digests); n > maxKnownIcons {
 		t.Errorf("remembered digests = %d, want at most %d", n, maxKnownIcons)
+	}
+}
+
+func TestDockerUnknownIconSuppressedOnAnyHost(t *testing.T) {
+	roots, _ := testRoots(t)
+	writeFile(t, filepath.Join(roots.DockerRAM, "plex-icon.png"), testPNG)
+	for _, label := range []string{
+		"/plugins/dynamix.docker.manager/images/question.png",
+		"https://tower.local/plugins/dynamix.docker.manager/images/question.png",
+		"http://192.0.2.10:8080/plugins/dynamix.docker.manager/images/question.png?v=1",
+		"  //tower/plugins/dynamix.docker.manager/images/question.png  ",
+	} {
+		t.Run(label, func(t *testing.T) {
+			if got := New(roots).Docker("plex", map[string]string{DockerIconLabel: label}); got != (dto.ResourceIcon{}) {
+				t.Errorf("Docker() = %+v, want no icon", got)
+			}
+		})
+	}
+}
+
+func TestDockerTemplateIconCachedUntilFileChanges(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file permissions")
+	}
+	roots, _ := testRoots(t)
+	path := filepath.Join(roots.DockerTemplates, "my-radarr.xml")
+	writeFile(t, path, []byte("<Container><Name>radarr</Name><Icon>https://example.com/a.png</Icon></Container>"))
+	resolver := New(roots)
+	if got := resolver.Docker("radarr", nil).IconURL; got != "https://example.com/a.png" {
+		t.Fatalf("IconURL = %q", got)
+	}
+	// An unchanged template is not re-read: it stays resolvable while unreadable.
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolver.Docker("radarr", nil).IconURL; got != "https://example.com/a.png" {
+		t.Errorf("IconURL of unchanged template = %q, want cached icon", got)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, path, []byte("<Container><Name>radarr</Name><Icon>https://example.com/changed-icon.png</Icon></Container>"))
+	if got := resolver.Docker("radarr", nil).IconURL; got != "https://example.com/changed-icon.png" {
+		t.Errorf("IconURL after change = %q", got)
+	}
+}
+
+func TestReadRejectsSwappedIntermediateDirectory(t *testing.T) {
+	roots, base := testRoots(t)
+	sub := filepath.Join(roots.VMUser, "sub")
+	path := filepath.Join(sub, "custom.png")
+	writeFile(t, path, testPNG)
+	writeFile(t, filepath.Join(base, "etc/custom.png"), testPNG)
+	resolver := New(roots)
+	if _, err := resolver.Read(path); err != nil {
+		t.Fatalf("Read() before swap error = %v", err)
+	}
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "etc"), sub); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolver.Read(path); err == nil {
+		t.Error("Read() through swapped directory succeeded")
+	}
+	if _, ok := resolver.Digest(path); ok {
+		t.Error("Digest() through swapped directory succeeded")
+	}
+}
+
+func TestDigestReportsOnlyUnchangedReadIcons(t *testing.T) {
+	roots, _ := testRoots(t)
+	path := filepath.Join(roots.DockerRAM, "plex-icon.png")
+	writeFile(t, path, testPNG)
+	resolver := New(roots)
+	if _, ok := resolver.Digest(path); ok {
+		t.Error("Digest() before Read succeeded")
+	}
+	if _, err := resolver.Read(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := resolver.Digest(path); !ok || got != shortHash(testPNG) {
+		t.Errorf("Digest() = %q %v, want %q", got, ok, shortHash(testPNG))
+	}
+	writeFile(t, path, testGIF)
+	if _, ok := resolver.Digest(path); ok {
+		t.Error("Digest() of changed file succeeded")
+	}
+	for _, bad := range []string{"", "relative.png", "/etc/passwd", filepath.Join(roots.DockerRAM, "missing-icon.png"), roots.DockerRAM} {
+		if _, ok := resolver.Digest(bad); ok {
+			t.Errorf("Digest(%q) succeeded", bad)
+		}
+	}
+}
+
+func TestNilResolverReportsNoIcons(t *testing.T) {
+	var resolver *Resolver
+	if got := resolver.Docker("plex", map[string]string{DockerIconLabel: "https://example.com/a.png"}); got != (dto.ResourceIcon{}) {
+		t.Errorf("Docker() = %+v", got)
+	}
+	if got := resolver.VM(vmXML("", "")); got != (dto.ResourceIcon{}) {
+		t.Errorf("VM() = %+v", got)
+	}
+	if _, err := resolver.Read("/x.png"); err == nil {
+		t.Error("Read() succeeded")
+	}
+	if _, ok := resolver.Digest("/x.png"); ok {
+		t.Error("Digest() succeeded")
 	}
 }

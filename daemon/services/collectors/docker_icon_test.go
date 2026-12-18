@@ -54,8 +54,7 @@ func TestDockerCollectorPublishesResourceIcons(t *testing.T) {
 	hub := domain.NewEventBus(10)
 	updates := hub.Sub(constants.TopicContainerListUpdate.Name)
 	defer hub.Unsub(updates)
-	c := NewDockerCollector(&domain.Context{Hub: hub})
-	c.icons = resourceicon.New(roots)
+	c := NewDockerCollector(&domain.Context{Hub: hub}, resourceicon.New(roots))
 	if err := c.Refresh(t.Context()); err != nil {
 		t.Fatal(err)
 	}

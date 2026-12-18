@@ -127,7 +127,6 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 
 		communityAppsCatalog: communityCatalog,
 		communityAppsService: communityapps.NewHostService(communityCatalog),
-		resourceIcons:        resourceicon.NewHost(),
 	}
 
 	if !ctx.WebSocketDisabled {
@@ -886,6 +885,11 @@ func (s *Server) GetHealthStatus() map[string]any {
 	health["total_vms"] = len(vms)
 
 	return health
+}
+
+// SetResourceIcons sets the resolver shared with the Docker and VM collectors.
+func (s *Server) SetResourceIcons(icons *resourceicon.Resolver) {
+	s.resourceIcons = icons
 }
 
 // SetMQTTClient sets the MQTT client for API integration.

@@ -34,12 +34,13 @@ type VMCollector struct {
 	icons         *resourceicon.Resolver
 }
 
-// NewVMCollector creates a new libvirt-based VM collector
-func NewVMCollector(ctx *domain.Context) *VMCollector {
+// NewVMCollector creates a new libvirt-based VM collector that resolves VM
+// icons with icons; a nil resolver reports none.
+func NewVMCollector(ctx *domain.Context, icons *resourceicon.Resolver) *VMCollector {
 	return &VMCollector{
 		appCtx:        ctx,
 		previousStats: make(map[string]*vmCPUStats),
-		icons:         resourceicon.NewHost(),
+		icons:         icons,
 	}
 }
 

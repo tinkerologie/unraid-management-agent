@@ -24,6 +24,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/discovery"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/mcp"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/mqtt"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/resourceicon"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/scheduler"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
@@ -68,6 +69,9 @@ func (o *Orchestrator) Run() error {
 
 	// Initialize collector manager
 	o.collectorManager = NewCollectorManager(o.ctx, &sync.WaitGroup{})
+	// One icon resolver serves the collectors and the API, sharing its caches.
+	icons := resourceicon.NewHost()
+	o.collectorManager.SetResourceIcons(icons)
 
 	// OS-resilience: detect capabilities (OS sources and hardware, #261) and
 	// wire the status-change notifier to the bus.
@@ -79,6 +83,7 @@ func (o *Orchestrator) Run() error {
 	// Initialize API server FIRST so subscriptions are ready
 	// Pass the collector manager for runtime control
 	apiServer := api.NewServerWithCollectorManager(o.ctx, o.collectorManager)
+	apiServer.SetResourceIcons(icons)
 
 	// Start API server subscriptions and WebSocket hub
 	apiServer.StartSubscriptions()
@@ -439,6 +444,9 @@ func (o *Orchestrator) RunMCPStdio() error {
 
 	// Initialize collector manager and register all collectors
 	o.collectorManager = NewCollectorManager(o.ctx, &sync.WaitGroup{})
+	// One icon resolver serves the collectors and the API, sharing its caches.
+	icons := resourceicon.NewHost()
+	o.collectorManager.SetResourceIcons(icons)
 
 	// OS-resilience: detect capabilities (OS sources and hardware, #261) and
 	// wire the status-change notifier to the bus.
@@ -448,6 +456,7 @@ func (o *Orchestrator) RunMCPStdio() error {
 
 	// Initialize API server for cache/subscriptions only (no HTTP)
 	apiServer := api.NewServerWithCollectorManager(o.ctx, o.collectorManager)
+	apiServer.SetResourceIcons(icons)
 	apiServer.StartSubscriptions()
 
 	// Wait for subscriptions to be fully wired (deterministic, replaces time.Sleep)
