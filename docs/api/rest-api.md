@@ -1975,7 +1975,8 @@ curl http://192.168.20.21:8043/api/v1/docker/jackett
 
 ### GET /docker/{id}/icon
 
-Get a container's locally cached Unraid icon by ID or name.
+Get a container's locally cached Unraid icon by ID, unique ID prefix or name, resolved as for
+`GET /docker/{id}`.
 
 Container payloads (`GET /docker`, `GET /docker/{id}` and the `container_list_update` WebSocket
 event) carry optional resource icon fields:
@@ -1993,7 +1994,8 @@ the local icon and fall back to `icon_url`.
 The response holds the raw image bytes with the sniffed `Content-Type` (PNG, JPEG, WebP, GIF or
 ICO), a quoted `ETag`, `Cache-Control: private, max-age=3600` and `X-Content-Type-Options: nosniff`.
 A request whose `If-None-Match` matches the `ETag` returns `304 Not Modified`. A missing container
-or local icon returns `404` with a standard error body. The agent never serves SVG, non-image files,
+or local icon returns `404` with a standard error body, and `503` when Docker cannot be reached.
+The agent never serves SVG, non-image files,
 files over 2 MiB, or files outside the allowlisted icon directories.
 
 ```bash

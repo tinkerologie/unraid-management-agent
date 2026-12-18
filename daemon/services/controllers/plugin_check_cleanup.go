@@ -77,16 +77,25 @@ func (s pluginTempScanner) ownedFiles(pgid int) []string {
 		}
 		cmdline, _ := os.ReadFile(filepath.Join(procDir, "cmdline")) // #nosec G304 -- path built from the injected proc root and a numeric pid
 		for arg := range bytes.SplitSeq(cmdline, []byte{0}) {
-			// Shell wrappers carry whole scripts in one argument.
+			// Shell wrappers carry whole scripts in one argument, with quoted
+			// paths such as -O '/tmp/x', -O'/tmp/x' or --output-document='/tmp/x'.
 			for _, field := range strings.Fields(string(arg)) {
-				add(field)
+				add(unquote(field))
 				if _, value, ok := strings.Cut(field, "="); ok {
-					add(value)
+					add(unquote(value))
+				}
+				if value, ok := strings.CutPrefix(field, "-O"); ok {
+					add(unquote(value))
 				}
 			}
 		}
 	}
 	return owned
+}
+
+// unquote strips the shell quotes surrounding a path.
+func unquote(field string) string {
+	return strings.Trim(field, `'"`)
 }
 
 // processGroup reads field 5 (pgrp) of /proc/<pid>/stat, or -1.

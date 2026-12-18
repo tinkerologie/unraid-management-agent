@@ -8,14 +8,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
 func TestPluginRefreshWriteTimeoutCoversCheckBudget(t *testing.T) {
-	if pluginRefreshWriteTimeout != controllers.PluginCheckTimeout+30*time.Second {
-		t.Fatalf("write timeout %v must cover the %v check budget plus margin", pluginRefreshWriteTimeout, controllers.PluginCheckTimeout)
+	if controllers.PluginRefreshWriteTimeout != constants.PluginCheckTimeout+30*time.Second {
+		t.Fatalf("write timeout %v must cover the %v check budget plus margin", controllers.PluginRefreshWriteTimeout, constants.PluginCheckTimeout)
 	}
 }
 
@@ -32,15 +33,14 @@ func TestPluginRefreshResponseOutlivesServerWriteTimeout(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			originalFn, originalTimeout := pluginUpdatesRefresh, pluginRefreshWriteTimeout
-			t.Cleanup(func() { pluginUpdatesRefresh, pluginRefreshWriteTimeout = originalFn, originalTimeout })
-			pluginRefreshWriteTimeout = tt.writeTimeout
-			pluginUpdatesRefresh = func(context.Context) ([]dto.PluginInfo, error) {
-				time.Sleep(300 * time.Millisecond)
-				return []dto.PluginInfo{{Name: "pending", UpdateAvailable: true}}, nil
+			s := &Server{
+				ctx:                       &domain.Context{Hub: domain.NewEventBus(4)},
+				pluginRefreshWriteTimeout: tt.writeTimeout,
+				pluginRefreshFn: func(context.Context) ([]dto.PluginInfo, error) {
+					time.Sleep(300 * time.Millisecond)
+					return []dto.PluginInfo{{Name: "pending", UpdateAvailable: true}}, nil
+				},
 			}
-
-			s := &Server{ctx: &domain.Context{Hub: domain.NewEventBus(4)}}
 			ts := httptest.NewUnstartedServer(http.HandlerFunc(s.handlePluginUpdatesRefresh))
 			ts.Config.WriteTimeout = 100 * time.Millisecond
 			ts.Start()

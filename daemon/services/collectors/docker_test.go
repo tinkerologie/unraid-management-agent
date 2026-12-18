@@ -141,7 +141,7 @@ func TestNewDockerCollector(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewDockerCollector(ctx)
+	collector := NewDockerCollector(ctx, nil)
 
 	if collector == nil {
 		t.Fatal("Expected collector to be created")
@@ -166,7 +166,7 @@ func TestDockerCollector_InitClient_NoDocker(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewDockerCollector(ctx)
+	collector := NewDockerCollector(ctx, nil)
 
 	// In test environment without Docker, this should fail gracefully
 	// but not panic
@@ -189,7 +189,7 @@ func TestDockerCollector_Collect_NoDocker(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewDockerCollector(ctx)
+	collector := NewDockerCollector(ctx, nil)
 
 	// Subscribe to events
 	sub := hub.Sub("container_list_update")
@@ -325,7 +325,7 @@ func TestDockerRefreshCancelsWithoutPublishing(t *testing.T) {
 			hub := domain.NewEventBus(10)
 			updates := hub.Sub(constants.TopicContainerListUpdate.Name)
 			defer hub.Unsub(updates)
-			c := NewDockerCollector(&domain.Context{Hub: hub})
+			c := NewDockerCollector(&domain.Context{Hub: hub}, nil)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			result := make(chan error, 1)
@@ -357,7 +357,7 @@ func TestDockerRefreshCancelsWithoutPublishing(t *testing.T) {
 func TestDockerCancelledRefreshDoesNotOpenClient(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	c := NewDockerCollector(&domain.Context{Hub: domain.NewEventBus(1)})
+	c := NewDockerCollector(&domain.Context{Hub: domain.NewEventBus(1)}, nil)
 	if err := c.Refresh(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Refresh = %v, want cancellation", err)
 	}

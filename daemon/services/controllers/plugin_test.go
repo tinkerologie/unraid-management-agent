@@ -186,7 +186,7 @@ func TestPluginRefreshContinuesAfterTargetDeadline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := refreshPluginTargets(ctx, checkTargets("slow.plg", "healthy.plg"), 20*time.Millisecond, false, time.Now()); err != nil ||
+	if err := refreshPluginTargets(ctx, checkTargets("slow.plg", "healthy.plg"), 20*time.Millisecond, false, time.Now); err != nil ||
 		!slices.Equal(targets, []string{"slow.plg", "healthy.plg"}) || ctx.Err() != nil {
 		t.Fatalf("slow target interrupted refresh: targets=%v, err=%v", targets, err)
 	}
@@ -207,7 +207,7 @@ func TestPluginRefreshRetainsSuccessfulChecksWhenDownloadBudgetExpires(t *testin
 		cancel()
 		return "", ctx.Err()
 	}
-	if err := refreshPluginTargets(ctx, checkTargets("successful.plg", "pending.plg", "skipped.plg"), time.Second, false, time.Now()); err != nil {
+	if err := refreshPluginTargets(ctx, checkTargets("successful.plg", "pending.plg", "skipped.plg"), time.Second, false, time.Now); err != nil {
 		t.Fatal("successful checks were discarded:", err)
 	}
 }

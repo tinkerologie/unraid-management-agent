@@ -36,8 +36,7 @@ func TestVMCollectorResolvesIconFromDomainXML(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dom := libvirt.Domain{Name: "guest"}
 			fake := &fakeLibvirtVM{t: t, requestedDomain: dom, description: tt.description, xmlErr: tt.xmlErr}
-			c := NewVMCollector(&domain.Context{})
-			c.icons = resourceicon.New(resourceicon.Roots{VMBuiltin: builtin})
+			c := NewVMCollector(&domain.Context{}, resourceicon.New(resourceicon.Roots{VMBuiltin: builtin}))
 			vm := &dto.VMInfo{ResourceIcon: dto.ResourceIcon{IconURL: "https://stale.example/icon.png"}}
 			c.getDomainXMLInfo(fake, dom, vm)
 			want := dto.ResourceIcon{}

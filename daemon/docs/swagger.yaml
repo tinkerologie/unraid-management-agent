@@ -7825,6 +7825,10 @@ paths:
           description: Container or local icon not found
           schema:
             $ref: '#/definitions/dto.Response'
+        "503":
+          description: Docker container information unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
       summary: Get Docker container icon
       tags:
       - Docker

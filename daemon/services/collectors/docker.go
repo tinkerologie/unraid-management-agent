@@ -49,15 +49,16 @@ type DockerCollector struct {
 	icons        *resourceicon.Resolver
 }
 
-// NewDockerCollector creates a new Docker SDK-based collector
-func NewDockerCollector(ctx *domain.Context) *DockerCollector {
+// NewDockerCollector creates a new Docker SDK-based collector that resolves
+// container icons with icons; a nil resolver reports none.
+func NewDockerCollector(ctx *domain.Context, icons *resourceicon.Resolver) *DockerCollector {
 	return &DockerCollector{
 		appCtx:      ctx,
 		initialized: false,
 		prevCPU:     make(map[string]cpuSnapshot),
 		prevNet:     make(map[string]netSnapshot),
 		memoryCaps:  make(map[string]dockerMemoryCap),
-		icons:       resourceicon.NewHost(),
+		icons:       icons,
 	}
 }
 

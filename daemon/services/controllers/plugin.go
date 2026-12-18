@@ -15,12 +15,10 @@ import (
 // Unraid 7.4+ validates a newer candidate by downloading its full archive
 // during `plugin check`, so budgets allow for large downloads.
 const (
-	// PluginCheckTimeout bounds a whole plugin update check.
-	PluginCheckTimeout = 3*time.Minute + 30*time.Second
 	// PluginRefreshWriteTimeout is the response write deadline for transports
 	// that run a forced check inside one request, which outlives the server-wide
 	// HTTP WriteTimeout.
-	PluginRefreshWriteTimeout = PluginCheckTimeout + 30*time.Second
+	PluginRefreshWriteTimeout = constants.PluginCheckTimeout + 30*time.Second
 
 	pluginDownloadBudget = 3 * time.Minute
 	pluginTargetTimeout  = 60 * time.Second
@@ -70,7 +68,7 @@ func (pc *PluginController) CheckPluginUpdatesScheduled(parentCtx context.Contex
 
 // Checks share one slot because the native command writes to a shared cache.
 func (pc *PluginController) checkPluginUpdates(parentCtx context.Context, scheduled bool) ([]dto.PluginInfo, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, PluginCheckTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, constants.PluginCheckTimeout)
 	defer cancel()
 
 	select {
@@ -88,7 +86,7 @@ func (pc *PluginController) checkPluginUpdates(parentCtx context.Context, schedu
 	}
 	// Reserve time for reading native metadata after network checks finish.
 	downloadCtx, cancelDownloads := context.WithTimeout(ctx, pluginDownloadBudget)
-	refreshErr := refreshPluginTargets(downloadCtx, targets, pluginTargetTimeout, scheduled, pc.now())
+	refreshErr := refreshPluginTargets(downloadCtx, targets, pluginTargetTimeout, scheduled, pc.now)
 	cancelDownloads()
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -114,7 +112,7 @@ func (pc *PluginController) checkPluginUpdates(parentCtx context.Context, schedu
 
 // Check only valid registered plugins. The native checkall command also prunes
 // dangling runtime registrations, which is outside an agent refresh.
-func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTarget, targetTimeout time.Duration, scheduled bool, now time.Time) error {
+func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTarget, targetTimeout time.Duration, scheduled bool, now func() time.Time) error {
 	var firstFailure error
 	checked := false
 	for _, target := range targets {
@@ -124,7 +122,7 @@ func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTa
 		if !pluginCheckFilename.MatchString(target.Link) {
 			continue
 		}
-		if scheduled && coolingDown(target, now) {
+		if scheduled && coolingDown(target, now()) {
 			// Its cached state comes from a clean check, so it counts as fresh.
 			logger.Debug("Plugin: skipping %q, checked within %v", target.Link, pluginCheckCooldown)
 			checked = true
@@ -143,7 +141,7 @@ func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTa
 			}
 			continue
 		}
-		pluginCheckCooldowns[target.Link] = pluginCooldown{version: target.Version, checkedAt: now}
+		pluginCheckCooldowns[target.Link] = pluginCooldown{version: target.Version, checkedAt: now()}
 		checked = true
 	}
 	if checked {
@@ -158,9 +156,7 @@ func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTa
 // coolingDown reports whether a pending target's installed version was checked
 // cleanly within the cooldown. Up-to-date and unchecked targets never cool down.
 func coolingDown(target plugininventory.CheckTarget, now time.Time) bool {
-	switch target.UpdateStatus {
-	case "update_available", "update_incompatible", "validation_failed":
-	default:
+	if !target.Pending() {
 		return false
 	}
 	last, ok := pluginCheckCooldowns[target.Link]

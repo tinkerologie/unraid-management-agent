@@ -20,7 +20,7 @@ func TestNewVMCollector(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewVMCollector(ctx)
+	collector := NewVMCollector(ctx, nil)
 
 	if collector == nil {
 		t.Fatal("Expected collector to be created")
@@ -41,7 +41,7 @@ func TestVMCollector_Collect_NoLibvirt(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewVMCollector(ctx)
+	collector := NewVMCollector(ctx, nil)
 
 	// Subscribe to events
 	sub := hub.Sub("vm_list_update")
@@ -73,7 +73,7 @@ func TestVMCollector_FormatMemoryDisplay(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewVMCollector(ctx)
+	collector := NewVMCollector(ctx, nil)
 
 	tests := []struct {
 		name      string
@@ -223,7 +223,7 @@ func TestVMCollector_ClearCPUStats(t *testing.T) {
 		Hub: hub,
 	}
 
-	collector := NewVMCollector(ctx)
+	collector := NewVMCollector(ctx, nil)
 
 	// Add some stats
 	collector.previousStats["test-vm"] = &vmCPUStats{
@@ -293,7 +293,7 @@ func TestCPUPercent(t *testing.T) {
 // TestVMCollectorRecordCPUSample covers the per-VM history: baseline on the
 // first sample, guest and host shares on the next, and a counter reset.
 func TestVMCollectorRecordCPUSample(t *testing.T) {
-	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)}, nil)
 	start := time.Date(2026, 10, 14, 9, 0, 0, 0, time.UTC)
 
 	first := &dto.VMInfo{CPUCount: 4}
@@ -346,7 +346,7 @@ func (f *fakeLibvirtCPU) DomainGetInfo(libvirt.Domain) (rState uint8, rMaxMem ui
 
 // TestVMCollectorHostCPUCount checks the libvirt host CPU count and its fallbacks.
 func TestVMCollectorHostCPUCount(t *testing.T) {
-	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)}, nil)
 	if got := c.hostCPUCount(&fakeLibvirtCPU{cpus: 128}); got != 128 {
 		t.Errorf("hostCPUCount = %d, want 128 from NodeGetInfo", got)
 	}
@@ -365,7 +365,7 @@ func TestVMCollectorHostCPUCount(t *testing.T) {
 // TestVMCollectorGetCPUUsage drives getCPUUsage through the libvirt seam: a
 // failed CPU query leaves the history alone, a successful one records a sample.
 func TestVMCollectorGetCPUUsage(t *testing.T) {
-	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)}, nil)
 	dom := libvirt.Domain{Name: "win11"}
 
 	c.getCPUUsage(&fakeLibvirtCPU{infoErr: errors.New("domain gone")}, dom, &dto.VMInfo{CPUCount: 4}, 8)
@@ -397,7 +397,7 @@ func TestVMCollector_GuestAgentLifetime(t *testing.T) {
 	ctx := &domain.Context{Hub: hub, VMGuest: domain.VMGuestConfig{VMs: []string{"Windows 11"}, Interval: 30}}
 	runCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c := NewVMCollector(ctx)
+	c := NewVMCollector(ctx, nil)
 	if err := c.Open(runCtx); err != nil {
 		t.Fatal(err)
 	}
@@ -608,7 +608,7 @@ func TestVMCollector_GetDomainXMLInfo(t *testing.T) {
 				dom := libvirt.Domain{Name: "guest"}
 				fake := &fakeLibvirtVM{t: t, requestedDomain: dom, description: tt.description, xmlErr: tt.xmlErr, blockErr: tt.blockErr, poolErr: tt.poolErr, volumeErr: tt.volumeErr, pathErr: tt.pathErr, volumePath: tt.volumePath}
 				vm := &dto.VMInfo{State: state, DiskPath: "stale", DiskSize: 999}
-				NewVMCollector(&domain.Context{}).getDomainXMLInfo(fake, dom, vm)
+				NewVMCollector(&domain.Context{}, nil).getDomainXMLInfo(fake, dom, vm)
 				if vm.DiskPath != tt.wantPath || vm.DiskSize != tt.wantSize {
 					t.Fatalf("disk = %q/%d, want %q/%d", vm.DiskPath, vm.DiskSize, tt.wantPath, tt.wantSize)
 				}

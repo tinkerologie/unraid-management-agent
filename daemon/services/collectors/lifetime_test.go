@@ -117,7 +117,7 @@ func TestDockerLifetimeContract(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
 	hub := domain.NewEventBus(10)
 	ch := hub.Sub("container_list_update")
-	c := NewDockerCollector(&domain.Context{Hub: hub})
+	c := NewDockerCollector(&domain.Context{Hub: hub}, nil)
 	if err := c.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestDockerLifetimeContract(t *testing.T) {
 }
 
 func TestVMLifetimeContract(t *testing.T) {
-	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)}, nil)
 	if err := c.Open(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +163,7 @@ func TestVMLifetimeContract(t *testing.T) {
 }
 
 func TestVMRefresh(t *testing.T) {
-	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c := NewVMCollector(&domain.Context{Hub: domain.NewEventBus(10)}, nil)
 	if err := c.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}

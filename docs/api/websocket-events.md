@@ -208,6 +208,9 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
         "protocol": "tcp"
       }
     ],
+    "icon_url": "https://example.com/icons/nginx.png",
+    "has_local_icon": true,
+    "icon_hash": "0123456789abcdef",
     "timestamp": "2025-10-02T14:02:59.850035377+10:00"
   }
 ]
@@ -219,6 +222,9 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
 - `cpu_percent` - CPU usage percentage
 - `memory_usage_bytes` - Memory usage in bytes
 - `ports[]` - Port mappings
+- `icon_url` - External `http`/`https` icon URL from the Docker Manager label or user template; omitted when none
+- `has_local_icon` - `true` when `GET /api/v1/docker/{id}/icon` can serve a validated local icon; omitted otherwise
+- `icon_hash` - Short digest of the local icon, equal to that endpoint's `ETag`; changes when the icon changes
 
 ---
 
@@ -244,6 +250,8 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
     "disk_size_bytes": 53687091200,
     "autostart": true,
     "persistent": true,
+    "has_local_icon": true,
+    "icon_hash": "c0ffee00c0ffee00",
     "timestamp": "2025-10-02T14:02:59.850035377+10:00"
   }
 ]
@@ -258,6 +266,7 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
 - `disk_path` - Primary disk source, empty when unavailable
 - `disk_size_bytes` - Guest-visible capacity, 0 when unavailable
 - `autostart` - Whether VM starts automatically
+- `icon_url`, `has_local_icon`, `icon_hash` - VM icon, as for containers; the local icon is served by `GET /api/v1/vm/{id}/icon`
 
 `memory_allocated_bytes` gives the configured maximum. `memory_used_bytes` is 0 when the VM does not run.
 For a running VM, the collector uses `available - unused` if both guest balloon values are valid.

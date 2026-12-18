@@ -65,22 +65,35 @@ type Asset struct {
 	Hash        string
 }
 
-type knownIcon struct {
+// known is a value derived from a file, valid while its size and mtime hold.
+type known struct {
 	size    int64
 	modTime time.Time
-	hash    string
+	value   string
 }
 
-// Resolver resolves and reads resource icons below its roots.
+func (k known) matches(info os.FileInfo) bool {
+	return k.size == info.Size() && k.modTime.Equal(info.ModTime())
+}
+
+// Resolver resolves and reads resource icons below its roots. A nil Resolver
+// reports no icons.
 type Resolver struct {
-	roots Roots
-	mu    sync.Mutex
-	known map[string]knownIcon // digests by resolved path, refreshed on change
+	roots     Roots
+	mu        sync.Mutex
+	realRoots map[string]string // resolved icon roots, by configured root
+	digests   map[string]known  // icon digests by path below a resolved root
+	templates map[string]known  // user template icons by template path
 }
 
 // New returns a resolver confined to roots.
 func New(roots Roots) *Resolver {
-	return &Resolver{roots: roots, known: make(map[string]knownIcon)}
+	return &Resolver{
+		roots:     roots,
+		realRoots: make(map[string]string),
+		digests:   make(map[string]known),
+		templates: make(map[string]known),
+	}
 }
 
 // NewHost returns a resolver for the Unraid host directories.
@@ -119,11 +132,14 @@ func ExternalURL(raw string) string {
 // the label is missing, its native user template. A local icon is reported
 // only for a configured icon, as Docker Manager does.
 func (r *Resolver) Docker(name string, labels map[string]string) dto.ResourceIcon {
+	if r == nil {
+		return dto.ResourceIcon{}
+	}
 	configured := strings.TrimSpace(labels[DockerIconLabel])
 	if configured == "" {
 		configured = r.templateIcon(name)
 	}
-	if configured == "" || configured == dockerUnknownIcon {
+	if configured == "" || unknownIcon(configured) {
 		return dto.ResourceIcon{}
 	}
 	icon := dto.ResourceIcon{IconURL: ExternalURL(configured)}
@@ -143,6 +159,9 @@ func (r *Resolver) Docker(name string, labels map[string]string) dto.ResourceIco
 // domain XML, inferring the OS icon from the clock offset when none is set.
 // VM Manager's generic default icon is not reported.
 func (r *Resolver) VM(domainXML string) dto.ResourceIcon {
+	if r == nil {
+		return dto.ResourceIcon{}
+	}
 	var domain struct {
 		XMLName   xml.Name `xml:"domain"`
 		Templates []struct {
@@ -188,11 +207,26 @@ func (r *Resolver) VM(domainXML string) dto.ResourceIcon {
 
 // Read validates and returns the local icon at path.
 func (r *Resolver) Read(path string) (Asset, error) {
-	file, info, resolved, err := r.open(path)
+	root, rel, ok := r.locate(path)
+	if !ok {
+		return Asset{}, errRejected
+	}
+	dir, err := os.OpenRoot(root)
 	if err != nil {
-		return Asset{}, err
+		return Asset{}, errRejected
+	}
+	defer func() { _ = dir.Close() }()
+	// os.Root keeps every path component, intermediate directories included,
+	// inside the root at open time.
+	file, err := dir.Open(rel)
+	if err != nil {
+		return Asset{}, errRejected
 	}
 	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil || !iconFile(info) {
+		return Asset{}, errRejected
+	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxIconBytes+1))
 	contentType := http.DetectContentType(data)
 	if err != nil || len(data) == 0 || len(data) > MaxIconBytes || !rasterTypes[contentType] {
@@ -201,88 +235,126 @@ func (r *Resolver) Read(path string) (Asset, error) {
 	sum := sha256.Sum256(data)
 	asset := Asset{Data: data, ContentType: contentType, Hash: hex.EncodeToString(sum[:])[:hashLength]}
 	r.mu.Lock()
-	if len(r.known) >= maxKnownIcons {
-		clear(r.known)
-	}
-	r.known[resolved] = knownIcon{size: info.Size(), modTime: info.ModTime(), hash: asset.Hash}
+	remember(r.digests, filepath.Join(root, rel), known{size: info.Size(), modTime: info.ModTime(), value: asset.Hash})
 	r.mu.Unlock()
 	return asset, nil
 }
 
+// Digest returns the digest a previous Read recorded for path while the file
+// is unchanged, without reading it.
+func (r *Resolver) Digest(path string) (string, bool) {
+	root, rel, ok := r.locate(path)
+	if !ok {
+		return "", false
+	}
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = dir.Close() }()
+	info, err := dir.Stat(rel)
+	if err != nil || !iconFile(info) {
+		return "", false
+	}
+	r.mu.Lock()
+	digest, ok := r.digests[filepath.Join(root, rel)]
+	r.mu.Unlock()
+	if !ok || !digest.matches(info) {
+		return "", false
+	}
+	return digest.value, true
+}
+
 // describe reports the local icon at path, reusing the digest of an unchanged file.
 func (r *Resolver) describe(path string) (dto.ResourceIcon, bool) {
-	file, info, resolved, err := r.open(path)
-	if err != nil {
-		return dto.ResourceIcon{}, false
-	}
-	_ = file.Close()
-	r.mu.Lock()
-	known, ok := r.known[resolved]
-	r.mu.Unlock()
-	if !ok || known.size != info.Size() || !known.modTime.Equal(info.ModTime()) {
+	hash, ok := r.Digest(path)
+	if !ok {
 		asset, err := r.Read(path)
 		if err != nil {
 			return dto.ResourceIcon{}, false
 		}
-		known.hash = asset.Hash
+		hash = asset.Hash
 	}
-	return dto.ResourceIcon{HasLocalIcon: true, IconHash: known.hash, LocalIconPath: path}, true
+	return dto.ResourceIcon{HasLocalIcon: true, IconHash: hash, LocalIconPath: path}, true
 }
 
-// open opens a regular file of at most MaxIconBytes whose resolved path lies
-// within an icon root.
-func (r *Resolver) open(path string) (*os.File, os.FileInfo, string, error) {
-	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
-		return nil, nil, "", errRejected
+// locate maps an absolute path to the resolved icon root containing it and
+// the path relative to that root.
+func (r *Resolver) locate(path string) (root, rel string, ok bool) {
+	if r == nil || !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return "", "", false
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || !r.confined(resolved) {
-		return nil, nil, "", errRejected
+	path = filepath.Clean(path)
+	for _, configured := range []string{r.roots.DockerRAM, r.roots.DockerPersistent, r.roots.VMBuiltin, r.roots.VMUser} {
+		real := r.realRoot(configured)
+		if real == "" {
+			continue
+		}
+		for _, base := range []string{configured, real} {
+			if rel, err := filepath.Rel(base, path); err == nil && rel != "." && rel != ".." &&
+				!strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return real, rel, true
+			}
+		}
 	}
-	file, err := os.Open(resolved) //nolint:gosec // G304: confined to allowlisted icon roots above
+	return "", "", false
+}
+
+// realRoot resolves a configured icon root once. Roots that do not exist yet,
+// such as Docker's before the array starts, are retried on the next call.
+func (r *Resolver) realRoot(configured string) string {
+	if configured == "" {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if real, ok := r.realRoots[configured]; ok {
+		return real
+	}
+	real, err := filepath.EvalSymlinks(configured)
 	if err != nil {
-		return nil, nil, "", errRejected
+		return ""
 	}
-	info, err := file.Stat()
-	checked, lerr := os.Lstat(resolved)
-	if err != nil || lerr != nil || !os.SameFile(info, checked) || !info.Mode().IsRegular() ||
-		info.Size() == 0 || info.Size() > MaxIconBytes {
-		_ = file.Close()
-		return nil, nil, "", errRejected
-	}
-	return file, info, resolved, nil
+	r.realRoots[configured] = real
+	return real
 }
 
-func (r *Resolver) confined(resolved string) bool {
-	for _, root := range []string{r.roots.DockerRAM, r.roots.DockerPersistent, r.roots.VMBuiltin, r.roots.VMUser} {
-		if root == "" {
-			continue
-		}
-		realRoot, err := filepath.EvalSymlinks(root)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(realRoot, resolved)
-		if err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return true
-		}
-	}
-	return false
+// iconFile reports whether info describes a servable icon file.
+func iconFile(info os.FileInfo) bool {
+	return info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= MaxIconBytes
 }
 
-// templateIcon reads the Icon of the native my-<name>.xml user template.
+// templateIcon returns the Icon of the native my-<name>.xml user template,
+// parsing the template again only when it changes.
 func (r *Resolver) templateIcon(name string) string {
 	if !singleElement(name) || r.roots.DockerTemplates == "" {
 		return ""
 	}
-	file, err := os.Open(filepath.Join(r.roots.DockerTemplates, "my-"+name+".xml")) //nolint:gosec // G304: name is one path element below the templates root
+	path := filepath.Join(r.roots.DockerTemplates, "my-"+name+".xml")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	r.mu.Lock()
+	cached, ok := r.templates[path]
+	r.mu.Unlock()
+	if ok && cached.matches(info) {
+		return cached.value
+	}
+	icon := readTemplateIcon(path, name)
+	r.mu.Lock()
+	remember(r.templates, path, known{size: info.Size(), modTime: info.ModTime(), value: icon})
+	r.mu.Unlock()
+	return icon
+}
+
+// readTemplateIcon parses the Icon of the user template at path for name.
+func readTemplateIcon(path, name string) string {
+	file, err := os.Open(path) //nolint:gosec // G304: name is one path element below the templates root
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = file.Close() }()
-	if info, err := file.Stat(); err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
 	var template struct {
 		XMLName xml.Name `xml:"Container"`
 		Name    string   `xml:"Name"`
@@ -293,6 +365,21 @@ func (r *Resolver) templateIcon(name string) string {
 		return ""
 	}
 	return strings.TrimSpace(template.Icon)
+}
+
+// remember records value under key, bounding the cache. Callers hold r.mu.
+func remember(cache map[string]known, key string, value known) {
+	if len(cache) >= maxKnownIcons {
+		clear(cache)
+	}
+	cache[key] = value
+}
+
+// unknownIcon reports whether raw names Docker Manager's question-mark
+// fallback, on any scheme or host.
+func unknownIcon(raw string) bool {
+	parsed, err := url.Parse(raw)
+	return err == nil && strings.HasSuffix(parsed.Path, dockerUnknownIcon)
 }
 
 // singleElement reports whether name is one path element.
