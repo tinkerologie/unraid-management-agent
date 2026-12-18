@@ -108,8 +108,17 @@ func TestResolverUsesNativePluginInventoryAndUpdateRules(t *testing.T) {
 		},
 	}
 	targets, err := resolver.CheckTargets(t.Context())
-	if err != nil || !slices.Equal(targets, []string{"absent.plg", "available.plg", "fresh.plg", "incompatible.plg", "invalid.plg", "malformed.plg", "stale.plg"}) {
-		t.Fatalf("unexpected registered refresh targets %v: %v", targets, err)
+	wantTargets := []CheckTarget{
+		{Link: "absent.plg", Version: "2026.10.01", UpdateStatus: "not_available"},
+		{Link: "available.plg", Version: "2026.10.01", UpdateStatus: "update_available"},
+		{Link: "fresh.plg", Version: "2026.10.01", UpdateStatus: "up_to_date"},
+		{Link: "incompatible.plg", Version: "2026.10.01", UpdateStatus: "update_incompatible"},
+		{Link: "invalid.plg", Version: "2026.10.01", UpdateStatus: "validation_failed"},
+		{Link: "malformed.plg", Version: "2026.10.01", UpdateStatus: "need_check"},
+		{Link: "stale.plg", Version: "2026.10.01", UpdateStatus: "need_check"},
+	}
+	if err != nil || !slices.Equal(targets, wantTargets) {
+		t.Fatalf("unexpected registered refresh targets %+v: %v", targets, err)
 	}
 	got, err := resolver.Resolve(t.Context())
 	if err != nil {

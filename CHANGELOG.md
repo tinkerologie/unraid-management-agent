@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Remove the `/tmp/validate-plugin-*` and `/tmp/plugins/plugin-manifest-*` files abandoned when a cancelled `plugin check` is killed, so failed plugin update checks no longer fill Unraid's RAM-backed rootfs. Only files that the stopped check's own process group has open or names on its command line are removed. `.plg` and `.invalid` metadata, files from concurrent native checks, and older orphans are left alone. Per-target check timeouts rise to 60s, the shared download budget to 3m and the overall check deadline to 3m30s for Unraid 7.4+ archive validation. Failed or timed-out targets are logged as warnings. Scheduled checks skip plugins with a pending update or failed validation whose installed version was checked cleanly within the last 6 hours, while forced refreshes (`POST /api/v1/plugins/updates/refresh`, MCP `refresh_plugin_updates`) still check every plugin (#397).
+
 ## [2026.12.02] - 2026-12-13
 
 ### Added
