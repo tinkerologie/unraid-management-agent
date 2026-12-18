@@ -3,6 +3,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -3464,6 +3465,14 @@ func (s *Server) handlePluginCheckUpdates(w http.ResponseWriter, _ *http.Request
 	respondJSON(w, http.StatusOK, dto.PluginList{})
 }
 
+// Forced plugin refresh seams, replaced in tests.
+var (
+	pluginUpdatesRefresh = func(ctx context.Context) ([]dto.PluginInfo, error) {
+		return controllers.NewPluginController().CheckPluginUpdates(ctx)
+	}
+	pluginRefreshWriteTimeout = controllers.PluginRefreshWriteTimeout
+)
+
 // handlePluginUpdatesRefresh godoc
 //
 //	@Summary		Force a plugin update re-check
@@ -3474,8 +3483,10 @@ func (s *Server) handlePluginCheckUpdates(w http.ResponseWriter, _ *http.Request
 //	@Failure		500	{object}	dto.Response	"Check failed"
 //	@Router			/plugins/updates/refresh [post]
 func (s *Server) handlePluginUpdatesRefresh(w http.ResponseWriter, r *http.Request) {
-	controller := controllers.NewPluginController()
-	updates, err := controller.CheckPluginUpdates(r.Context())
+	// The check can outlive the server-wide WriteTimeout; extend this response's
+	// deadline only. Writers without deadline support keep the server default.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(pluginRefreshWriteTimeout))
+	updates, err := pluginUpdatesRefresh(r.Context())
 	if err != nil {
 		logger.Error("API: plugin update refresh failed: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{

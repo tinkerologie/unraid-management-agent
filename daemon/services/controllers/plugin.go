@@ -15,7 +15,13 @@ import (
 // Unraid 7.4+ validates a newer candidate by downloading its full archive
 // during `plugin check`, so budgets allow for large downloads.
 const (
-	pluginCheckTimeout   = 3*time.Minute + 30*time.Second
+	// PluginCheckTimeout bounds a whole plugin update check.
+	PluginCheckTimeout = 3*time.Minute + 30*time.Second
+	// PluginRefreshWriteTimeout is the response write deadline for transports
+	// that run a forced check inside one request, which outlives the server-wide
+	// HTTP WriteTimeout.
+	PluginRefreshWriteTimeout = PluginCheckTimeout + 30*time.Second
+
 	pluginDownloadBudget = 3 * time.Minute
 	pluginTargetTimeout  = 60 * time.Second
 	pluginCheckCooldown  = 6 * time.Hour
@@ -64,7 +70,7 @@ func (pc *PluginController) CheckPluginUpdatesScheduled(parentCtx context.Contex
 
 // Checks share one slot because the native command writes to a shared cache.
 func (pc *PluginController) checkPluginUpdates(parentCtx context.Context, scheduled bool) ([]dto.PluginInfo, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, pluginCheckTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, PluginCheckTimeout)
 	defer cancel()
 
 	select {

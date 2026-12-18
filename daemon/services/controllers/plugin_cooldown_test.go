@@ -139,8 +139,8 @@ func TestScheduledRefreshWithAllTargetsCoolingDownStillResolves(t *testing.T) {
 
 func TestPluginCheckBudgetsMatchUnraidArchiveValidation(t *testing.T) {
 	if pluginTargetTimeout != 60*time.Second || pluginDownloadBudget != 3*time.Minute ||
-		pluginCheckTimeout != 3*time.Minute+30*time.Second || pluginCheckCooldown != 6*time.Hour {
+		PluginCheckTimeout != 3*time.Minute+30*time.Second || pluginCheckCooldown != 6*time.Hour {
 		t.Fatalf("unexpected budgets: target=%v download=%v overall=%v cooldown=%v",
-			pluginTargetTimeout, pluginDownloadBudget, pluginCheckTimeout, pluginCheckCooldown)
+			pluginTargetTimeout, pluginDownloadBudget, PluginCheckTimeout, pluginCheckCooldown)
 	}
 }

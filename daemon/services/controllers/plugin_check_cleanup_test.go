@@ -174,3 +174,27 @@ func TestProcessGroupParsesStat(t *testing.T) {
 		t.Fatalf("missing stat = %d", got)
 	}
 }
+
+func TestPluginTempScannerRemoveKeepsGoingAfterUnlinkFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	s, tmpDir, plugins := newTestTempScanner(t)
+	locked := filepath.Join(tmpDir, "validate-plugin-locked")
+	manifest := filepath.Join(plugins, "plugin-manifest-owned")
+	touch(t, locked)
+	touch(t, manifest)
+	if err := os.Chmod(tmpDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tmpDir, 0o750) })
+
+	s.remove([]string{locked, manifest})
+
+	if !exists(locked) {
+		t.Fatal("expected unlink to fail in a read-only directory")
+	}
+	if exists(manifest) {
+		t.Fatal("a failed unlink must not stop removal of other owned files")
+	}
+}

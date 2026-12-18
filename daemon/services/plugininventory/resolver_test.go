@@ -251,3 +251,23 @@ func TestResolverUsesDeclaredNamesAndRejectsInvalidVersionSources(t *testing.T) 
 		t.Fatalf("unexpected registered inventory %+v: %v", got, err)
 	}
 }
+
+func TestCheckTargetsSkipsPluginsWithoutUpdateURL(t *testing.T) {
+	runtimeDir := t.TempDir()
+	for name, contents := range map[string]string{
+		"local.plg":  `<PLUGIN name="local" version="1"/>`,
+		"remote.plg": `<PLUGIN name="remote" version="2" pluginURL="https://example.test/remote.plg"/>`,
+	} {
+		if err := os.Symlink(writePluginFixture(t, contents), filepath.Join(runtimeDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolver := NewResolver()
+	resolver.RuntimeDir = runtimeDir
+	resolver.CandidateDir = t.TempDir()
+	targets, err := resolver.CheckTargets(t.Context())
+	want := []CheckTarget{{Link: "remote.plg", Version: "2", UpdateStatus: "not_available"}}
+	if err != nil || !slices.Equal(targets, want) {
+		t.Fatalf("CheckTargets = %+v, %v; want %+v", targets, err, want)
+	}
+}
