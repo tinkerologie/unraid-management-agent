@@ -210,7 +210,7 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
     ],
     "icon_url": "https://example.com/icons/nginx.png",
     "has_local_icon": true,
-    "icon_hash": "3f2a9c1b7d4e6f80",
+    "icon_hash": "0123456789abcdef",
     "timestamp": "2025-10-02T14:02:59.850035377+10:00"
   }
 ]
@@ -251,7 +251,7 @@ and change events. See [Collection Mode](../guides/configuration.md#collection-m
     "autostart": true,
     "persistent": true,
     "has_local_icon": true,
-    "icon_hash": "9b1e04c7a2d35f68",
+    "icon_hash": "c0ffee00c0ffee00",
     "timestamp": "2025-10-02T14:02:59.850035377+10:00"
   }
 ]

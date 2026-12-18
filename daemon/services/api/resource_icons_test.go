@@ -54,7 +54,7 @@ func iconTestServer(t *testing.T) (*Server, string) {
 	// The live Engine resolves names, IDs and unique ID prefixes, as for GET /docker/{id}.
 	plex := `{"Id":"abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123","Name":"/plex","State":{"Status":"running"},"Config":{"Image":"plex"}}` // pragma: allowlist secret
 	communityappstest.UseDockerInspectEngine(t, map[string]string{
-		"plex": plex, "abc123def456": plex, "abc1": plex,
+		"plex": plex, "abc123def456": plex, "abc1": plex, // pragma: allowlist secret
 		"abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123": plex, // pragma: allowlist secret
 		"plain":    `{"Id":"fed321cba654","Name":"/plain","State":{"Status":"exited"},"Config":{"Image":"plain"}}`, // pragma: allowlist secret
 		"tampered": `{"Id":"0a0a0a0a0a0a","Name":"/tampered","State":{"Status":"exited"},"Config":{"Image":"tampered"}}`,
