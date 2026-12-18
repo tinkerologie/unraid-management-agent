@@ -299,7 +299,22 @@ func TestResourceIconNotModifiedWithoutReadingUnchangedFile(t *testing.T) {
 func TestDockerIconUnavailableWhenEngineFails(t *testing.T) {
 	server, _ := iconTestServer(t)
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
-	if rr := iconRequest(t, server, "/api/v1/docker/plex/icon", nil); rr.Code != http.StatusServiceUnavailable {
+	if rr := iconRequest(t, server, "/api/v1/docker/abc1/icon", nil); rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want 503", rr.Code)
+	}
+}
+
+// Exact cached IDs and names are served from the collector cache, so loading a
+// dashboard of icons does not inspect every container through the Engine.
+func TestDockerIconServesCachedContainerWithoutEngine(t *testing.T) {
+	server, _ := iconTestServer(t)
+	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
+	for _, ref := range []string{"plex", "abc123def456", "abc123def4560123456789abcdef0123456789abcdef0123456789abcdef0123"} { // pragma: allowlist secret
+		if rr := iconRequest(t, server, "/api/v1/docker/"+ref+"/icon", nil); rr.Code != http.StatusOK {
+			t.Errorf("%s: status = %d, want 200", ref, rr.Code)
+		}
+	}
+	if rr := iconRequest(t, server, "/api/v1/docker/plain/icon", nil); rr.Code != http.StatusNotFound {
+		t.Errorf("cached container without icon: status = %d, want 404", rr.Code)
 	}
 }

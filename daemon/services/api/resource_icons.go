@@ -31,10 +31,22 @@ import (
 //	@Failure		503				{object}	dto.Response	"Docker container information unavailable"
 //	@Router			/docker/{id}/icon [get]
 func (s *Server) handleDockerIcon(w http.ResponseWriter, r *http.Request) {
-	// Resolve the container as GET /docker/{id} does.
+	ref := mux.Vars(r)["id"]
+	// An exact cached ID or name needs no Engine round trip; dashboards fetch
+	// every container's icon on load.
+	if lib.ValidateContainerRef(ref) == nil {
+		for _, cached := range s.GetDockerCache() {
+			if cached.ID == ref || cached.FullID == ref || cached.Name == ref {
+				s.serveResourceIcon(w, r, cached.LocalIconPath)
+				return
+			}
+		}
+	}
+	// Otherwise resolve the container as GET /docker/{id} does (unique ID
+	// prefixes and containers not yet collected).
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	live, err := s.liveDockerContainer(ctx, mux.Vars(r)["id"])
+	live, err := s.liveDockerContainer(ctx, ref)
 	if err != nil {
 		respondJSON(w, http.StatusServiceUnavailable, dto.Response{
 			Success: false, Message: "Docker container information unavailable", Timestamp: time.Now(),
