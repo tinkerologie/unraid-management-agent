@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Report CPU temperature on AMD systems: `k10temp` sensors labelled `Tctl`, `Tdie` and `TccdN` are now classified as CPU, so `cpu_temp_celsius` and the `unraid_cpu_temperature_celsius` Prometheus metric no longer read 0 on Ryzen/EPYC hosts. When `Tdie` is present, the offset `Tctl` reading is not used for the CPU temperature (#402).
+
 ## [2026.12.03] - 2026-12-18
 
 ### Added

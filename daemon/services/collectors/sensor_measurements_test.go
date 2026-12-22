@@ -244,3 +244,70 @@ func TestDiskNullableTemperatureAndSpinState(t *testing.T) {
 		})
 	}
 }
+
+// AMD Ryzen/EPYC CPUs report through k10temp with Tctl/Tdie/TccdN labels and
+// no "core" or "package" sensor (#402).
+func TestAMDK10TempClassifiedAsCPU(t *testing.T) {
+	// `sensors -u` output from an AMD APU host with k10temp (Tctl only) and amdgpu.
+	sensorsOutput := `k10temp-pci-00c3
+Adapter: PCI adapter
+Tctl:
+  temp1_input: 51.375
+
+amdgpu-pci-0900
+Adapter: PCI adapter
+vddgfx:
+  in0_input: 1.430
+vddnb:
+  in1_input: 0.949
+edge:
+  temp1_input: 42.000
+PPT:
+  power1_average: 21.000
+`
+	c := &SystemCollector{}
+	temps := c.parseSensorsOutput(sensorsOutput)
+	info := &dto.SystemInfo{}
+	populateSystemTemperatures(info, temps, nil)
+	if info.CPUTemp != 51.375 {
+		t.Fatalf("CPUTemp = %v, want 51.375 (readings %+v)", info.CPUTemp, info.Temperatures)
+	}
+	for _, r := range info.Temperatures {
+		switch {
+		case strings.Contains(r.Name, "Tctl") && r.SensorType != "cpu":
+			t.Errorf("Tctl not classified as CPU: %+v", r)
+		case strings.HasPrefix(r.Name, "amdgpu") && r.SensorType == "cpu":
+			t.Errorf("GPU edge sensor classified as CPU: %+v", r)
+		}
+	}
+
+	tests := []struct {
+		name  string
+		temps map[string]float64
+		want  float64
+	}{
+		{"hwmon fallback Tctl", map[string]float64{"Tctl": 48}, 48},
+		{"Tdie preferred over offset Tctl", map[string]float64{
+			"k10temp-pci-00c3_Tctl_temp1_input": 70,
+			"k10temp-pci-00c3_Tdie_temp2_input": 50,
+		}, 50},
+		{"Tdie with Tccd hottest", map[string]float64{
+			"k10temp-pci-00c3_Tctl_temp1_input":  70,
+			"k10temp-pci-00c3_Tdie_temp2_input":  50,
+			"k10temp-pci-00c3_Tccd1_temp3_input": 53,
+		}, 53},
+		{"Tccd hotter than Tctl", map[string]float64{
+			"k10temp-pci-00c3_Tctl_temp1_input":  55,
+			"k10temp-pci-00c3_Tccd1_temp3_input": 60,
+		}, 60},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := &dto.SystemInfo{}
+			populateSystemTemperatures(info, tt.temps, nil)
+			if info.CPUTemp != tt.want {
+				t.Errorf("CPUTemp = %v, want %v", info.CPUTemp, tt.want)
+			}
+		})
+	}
+}
