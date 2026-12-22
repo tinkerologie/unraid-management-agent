@@ -570,6 +570,18 @@ func (c *SystemCollector) getTemperatures() (map[string]float64, error) {
 func populateSystemTemperatures(info *dto.SystemInfo, temperatures map[string]float64, chipDeviceIDs map[string]string) {
 	// Build full temperature readings list and extract CPU/MB temps
 	tempReadings := make([]dto.TemperatureReading, 0, len(temperatures))
+
+	// AMD k10temp exposes Tdie only when Tctl carries a cooling offset (e.g. +20 C on
+	// Ryzen 1x00X, +27 C on Threadripper 1950X). Tdie is then the real die temperature,
+	// so Tctl must not be reported as the CPU temperature.
+	hasTdie := false
+	for name, temp := range temperatures {
+		if lib.IsPlausibleTempC(temp) && strings.Contains(strings.ToLower(name), "tdie") {
+			hasTdie = true
+			break
+		}
+	}
+
 	for name, temp := range temperatures {
 		if !lib.IsPlausibleTempC(temp) {
 			continue
@@ -584,9 +596,13 @@ func populateSystemTemperatures(info *dto.SystemInfo, temperatures map[string]fl
 			source = parts[0]
 		}
 
-		if strings.Contains(nameLower, "core") || strings.Contains(nameLower, "package") || strings.Contains(nameLower, "cputin") {
+		// Intel coretemp ("Core N", "Package id N"), Nuvoton SuperIO ("CPUTIN") and
+		// AMD k10temp ("Tctl", "Tdie", "TccdN").
+		if strings.Contains(nameLower, "core") || strings.Contains(nameLower, "package") || strings.Contains(nameLower, "cputin") ||
+			strings.Contains(nameLower, "tctl") || strings.Contains(nameLower, "tdie") || strings.Contains(nameLower, "tccd") {
 			sensorType = "cpu"
-			if info.CPUTemp == 0 || temp > info.CPUTemp {
+			offsetTctl := hasTdie && strings.Contains(nameLower, "tctl")
+			if !offsetTctl && (info.CPUTemp == 0 || temp > info.CPUTemp) {
 				info.CPUTemp = temp
 			}
 		} else if strings.Contains(nameLower, "mb_temp") {
