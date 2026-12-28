@@ -523,3 +523,55 @@ func TestPluginLifecycleUpdateAndRemoveRecheckEligibilityUnderSlot(t *testing.T)
 		}
 	})
 }
+
+func TestPluginLifecycleSingleRecheckPreservesExactRuntimeLink(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	// alpha.plg has manifest name "zeta"; helper.plg has manifest name "alpha.plg".
+	// Because inventory is sorted by manifest name ("alpha.plg" < "zeta"), a second
+	// name-or-alias lookup on "alpha.plg" would mistakenly pick helper.plg instead of
+	// re-verifying the exact runtime symlink alpha.plg.
+	f.addInstalled(t, "alpha.plg", "zeta", "2026.01.01", "https://example.com/alpha.plg")
+	f.addInstalled(t, "helper.plg", "alpha.plg", "2026.01.01", "https://example.com/helper.plg")
+	f.addCandidate(t, "alpha.plg", "2026.02.01", "7.0.0")
+
+	var commands [][]string
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     make(chan struct{}, 1),
+		Runner: func(_ context.Context, _ func(string, bool), _ string, args ...string) error {
+			cp := make([]string, len(args))
+			copy(cp, args)
+			commands = append(commands, cp)
+			return nil
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	updateOp, err := svc.UpdatePlugin(t.Context(), "zeta", false)
+	if err != nil {
+		t.Fatalf("UpdatePlugin(zeta) failed: %v", err)
+	}
+	updateDone := waitForOperationDone(t, svc, updateOp.ID)
+	if updateDone.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("update status = %q (err=%q), want succeeded", updateDone.Status, updateDone.Error)
+	}
+
+	removeOp, err := svc.RemovePlugin(t.Context(), "zeta")
+	if err != nil {
+		t.Fatalf("RemovePlugin(zeta) failed: %v", err)
+	}
+	removeDone := waitForOperationDone(t, svc, removeOp.ID)
+	if removeDone.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("remove status = %q (err=%q), want succeeded", removeDone.Status, removeDone.Error)
+	}
+
+	if len(commands) != 2 {
+		t.Fatalf("expected 2 commands, got %v", commands)
+	}
+	if len(commands[0]) != 2 || commands[0][0] != "update" || commands[0][1] != "alpha.plg" {
+		t.Fatalf("update command = %v, want [update alpha.plg]", commands[0])
+	}
+	if len(commands[1]) != 2 || commands[1][0] != "remove" || commands[1][1] != "alpha.plg" {
+		t.Fatalf("remove command = %v, want [remove alpha.plg]", commands[1])
+	}
+}

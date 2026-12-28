@@ -38,6 +38,30 @@ func (s *PluginLifecycleService) resolveSinglePluginTarget(ctx context.Context, 
 	return installed, nil
 }
 
+// reverifySinglePluginTargetByLink re-checks a previously resolved runtime .plg
+// symlink under pluginCheckSlot by exact link match so another plugin whose
+// manifest name happens to equal the symlink filename cannot be substituted.
+func (s *PluginLifecycleService) reverifySinglePluginTargetByLink(ctx context.Context, link string) (plugininventory.InstalledPlugin, error) {
+	if !pluginCheckFilename.MatchString(link) {
+		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: resolved runtime plugin symlink %q is not a valid .plg filename", ErrInvalidPluginName, link)
+	}
+	if lib.IsProtectedPluginName(link) {
+		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: %q cannot be modified through the Management Agent; use Unraid's native Plugin Manager", ErrProtectedPlugin, link)
+	}
+
+	installed, found, err := s.resolver.LookupInstalledByLink(ctx, link)
+	if err != nil {
+		return plugininventory.InstalledPlugin{}, fmt.Errorf("inspect installed plugins: %w", err)
+	}
+	if !found {
+		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: %q is not installed", ErrPluginNotFound, link)
+	}
+	if isProtectedInstalledPlugin(installed) {
+		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: %q cannot be modified through the Management Agent; use Unraid's native Plugin Manager", ErrProtectedPlugin, installed.Info.Name)
+	}
+	return installed, nil
+}
+
 func validateSinglePluginUpdateEligibility(installed plugininventory.InstalledPlugin, force bool) error {
 	if force {
 		return nil
@@ -76,9 +100,10 @@ func (s *PluginLifecycleService) UpdatePlugin(ctx context.Context, name string, 
 	}
 
 	return s.startOperation(initial, func(opCtx context.Context, handle *operationHandle) {
-		// Re-resolve and re-validate under pluginCheckSlot so a concurrent check or
-		// removal cannot make the pre-slot eligibility check stale.
-		current, err := s.resolveSinglePluginTarget(opCtx, installed.Link)
+		// Re-verify the exact runtime link and eligibility under pluginCheckSlot so
+		// a concurrent check or removal cannot make the pre-slot guard stale and an
+		// unrelated plugin named after the link filename cannot be substituted.
+		current, err := s.reverifySinglePluginTargetByLink(opCtx, installed.Link)
 		if err != nil {
 			if errors.Is(opCtx.Err(), context.Canceled) {
 				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
@@ -112,7 +137,7 @@ func (s *PluginLifecycleService) RemovePlugin(ctx context.Context, name string) 
 	}
 
 	return s.startOperation(initial, func(opCtx context.Context, handle *operationHandle) {
-		current, err := s.resolveSinglePluginTarget(opCtx, installed.Link)
+		current, err := s.reverifySinglePluginTargetByLink(opCtx, installed.Link)
 		if err != nil {
 			if errors.Is(opCtx.Err(), context.Canceled) {
 				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")

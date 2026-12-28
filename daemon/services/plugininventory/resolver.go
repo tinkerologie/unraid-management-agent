@@ -143,6 +143,24 @@ func (r Resolver) LookupInstalled(ctx context.Context, query string) (InstalledP
 	return InstalledPlugin{}, false, nil
 }
 
+// LookupInstalledByLink finds an installed user plugin by its exact runtime
+// .plg symlink filename without matching manifest names or stems.
+func (r Resolver) LookupInstalledByLink(ctx context.Context, link string) (InstalledPlugin, bool, error) {
+	if link == "" {
+		return InstalledPlugin{}, false, nil
+	}
+	installed, err := r.ResolveInstalled(ctx)
+	if err != nil {
+		return InstalledPlugin{}, false, err
+	}
+	for _, item := range installed {
+		if item.Link == link {
+			return item, true, nil
+		}
+	}
+	return InstalledPlugin{}, false, nil
+}
+
 func (r Resolver) now() time.Time {
 	if r.Now != nil {
 		return r.Now()
