@@ -7,14 +7,7 @@ import (
 	"strings"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
-	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/plugininventory"
-)
-
-const (
-	pluginStatusUpdateAvailable    = "update_available"
-	pluginStatusUpdateIncompatible = "update_incompatible"
-	pluginStatusValidationFailed   = "validation_failed"
 )
 
 // PluginUpdateAllResult holds the outcome of UpdateAllPlugins: either a newly
@@ -140,7 +133,7 @@ func classifyBatchUpdateTargets(installed []plugininventory.InstalledPlugin) ([]
 
 	for _, item := range installed {
 		switch item.Info.UpdateStatus {
-		case pluginStatusUpdateAvailable:
+		case pluginUpdateStatusAvailable:
 			if isProtectedInstalledPlugin(item) {
 				skipped = append(skipped, newSkippedBatchItem(item, protectedBatchSkipReason(item)))
 				continue
@@ -150,13 +143,13 @@ func classifyBatchUpdateTargets(installed []plugininventory.InstalledPlugin) ([]
 				continue
 			}
 			eligible = append(eligible, item)
-		case pluginStatusUpdateIncompatible:
+		case pluginUpdateStatusIncompatible:
 			reason := "update is incompatible with the installed Unraid OS version"
 			if isProtectedInstalledPlugin(item) {
 				reason = protectedBatchSkipReason(item)
 			}
 			skipped = append(skipped, newSkippedBatchItem(item, reason))
-		case pluginStatusValidationFailed:
+		case pluginUpdateStatusValidationFailed:
 			reason := "candidate plugin manifest failed validation"
 			if msg := strings.TrimSpace(item.Info.ValidationMessage); msg != "" {
 				reason = fmt.Sprintf("candidate plugin manifest failed validation: %s", msg)
@@ -169,12 +162,6 @@ func classifyBatchUpdateTargets(installed []plugininventory.InstalledPlugin) ([]
 	}
 
 	return eligible, skipped
-}
-
-func isProtectedInstalledPlugin(item plugininventory.InstalledPlugin) bool {
-	return lib.IsProtectedPluginName(item.Info.Name) ||
-		lib.IsProtectedPluginName(item.Link) ||
-		lib.IsProtectedPluginName(item.Target)
 }
 
 func protectedBatchSkipReason(item plugininventory.InstalledPlugin) string {

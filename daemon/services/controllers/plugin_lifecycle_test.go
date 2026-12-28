@@ -261,10 +261,14 @@ func TestPluginLifecycleRejectsConcurrentMutationWithActiveID(t *testing.T) {
 	f := newPluginLifecycleFixture(t)
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var lookupCalls atomic.Int32
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
 		Resolver: &f.resolver,
 		Slot:     make(chan struct{}, 1),
-		LookupIP: publicLookup,
+		LookupIP: func(ctx context.Context, host string) ([]net.IP, error) {
+			lookupCalls.Add(1)
+			return publicLookup(ctx, host)
+		},
 		Runner: func(ctx context.Context, _ func(string, bool), _ string, _ ...string) error {
 			close(started)
 			select {
@@ -283,6 +287,7 @@ func TestPluginLifecycleRejectsConcurrentMutationWithActiveID(t *testing.T) {
 	}
 	<-started
 
+	beforeCalls := lookupCalls.Load()
 	_, err = svc.InstallPlugin(t.Context(), "https://example.com/two.plg", false)
 	var conflict *OperationInProgressError
 	if !errors.As(err, &conflict) {
@@ -290,6 +295,9 @@ func TestPluginLifecycleRejectsConcurrentMutationWithActiveID(t *testing.T) {
 	}
 	if conflict.ActiveOperationID != first.ID {
 		t.Fatalf("conflict ActiveOperationID = %q, want %q", conflict.ActiveOperationID, first.ID)
+	}
+	if got := lookupCalls.Load(); got != beforeCalls {
+		t.Fatalf("concurrent InstallPlugin invoked DNS lookup %d extra time(s), want fast-fail before lookup", got-beforeCalls)
 	}
 
 	close(release)
@@ -442,5 +450,159 @@ func TestPluginLifecycleBoundsOutputAndRetentionAndTTL(t *testing.T) {
 	}
 	if _, err := svc.GetOperation(ids[len(ids)-1]); !errors.Is(err, ErrOperationNotFound) {
 		t.Fatalf("expected expired op to return ErrOperationNotFound, got %v", err)
+	}
+}
+
+func TestPluginLifecycleInstallRejectsProtectedSymlinkTarget(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	// Create a symlink with a harmless link name and harmless manifest name,
+	// pointing at a protected target manifest filename.
+	targetPath := filepath.Join(f.bootDir, "unraid-management-agent.plg")
+	manifest := `<PLUGIN name="harmless-alias" version="2026.01.01" pluginURL="https://example.com/harmless-alias.plg"/>`
+	if err := os.WriteFile(targetPath, []byte(manifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(targetPath, filepath.Join(f.runtimeDir, "harmless-alias.plg")); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     make(chan struct{}, 1),
+		LookupIP: publicLookup,
+		Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+			t.Error("runner should not execute when symlink targets a protected plugin")
+			return nil
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	if _, err := svc.InstallPlugin(t.Context(), "https://example.com/harmless-alias.plg", true); !errors.Is(err, ErrProtectedPlugin) {
+		t.Fatalf("forced install over symlink targeting protected manifest err = %v, want ErrProtectedPlugin", err)
+	}
+}
+
+func TestPluginLifecycleOutputTruncationStopsBroadcastsAndUpdatedAt(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	hub := domain.NewEventBus(64)
+	opCh := hub.Sub(constants.TopicPluginOperationUpdate.Name)
+	t.Cleanup(func() { hub.Unsub(opCh) })
+
+	var mu sync.Mutex
+	currentTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	now := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return currentTime
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		currentTime = currentTime.Add(d)
+		mu.Unlock()
+	}
+
+	afterTruncated := make(chan struct{})
+	release := make(chan struct{})
+	var updatedAtWhenTruncated time.Time
+
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver:                  &f.resolver,
+		Hub:                       hub,
+		Slot:                      make(chan struct{}, 1),
+		LookupIP:                  publicLookup,
+		Now:                       now,
+		MaxOutputLines:            2,
+		ProgressBroadcastInterval: 100 * time.Millisecond,
+		Runner: func(_ context.Context, onLine func(string, bool), _ string, _ ...string) error {
+			onLine("line-1", false)
+			advance(150 * time.Millisecond)
+			onLine("line-2", false)
+			advance(150 * time.Millisecond)
+			// Line 3 hits cap and flips OutputTruncated false -> true.
+			onLine("line-3", false)
+			updatedAtWhenTruncated = now()
+
+			// Lines 4 & 5 arrive past the broadcast interval while already at cap + truncated.
+			advance(150 * time.Millisecond)
+			onLine("line-4", false)
+			advance(150 * time.Millisecond)
+			onLine("line-5", false)
+
+			close(afterTruncated)
+			<-release
+			return nil
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	op, err := svc.InstallPlugin(t.Context(), "https://example.com/capped.plg", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-afterTruncated
+
+	runningSnap, err := svc.GetOperation(op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runningSnap.OutputTruncated || len(runningSnap.Output) != 2 {
+		t.Fatalf("unexpected running snap: truncated=%v output=%v", runningSnap.OutputTruncated, runningSnap.Output)
+	}
+	if !runningSnap.UpdatedAt.Equal(updatedAtWhenTruncated) {
+		t.Fatalf("UpdatedAt = %v, want %v (lines after truncation cap must not update UpdatedAt)", runningSnap.UpdatedAt, updatedAtWhenTruncated)
+	}
+
+	// Count all running broadcasts emitted so far:
+	// 1 (startOperation) + 1 (line-1) + 1 (line-2) + 1 (line-3 flipping OutputTruncated) = 4.
+	var runningEvents int
+	for {
+		select {
+		case msg := <-opCh:
+			ev, ok := msg.(*dto.PluginOperation)
+			if ok && ev.ID == op.ID {
+				runningEvents++
+			}
+		default:
+			goto doneDraining
+		}
+	}
+doneDraining:
+	if runningEvents != 4 {
+		t.Fatalf("running progress events = %d, want 4 (no broadcasts after truncation cap)", runningEvents)
+	}
+
+	close(release)
+	done := waitForOperationDone(t, svc, op.ID)
+	if done.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", done.Status)
+	}
+}
+
+func TestPluginLifecycleErrorCode(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "operation in progress", err: &OperationInProgressError{ActiveOperationID: "plgop_1"}, want: "operation_in_progress"},
+		{name: "wrapped operation in progress", err: fmt.Errorf("busy: %w", &OperationInProgressError{ActiveOperationID: "plgop_2"}), want: "operation_in_progress"},
+		{name: "invalid url", err: fmt.Errorf("%w: bad", ErrInvalidPluginURL), want: "invalid_url"},
+		{name: "invalid name", err: ErrInvalidPluginName, want: "invalid_plugin_name"},
+		{name: "plugin not found", err: ErrPluginNotFound, want: "plugin_not_found"},
+		{name: "operation not found", err: ErrOperationNotFound, want: "operation_not_found"},
+		{name: "operation not running", err: ErrOperationNotRunning, want: "operation_not_running"},
+		{name: "protected plugin", err: ErrProtectedPlugin, want: "protected_plugin"},
+		{name: "already installed", err: ErrPluginAlreadyInstalled, want: "plugin_already_installed"},
+		{name: "update blocked", err: ErrPluginUpdateBlocked, want: "plugin_update_blocked"},
+		{name: "service closed", err: ErrServiceClosed, want: "service_unavailable"},
+		{name: "unknown error fallback", err: errors.New("boom"), want: "plugin_operation_failed"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := PluginLifecycleErrorCode(tt.err); got != tt.want {
+				t.Errorf("PluginLifecycleErrorCode(%v) = %q, want %q", tt.err, got, tt.want)
+			}
+		})
 	}
 }

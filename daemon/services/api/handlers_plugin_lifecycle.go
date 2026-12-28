@@ -60,6 +60,7 @@ func (s *Server) requirePluginLifecycleCredential(w http.ResponseWriter, r *http
 func respondPluginLifecycleError(w http.ResponseWriter, err error) {
 	resp := dto.PluginOperationErrorResponse{
 		Success:   false,
+		Code:      controllers.PluginLifecycleErrorCode(err),
 		Message:   err.Error(),
 		Error:     err.Error(),
 		Timestamp: time.Now(),
@@ -67,43 +68,21 @@ func respondPluginLifecycleError(w http.ResponseWriter, err error) {
 
 	var inProgress *controllers.OperationInProgressError
 	if errors.As(err, &inProgress) {
-		resp.Code = "operation_in_progress"
 		resp.OperationID = inProgress.ActiveOperationID
 		respondJSON(w, http.StatusConflict, resp)
 		return
 	}
 
 	status := http.StatusInternalServerError
-	switch {
-	case errors.Is(err, controllers.ErrInvalidPluginURL):
+	switch resp.Code {
+	case "invalid_url", "invalid_plugin_name":
 		status = http.StatusBadRequest
-		resp.Code = "invalid_url"
-	case errors.Is(err, controllers.ErrInvalidPluginName):
-		status = http.StatusBadRequest
-		resp.Code = "invalid_plugin_name"
-	case errors.Is(err, controllers.ErrPluginNotFound):
+	case "plugin_not_found", "operation_not_found":
 		status = http.StatusNotFound
-		resp.Code = "plugin_not_found"
-	case errors.Is(err, controllers.ErrOperationNotFound):
-		status = http.StatusNotFound
-		resp.Code = "operation_not_found"
-	case errors.Is(err, controllers.ErrOperationNotRunning):
+	case "operation_not_running", "protected_plugin", "plugin_already_installed", "plugin_update_blocked":
 		status = http.StatusConflict
-		resp.Code = "operation_not_running"
-	case errors.Is(err, controllers.ErrProtectedPlugin):
-		status = http.StatusConflict
-		resp.Code = "protected_plugin"
-	case errors.Is(err, controllers.ErrPluginAlreadyInstalled):
-		status = http.StatusConflict
-		resp.Code = "plugin_already_installed"
-	case errors.Is(err, controllers.ErrPluginUpdateBlocked):
-		status = http.StatusConflict
-		resp.Code = "plugin_update_blocked"
-	case errors.Is(err, controllers.ErrServiceClosed):
+	case "service_unavailable":
 		status = http.StatusServiceUnavailable
-		resp.Code = "service_unavailable"
-	default:
-		resp.Code = "plugin_operation_failed"
 	}
 
 	respondJSON(w, status, resp)

@@ -271,9 +271,12 @@ func TestPluginInstallRESTValidationConflictsAndConcurrency(t *testing.T) {
 		`{"url":"http://example.com/foo.plg"}`,
 		`{"url":"https://user:pass@example.com/foo.plg"}`, // pragma: allowlist secret
 		`{"url":"https://127.0.0.1/foo.plg"}`,
+		`{"url":"https://0.1.2.3/foo.plg"}`,
 		`{"url":"https://169.254.169.254/foo.plg"}`,
 		`{"url":"https://rebind.example.com/foo.plg"}`,
 		`{"url":"https://example.com/../foo.plg"}`,
+		`{"url":"https://example.com/foo.plg?x=/unraid-management-agent.plg"}`,
+		`{"url":"https://example.com/foo.plg#/existing.plg"}`,
 	} {
 		if rec := postInstall(bad); rec.Code != http.StatusBadRequest {
 			t.Fatalf("POST install(%s) = %d, want 400 (body=%s)", bad, rec.Code, rec.Body)

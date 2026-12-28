@@ -32,6 +32,50 @@ var (
 	ErrServiceClosed          = errors.New("plugin lifecycle service is shutting down")
 )
 
+const (
+	pluginUpdateStatusAvailable        = "update_available"
+	pluginUpdateStatusIncompatible     = "update_incompatible"
+	pluginUpdateStatusValidationFailed = "validation_failed"
+)
+
+// PluginLifecycleErrorCode maps a plugin lifecycle error to its stable
+// machine-readable error code shared across REST and MCP responses.
+func PluginLifecycleErrorCode(err error) string {
+	var inProgress *OperationInProgressError
+	if errors.As(err, &inProgress) {
+		return "operation_in_progress"
+	}
+
+	switch {
+	case errors.Is(err, ErrInvalidPluginURL):
+		return "invalid_url"
+	case errors.Is(err, ErrInvalidPluginName):
+		return "invalid_plugin_name"
+	case errors.Is(err, ErrPluginNotFound):
+		return "plugin_not_found"
+	case errors.Is(err, ErrOperationNotFound):
+		return "operation_not_found"
+	case errors.Is(err, ErrOperationNotRunning):
+		return "operation_not_running"
+	case errors.Is(err, ErrProtectedPlugin):
+		return "protected_plugin"
+	case errors.Is(err, ErrPluginAlreadyInstalled):
+		return "plugin_already_installed"
+	case errors.Is(err, ErrPluginUpdateBlocked):
+		return "plugin_update_blocked"
+	case errors.Is(err, ErrServiceClosed):
+		return "service_unavailable"
+	default:
+		return "plugin_operation_failed"
+	}
+}
+
+func isProtectedInstalledPlugin(item plugininventory.InstalledPlugin) bool {
+	return lib.IsProtectedPluginName(item.Info.Name) ||
+		lib.IsProtectedPluginName(item.Link) ||
+		lib.IsProtectedPluginName(item.Target)
+}
+
 // OperationInProgressError is returned when a second plugin lifecycle mutation
 // is requested while another mutation is already running.
 type OperationInProgressError struct {
@@ -200,6 +244,9 @@ func (s *PluginLifecycleService) InstallPlugin(ctx context.Context, rawURL strin
 	if lib.IsProtectedPluginName(filename) {
 		return dto.PluginOperation{}, fmt.Errorf("%w: %q cannot be installed or overwritten through the Management Agent", ErrProtectedPlugin, filename)
 	}
+	if err := s.checkAvailableForMutation(); err != nil {
+		return dto.PluginOperation{}, err
+	}
 	if err := lib.ValidatePluginInstallHostIPs(ctx, rawURL, s.lookupIP); err != nil {
 		return dto.PluginOperation{}, fmt.Errorf("%w: %w", ErrInvalidPluginURL, err)
 	}
@@ -209,7 +256,7 @@ func (s *PluginLifecycleService) InstallPlugin(ctx context.Context, rawURL strin
 		return dto.PluginOperation{}, fmt.Errorf("inspect installed plugins: %w", err)
 	}
 	if found {
-		if lib.IsProtectedPluginName(installed.Info.Name) || lib.IsProtectedPluginName(installed.Link) {
+		if isProtectedInstalledPlugin(installed) {
 			return dto.PluginOperation{}, fmt.Errorf("%w: %q cannot be overwritten through the Management Agent", ErrProtectedPlugin, installed.Info.Name)
 		}
 		if !forced {
@@ -484,18 +531,23 @@ func (s *PluginLifecycleService) appendOutputLine(id, line string, truncated boo
 	s.mu.Lock()
 	op, ok := s.ops[id]
 	if ok && op.Status == dto.PluginOperationStatusRunning {
-		now := s.now()
-		if len(op.Output) < s.maxOutputLines {
+		atCap := len(op.Output) >= s.maxOutputLines
+		if atCap && op.OutputTruncated {
+			s.mu.Unlock()
+			return
+		}
+		wasTruncated := op.OutputTruncated
+		if !atCap {
 			op.Output = append(op.Output, line)
-		} else {
+		}
+		if atCap || truncated {
 			op.OutputTruncated = true
 		}
-		if truncated {
-			op.OutputTruncated = true
-		}
+		flippedTruncated := !wasTruncated && op.OutputTruncated
+		now := s.now()
 		op.UpdatedAt = now
 		last, seen := s.lastProgressBroadcast[id]
-		if !seen || now.Sub(last) >= s.progressBroadcastInterval {
+		if !seen || flippedTruncated || now.Sub(last) >= s.progressBroadcastInterval {
 			s.lastProgressBroadcast[id] = now
 			snap := op.Clone()
 			toBroadcast = &snap

@@ -958,8 +958,14 @@ func TestValidatePluginInstallURL(t *testing.T) {
 	}{
 		{name: "valid github raw plg", rawURL: "https://raw.githubusercontent.com/org/repo/main/my-plugin.plg", wantErr: false},
 		{name: "valid uppercase PLG suffix", rawURL: "https://example.com/plugins/Tool.PLG", wantErr: false},
-		{name: "valid with port and query", rawURL: "https://plugins.example.com:8443/v1/my_plugin.plg?ref=main", wantErr: false},
+		{name: "valid with port", rawURL: "https://plugins.example.com:8443/v1/my_plugin.plg", wantErr: false},
 		{name: "valid public IPv4 literal", rawURL: "https://93.184.216.34/my-plugin.plg", wantErr: false},
+		{name: "query string ref rejected", rawURL: "https://plugins.example.com:8443/v1/my_plugin.plg?ref=main", wantErr: true},
+		{name: "query string protected basename bypass rejected", rawURL: "https://example.com/safe.plg?x=/unraid-management-agent.plg", wantErr: true},
+		{name: "fragment basename bypass rejected", rawURL: "https://example.com/safe.plg#/existing.plg", wantErr: true},
+		{name: "fragment rejected", rawURL: "https://example.com/safe.plg#frag", wantErr: true},
+		{name: "bare query mark rejected", rawURL: "https://example.com/safe.plg?", wantErr: true},
+		{name: "bare fragment hash rejected", rawURL: "https://example.com/safe.plg#", wantErr: true},
 		{name: "empty URL", rawURL: "", wantErr: true},
 		{name: "too long URL", rawURL: "https://example.com/" + strings.Repeat("a", 2040) + ".plg", wantErr: true},
 		{name: "http scheme rejected", rawURL: "http://example.com/my-plugin.plg", wantErr: true},
@@ -987,6 +993,8 @@ func TestValidatePluginInstallURL(t *testing.T) {
 		{name: "ipv4-mapped ipv6 loopback rejected", rawURL: "https://[::ffff:127.0.0.1]/my-plugin.plg", wantErr: true},
 		{name: "ipv4-mapped ipv6 link-local rejected", rawURL: "https://[::ffff:169.254.169.254]/my-plugin.plg", wantErr: true},
 		{name: "unspecified ipv4 rejected", rawURL: "https://0.0.0.0/my-plugin.plg", wantErr: true},
+		{name: "this-network ipv4 0.0.0.0/8 rejected", rawURL: "https://0.1.2.3/test.plg", wantErr: true},
+		{name: "ipv4-mapped ipv6 0.0.0.0/8 rejected", rawURL: "https://[::ffff:0.1.2.3]/test.plg", wantErr: true},
 		{name: "unspecified ipv6 rejected", rawURL: "https://[::]/my-plugin.plg", wantErr: true},
 		{name: "multicast rejected", rawURL: "https://224.0.0.1/my-plugin.plg", wantErr: true},
 	}
@@ -1028,6 +1036,15 @@ func TestValidatePluginInstallHostIPs(t *testing.T) {
 		}
 		if err := ValidatePluginInstallHostIPs(ctx, "https://meta.example.com/my-plugin.plg", lookup); err == nil {
 			t.Fatal("expected DNS rebinding to link-local to be rejected")
+		}
+	})
+
+	t.Run("dns rebinding to 0.0.0.0/8 rejected", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("0.1.2.3")}, nil
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://zero.example.com/my-plugin.plg", lookup); err == nil {
+			t.Fatal("expected DNS rebinding to 0.0.0.0/8 to be rejected")
 		}
 	})
 

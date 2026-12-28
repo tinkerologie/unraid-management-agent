@@ -10,11 +10,6 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/plugininventory"
 )
 
-const (
-	pluginUpdateStatusIncompatible     = "update_incompatible"
-	pluginUpdateStatusValidationFailed = "validation_failed"
-)
-
 // resolveSinglePluginTarget validates a caller-supplied plugin name, enforces
 // protected-plugin guardrails both before and after live inventory lookup, and
 // verifies that the resolved runtime symlink is a safe .plg filename.
@@ -34,9 +29,7 @@ func (s *PluginLifecycleService) resolveSinglePluginTarget(ctx context.Context, 
 		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: %q is not installed", ErrPluginNotFound, name)
 	}
 
-	if lib.IsProtectedPluginName(installed.Info.Name) ||
-		lib.IsProtectedPluginName(installed.Link) ||
-		lib.IsProtectedPluginName(installed.Target) {
+	if isProtectedInstalledPlugin(installed) {
 		return plugininventory.InstalledPlugin{}, fmt.Errorf("%w: %q cannot be modified through the Management Agent; use Unraid's native Plugin Manager", ErrProtectedPlugin, installed.Info.Name)
 	}
 	if !pluginCheckFilename.MatchString(installed.Link) {

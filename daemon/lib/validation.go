@@ -783,8 +783,9 @@ var (
 
 // ValidatePluginInstallURL validates a remote Unraid .plg install URL.
 // It enforces https:// only, requires a non-empty host and a safe .plg path
-// suffix, and rejects embedded credentials, whitespace/control characters,
-// path traversal, and loopback/link-local/unspecified/multicast SSRF targets.
+// suffix, and rejects query strings, fragments, embedded credentials,
+// whitespace/control characters, path traversal, and loopback/link-local/
+// 0.0.0.0/8/unspecified/multicast SSRF targets.
 func ValidatePluginInstallURL(rawURL string) error {
 	if rawURL == "" {
 		return errors.New("plugin install URL cannot be empty")
@@ -813,6 +814,9 @@ func ValidatePluginInstallURL(rawURL string) error {
 	}
 	if u.User != nil {
 		return errors.New("invalid plugin install URL: embedded credentials are not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(rawURL, "?#") {
+		return errors.New("invalid plugin install URL: query strings and fragments are not allowed")
 	}
 	if strings.Contains(u.Host, "%") {
 		return errors.New("invalid plugin install URL: host must not contain percent-encoding or zone identifiers")
@@ -908,6 +912,7 @@ func isDisallowedPluginInstallIP(ip net.IP) bool {
 	}
 	addr = addr.Unmap()
 	return !addr.IsValid() ||
+		(addr.Is4() && addr.As4()[0] == 0) ||
 		addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() ||

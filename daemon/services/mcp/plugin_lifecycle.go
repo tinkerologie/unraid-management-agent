@@ -301,6 +301,7 @@ func addPluginLifecycleWriteTool[In any](
 func pluginLifecycleToolError(err error) (*mcp.CallToolResult, any, error) {
 	resp := dto.PluginOperationErrorResponse{
 		Success:   false,
+		Code:      controllers.PluginLifecycleErrorCode(err),
 		Message:   err.Error(),
 		Error:     err.Error(),
 		Timestamp: time.Now(),
@@ -308,32 +309,7 @@ func pluginLifecycleToolError(err error) (*mcp.CallToolResult, any, error) {
 
 	var inProgress *controllers.OperationInProgressError
 	if errors.As(err, &inProgress) {
-		resp.Code = "operation_in_progress"
 		resp.OperationID = inProgress.ActiveOperationID
-		return pluginLifecycleProblemResult(resp)
-	}
-
-	switch {
-	case errors.Is(err, controllers.ErrInvalidPluginURL):
-		resp.Code = "invalid_url"
-	case errors.Is(err, controllers.ErrInvalidPluginName):
-		resp.Code = "invalid_plugin_name"
-	case errors.Is(err, controllers.ErrPluginNotFound):
-		resp.Code = "plugin_not_found"
-	case errors.Is(err, controllers.ErrOperationNotFound):
-		resp.Code = "operation_not_found"
-	case errors.Is(err, controllers.ErrOperationNotRunning):
-		resp.Code = "operation_not_running"
-	case errors.Is(err, controllers.ErrProtectedPlugin):
-		resp.Code = "protected_plugin"
-	case errors.Is(err, controllers.ErrPluginAlreadyInstalled):
-		resp.Code = "plugin_already_installed"
-	case errors.Is(err, controllers.ErrPluginUpdateBlocked):
-		resp.Code = "plugin_update_blocked"
-	case errors.Is(err, controllers.ErrServiceClosed):
-		resp.Code = "service_unavailable"
-	default:
-		resp.Code = "plugin_operation_failed"
 	}
 
 	return pluginLifecycleProblemResult(resp)
