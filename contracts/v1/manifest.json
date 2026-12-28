@@ -439,6 +439,58 @@
       "sha256": "2668b4a861eefdaf5ac8c727b8123c8fe5946bc3e1b9924ec450e42a7f6b499a"
     },
     {
+      "id": "plugin-operation-event",
+      "transport": "websocket",
+      "event": "plugin_operation_update",
+      "envelope": "dto.WSEvent",
+      "model": "*dto.PluginOperation",
+      "case": "Completed batch plugin update operation event",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "plugin-operation-event.json",
+      "sha256": "63d2f2f87164f29e52a415242424aa911269d0c2bf70c776dc82378cbc9ac5a2"
+    },
+    {
+      "id": "plugin-operation-missing",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/plugins/operations/missing",
+      "status": 404,
+      "model": "dto.PluginOperationErrorResponse",
+      "case": "Unknown or expired plugin lifecycle operation",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "plugin-operation-missing.json",
+      "sha256": "7bb5a7c551f5aa9265b6af1a06930697e7ec1a1db0817ce5702cbfde2ef84f15",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "plugin-operations-empty",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/plugins/operations",
+      "status": 200,
+      "model": "dto.PluginOperationList",
+      "case": "No tracked plugin lifecycle operations",
+      "semantics": [
+        "list",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "plugin-operations-empty.json",
+      "sha256": "b16f0f4d42d40b7a09f71d9b6113b7c186fc3c5c1d7f7e233fded2f5b6c249c7",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
       "id": "plugin-updates",
       "transport": "rest",
       "method": "GET",

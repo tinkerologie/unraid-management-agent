@@ -284,7 +284,7 @@ func CategorizeMCPTool(name string) string {
 		return "shares"
 	case strings.HasPrefix(name, "mover_") || strings.Contains(name, "mover"):
 		return "mover"
-	case strings.HasPrefix(name, "plugin_"):
+	case strings.HasPrefix(name, "plugin_") || strings.Contains(name, "plugin"):
 		return "plugin"
 	case strings.HasPrefix(name, "log_") || strings.Contains(name, "syslog"):
 		return "logs"

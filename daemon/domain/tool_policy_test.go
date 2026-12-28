@@ -268,6 +268,15 @@ func TestCategorizeMCPTool(t *testing.T) {
 		{"alert_create", "alerting"},
 		{"watchdog_probe", "watchdog"},
 		{"agent_run", "agent"},
+		{"check_plugin_updates", "plugin"},
+		{"refresh_plugin_updates", "plugin"},
+		{"list_plugin_operations", "plugin"},
+		{"get_plugin_operation", "plugin"},
+		{"install_plugin", "plugin"},
+		{"update_plugin", "plugin"},
+		{"update_all_plugins", "plugin"},
+		{"remove_plugin", "plugin"},
+		{"cancel_plugin_operation", "plugin"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -4401,6 +4401,231 @@
                 }
             }
         },
+        "/plugins/install": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Validate an HTTPS .plg URL and start an asynchronous plugin installation. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Install an Unraid .plg plugin",
+                "parameters": [
+                    {
+                        "description": "Plugin install request",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginInstallRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Plugin install operation started",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationAccepted"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request or .plg URL",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Read-only mode or network write lock active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Plugin already installed, protected, or another operation is running",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/operations": {
+            "get": {
+                "description": "Return active and recently completed in-memory plugin lifecycle operations (newest first).",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "List plugin lifecycle operations",
+                "responses": {
+                    "200": {
+                        "description": "Tracked plugin operations",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationList"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/operations/{id}": {
+            "get": {
+                "description": "Return status, timestamps, bounded output lines, and any batch results for one tracked plugin operation.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Get a plugin lifecycle operation",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Plugin operation ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Plugin operation details",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperation"
+                        }
+                    },
+                    "404": {
+                        "description": "Operation not found or expired",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/operations/{id}/cancel": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Cancel an active plugin operation and terminate its child process group cleanly. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Cancel a running plugin lifecycle operation",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Plugin operation ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Cancellation requested",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperation"
+                        }
+                    },
+                    "401": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Read-only mode or network write lock active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Operation not found or expired",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Operation is not running",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/update-all": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Inspect installed plugins and sequentially update all plugins with update_available status in one tracked asynchronous operation, automatically skipping protected plugins, incompatible updates, and validation-failed candidates. Returns 200 OK without starting an operation when zero plugins are eligible. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Update all eligible Unraid plugins",
+                "responses": {
+                    "200": {
+                        "description": "No eligible plugin updates available",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginUpdateAllResponse"
+                        }
+                    },
+                    "202": {
+                        "description": "Batch plugin update operation started",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationAccepted"
+                        }
+                    },
+                    "401": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Read-only mode or network write lock active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Another plugin operation is already in progress",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/plugins/updates/refresh": {
             "post": {
                 "description": "Runs an immediate plugin update check and publishes the result.",
@@ -4422,6 +4647,145 @@
                         "description": "Check failed",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/{name}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal. Protected plugins return 409 Conflict directing the operator to Unraid's Plugin Manager. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Remove an installed Unraid .plg plugin",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Installed plugin manifest name, .plg filename, or stem",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Plugin removal operation started",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationAccepted"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid plugin name",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Read-only mode or network write lock active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Installed plugin not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Protected plugin or another operation is running",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/plugins/{name}/update": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Protected plugins return 409 Conflict; plugins with update_incompatible or validation_failed status return 409 Conflict unless force is true. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Plugins"
+                ],
+                "summary": "Update an installed Unraid .plg plugin",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Installed plugin manifest name, .plg filename, or stem",
+                        "name": "name",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Optional plugin update options",
+                        "name": "request",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "202": {
+                        "description": "Plugin update operation started",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationAccepted"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid plugin name or malformed JSON body",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Read-only mode or network write lock active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Installed plugin not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Protected plugin, blocked update status, or another operation is running",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PluginOperationErrorResponse"
                         }
                     }
                 }
@@ -12178,6 +12542,19 @@
                 }
             }
         },
+        "dto.PluginInstallRequest": {
+            "type": "object",
+            "properties": {
+                "forced": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "url": {
+                    "type": "string",
+                    "example": "https://raw.githubusercontent.com/org/repo/main/example.plg"
+                }
+            }
+        },
         "dto.PluginList": {
             "description": "List of installed Unraid plugins",
             "type": "object",
@@ -12198,6 +12575,202 @@
                 "updates_available": {
                     "type": "integer",
                     "example": 2
+                }
+            }
+        },
+        "dto.PluginOperation": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "example": "install"
+                },
+                "completed_at": {
+                    "type": "string"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "filename": {
+                    "type": "string",
+                    "example": "example.plg"
+                },
+                "forced": {
+                    "type": "boolean"
+                },
+                "id": {
+                    "type": "string",
+                    "example": "plgop_0123456789abcdef"
+                },
+                "output": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "output_truncated": {
+                    "type": "boolean"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.PluginOperationItem"
+                    }
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string",
+                    "example": "running"
+                },
+                "target": {
+                    "type": "string",
+                    "example": "example"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "url": {
+                    "type": "string",
+                    "example": "https://raw.githubusercontent.com/org/repo/main/example.plg"
+                }
+            }
+        },
+        "dto.PluginOperationAccepted": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "example": "Plugin install started"
+                },
+                "operation": {
+                    "$ref": "#/definitions/dto.PluginOperation"
+                },
+                "operation_id": {
+                    "type": "string",
+                    "example": "plgop_0123456789abcdef"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.PluginOperationErrorResponse": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "example": "operation_in_progress"
+                },
+                "error": {
+                    "type": "string"
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Another plugin operation is already in progress"
+                },
+                "operation_id": {
+                    "type": "string",
+                    "example": "plgop_0123456789abcdef"
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.PluginOperationItem": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "type": "string"
+                },
+                "filename": {
+                    "type": "string",
+                    "example": "example.plg"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "example"
+                },
+                "previous_version": {
+                    "type": "string",
+                    "example": "2026.01.01"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string",
+                    "example": "succeeded"
+                },
+                "target_version": {
+                    "type": "string",
+                    "example": "2026.02.01"
+                }
+            }
+        },
+        "dto.PluginOperationList": {
+            "type": "object",
+            "properties": {
+                "operations": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.PluginOperation"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "total_count": {
+                    "type": "integer"
+                }
+            }
+        },
+        "dto.PluginUpdateAllResponse": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "example": "No eligible plugin updates available"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.PluginOperationItem"
+                    }
+                },
+                "skipped": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "success": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "updated": {
+                    "type": "integer",
+                    "example": 0
+                }
+            }
+        },
+        "dto.PluginUpdateRequest": {
+            "type": "object",
+            "properties": {
+                "force": {
+                    "type": "boolean",
+                    "example": false
                 }
             }
         },
