@@ -33,6 +33,10 @@ func (c *capturingClient) Publish(topic string, _ byte, _ bool, payload any) pah
 	return doneToken{}
 }
 
+func (c *capturingClient) SubscribeMultiple(map[string]byte, pahomqtt.MessageHandler) pahomqtt.Token {
+	return doneToken{}
+}
+
 // TestZFSDiscoveryCorruptedFiles checks the pool state payload carries
 // corrupted_files and the HA sensor template counts it, treating null
 // (zpool status unreadable) or a missing field as an empty list.

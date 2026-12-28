@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Report CPU temperature on AMD systems: `k10temp` sensors labelled `Tctl`, `Tdie` and `TccdN` are now classified as CPU, so `cpu_temp_celsius` and the `unraid_cpu_temperature_celsius` Prometheus metric no longer read 0 on Ryzen/EPYC hosts. When `Tdie` is present, the offset `Tctl` reading is not used for the CPU temperature (#402).
+- Sanitize Home Assistant MQTT Discovery node and object IDs to enforce `^[a-zA-Z0-9_-]+$` without changing underlying MQTT telemetry or command topics (such as `disk/<id>` and `cmd/disk/<id>/spin_up|spin_down`). Already-valid IDs remain byte-for-byte unchanged, while IDs containing disallowed characters (such as `:` in disk IDs ending in `:0`) normalize disallowed characters to `_` with a deterministic 8-hex SHA-256 suffix to prevent collisions, with consistent tracking and removal across discovery publishers. Widen retained discovery reconciliation across all component types to automatically purge owned malformed retained discovery configs on reconnect, and clear owned retained discovery configs when Home Assistant Auto-Discovery is disabled without touching regular MQTT telemetry topics (#406).
 
 ## [2026.12.03] - 2026-12-18
 
