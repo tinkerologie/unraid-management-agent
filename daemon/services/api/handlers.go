@@ -1481,7 +1481,6 @@ func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	shareName := vars["name"]
-	logger.Info("API: Updating share config for %s", shareName)
 
 	// Validate share name to prevent path traversal attacks
 	if err := lib.ValidateShareName(shareName); err != nil {
@@ -1493,6 +1492,8 @@ func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+
+	logger.Info("API: Updating share config for %s", shareName)
 
 	var config dto.ShareConfig
 	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
@@ -1507,8 +1508,16 @@ func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request)
 	// Ensure name matches URL parameter
 	config.Name = shareName
 
-	configCollector := collectors.NewConfigCollector()
-	if err := configCollector.UpdateShareConfig(&config); err != nil {
+	if err := s.getConfigCollector().UpdateShareConfig(&config); err != nil {
+		if errors.Is(err, collectors.ErrInvalidBootConfigValue) {
+			logger.Warning("API: Invalid share config value: %v", err)
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Invalid share config: %v", err),
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		logger.Error("API: Failed to update share config: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{
 			Success:   false,

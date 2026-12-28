@@ -79,6 +79,7 @@ func TestShareConfigFields(t *testing.T) {
 		"shareExclude",
 		"shareUseCache",
 		"shareExport",
+		"shareExportNFS",
 		"shareSecurity",
 	}
 

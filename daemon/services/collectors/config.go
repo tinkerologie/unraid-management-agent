@@ -437,83 +437,74 @@ func parseVMSettings(r io.Reader) (*dto.VMSettings, error) {
 	return settings, nil
 }
 
-// UpdateShareConfig writes share configuration to /boot/config/shares/{name}.cfg
+// UpdateShareConfig patches share configuration in /boot/config/shares/{name}.cfg
+// while preserving comments, blank lines, unknown keys, key order, and line endings.
 func (c *ConfigCollector) UpdateShareConfig(config *dto.ShareConfig) error {
+	if config == nil {
+		return fmt.Errorf("%w: share config cannot be nil", ErrInvalidBootConfigValue)
+	}
+
 	// Validate share name to prevent path traversal
 	if err := validateShareName(config.Name); err != nil {
 		return err
 	}
 
-	configPath := fmt.Sprintf("/boot/config/shares/%s.cfg", config.Name)
-	logger.Info("Config: Writing share config to %s", configPath)
-
-	// Create backup
-	backupPath := configPath + ".bak"
-	if _, err := os.Stat(configPath); err == nil {
-		if err := os.Rename(configPath, backupPath); err != nil {
-			logger.Error("Config: Failed to create backup: %v", err)
-		}
-	}
-
-	// #nosec G304 - Path is validated by validateShareName() to prevent path traversal
-	file, err := os.Create(configPath)
-	if err != nil {
-		return fmt.Errorf("failed to create share config: %w", err)
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			logger.Debug("Error closing share config file: %v", err)
-		}
-	}()
-
-	// Write configuration
+	var updates []bootConfigUpdate
 	if config.Comment != "" {
-		if _, err := fmt.Fprintf(file, "shareComment=\"%s\"\n", config.Comment); err != nil {
-			return fmt.Errorf("failed to write shareComment: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareComment", value: config.Comment})
 	}
 	if config.Allocator != "" {
-		if _, err := fmt.Fprintf(file, "shareAllocator=\"%s\"\n", config.Allocator); err != nil {
-			return fmt.Errorf("failed to write shareAllocator: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareAllocator", value: config.Allocator})
 	}
 	if config.Floor != "" {
-		if _, err := fmt.Fprintf(file, "shareFloor=\"%s\"\n", config.Floor); err != nil {
-			return fmt.Errorf("failed to write shareFloor: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareFloor", value: config.Floor})
 	}
 	if config.SplitLevel != "" {
-		if _, err := fmt.Fprintf(file, "shareSplitLevel=\"%s\"\n", config.SplitLevel); err != nil {
-			return fmt.Errorf("failed to write shareSplitLevel: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareSplitLevel", value: config.SplitLevel})
 	}
 	if len(config.IncludeDisks) > 0 {
-		if _, err := fmt.Fprintf(file, "shareInclude=\"%s\"\n", strings.Join(config.IncludeDisks, ",")); err != nil {
-			return fmt.Errorf("failed to write shareInclude: %w", err)
+		for _, disk := range config.IncludeDisks {
+			if disk == "" || strings.Contains(disk, ",") {
+				return fmt.Errorf("%w: shareInclude contains empty or comma-delimited disk entry", ErrInvalidBootConfigValue)
+			}
+			if err := validateBootConfigValue("shareInclude", disk); err != nil {
+				return err
+			}
 		}
+		updates = append(updates, bootConfigUpdate{key: "shareInclude", value: strings.Join(config.IncludeDisks, ",")})
 	}
 	if len(config.ExcludeDisks) > 0 {
-		if _, err := fmt.Fprintf(file, "shareExclude=\"%s\"\n", strings.Join(config.ExcludeDisks, ",")); err != nil {
-			return fmt.Errorf("failed to write shareExclude: %w", err)
+		for _, disk := range config.ExcludeDisks {
+			if disk == "" || strings.Contains(disk, ",") {
+				return fmt.Errorf("%w: shareExclude contains empty or comma-delimited disk entry", ErrInvalidBootConfigValue)
+			}
+			if err := validateBootConfigValue("shareExclude", disk); err != nil {
+				return err
+			}
 		}
+		updates = append(updates, bootConfigUpdate{key: "shareExclude", value: strings.Join(config.ExcludeDisks, ",")})
 	}
 	if config.UseCache != "" {
-		if _, err := fmt.Fprintf(file, "shareUseCache=\"%s\"\n", config.UseCache); err != nil {
-			return fmt.Errorf("failed to write shareUseCache: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareUseCache", value: config.UseCache})
 	}
 	if config.Export != "" {
-		if _, err := fmt.Fprintf(file, "shareExport=\"%s\"\n", config.Export); err != nil {
-			return fmt.Errorf("failed to write shareExport: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareExport", value: config.Export})
+	}
+	if config.ExportNFS != "" {
+		updates = append(updates, bootConfigUpdate{key: "shareExportNFS", value: config.ExportNFS})
 	}
 	if config.Security != "" {
-		if _, err := fmt.Fprintf(file, "shareSecurity=\"%s\"\n", config.Security); err != nil {
-			return fmt.Errorf("failed to write shareSecurity: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "shareSecurity", value: config.Security})
 	}
 
-	logger.Info("Config: Share config written successfully")
+	configPath := c.bootConfigPath(filepath.Join("shares", config.Name+".cfg"))
+	logger.Info("Config: Patching share config in %s", configPath)
+
+	if err := c.patchBootConfigFile(configPath, updates, bootConfigPatchOptions{allowCreate: true}); err != nil {
+		return err
+	}
+
+	logger.Info("Config: Share config updated successfully")
 	return nil
 }
 
