@@ -113,30 +113,6 @@ func TestHandleDockerUpdate_WrongMethod(t *testing.T) {
 	}
 }
 
-// ===== Plugin Handler Tests =====
-
-// TestRemovedPluginUpdateRoutes_NotFound guards #244 for plugin routes not yet
-// reintroduced under authenticated async lifecycle management (#410).
-func TestRemovedPluginUpdateRoutes_NotFound(t *testing.T) {
-	server, _ := setupTestServer()
-
-	for _, path := range []string{"/api/v1/plugins/update-all"} {
-		t.Run(path, func(t *testing.T) {
-			req, err := http.NewRequest("POST", path, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			rr := httptest.NewRecorder()
-			server.router.ServeHTTP(rr, req)
-
-			if rr.Code != http.StatusNotFound {
-				t.Errorf("expected status 404, got %d", rr.Code)
-			}
-		})
-	}
-}
-
 // ===== VM Clone & Snapshot Handler Tests =====
 
 func TestHandleVMClone_InvalidVMName(t *testing.T) {

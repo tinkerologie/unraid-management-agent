@@ -310,6 +310,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/plugins/check-updates", s.handlePluginCheckUpdates).Methods("GET")
 	api.HandleFunc("/plugins/updates/refresh", s.handlePluginUpdatesRefresh).Methods("POST")
 	api.HandleFunc("/plugins/install", s.handlePluginInstall).Methods("POST")
+	api.HandleFunc("/plugins/update-all", s.handlePluginUpdateAll).Methods("POST")
 	api.HandleFunc("/plugins/operations", s.handlePluginOperationsList).Methods("GET")
 	api.HandleFunc("/plugins/operations/{id}", s.handlePluginOperationGet).Methods("GET")
 	api.HandleFunc("/plugins/operations/{id}/cancel", s.handlePluginOperationCancel).Methods("POST")
