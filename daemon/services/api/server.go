@@ -84,9 +84,10 @@ type Server struct {
 	agentSvc            *agent.Service
 	toolPolicyStore     *domain.ToolPolicyStore
 
-	communityAppsCatalog *communityapps.Catalog
-	communityAppsService *communityapps.Service
-	resourceIcons        *resourceicon.Resolver
+	communityAppsCatalog   *communityapps.Catalog
+	communityAppsService   *communityapps.Service
+	pluginLifecycleService *controllers.PluginLifecycleService
+	resourceIcons          *resourceicon.Resolver
 
 	// diskSpinFn replaces the array controller's spin calls in tests.
 	diskSpinFn func(diskID string, up bool) error
@@ -132,6 +133,9 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 
 		communityAppsCatalog: communityCatalog,
 		communityAppsService: communityapps.NewHostService(communityCatalog),
+		pluginLifecycleService: controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
+			Hub: ctx.Hub,
+		}),
 	}
 
 	if !ctx.WebSocketDisabled {
@@ -300,10 +304,15 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/services", s.handleServiceStatus).Methods("GET")               // Issue #49
 	api.HandleFunc("/settings/network-services", s.handleNetworkServices).Methods("GET")     // Network services status
 
-	// Plugin endpoints (Issue #52)
+	// Plugin endpoints (Issue #52, #410)
+	// Static sub-paths MUST stay before any parameterized /plugins/{name}/... routes.
 	api.HandleFunc("/plugins", s.handlePluginList).Methods("GET")
 	api.HandleFunc("/plugins/check-updates", s.handlePluginCheckUpdates).Methods("GET")
 	api.HandleFunc("/plugins/updates/refresh", s.handlePluginUpdatesRefresh).Methods("POST")
+	api.HandleFunc("/plugins/install", s.handlePluginInstall).Methods("POST")
+	api.HandleFunc("/plugins/operations", s.handlePluginOperationsList).Methods("GET")
+	api.HandleFunc("/plugins/operations/{id}", s.handlePluginOperationGet).Methods("GET")
+	api.HandleFunc("/plugins/operations/{id}/cancel", s.handlePluginOperationCancel).Methods("POST")
 
 	// Update status endpoint (Issue #50)
 	api.HandleFunc("/updates", s.handleUpdateStatus).Methods("GET")
@@ -579,6 +588,9 @@ func (s *Server) Stop() {
 	}
 	s.dockerUpdatesRefreshWG.Wait()
 	s.communityAppsService.Close()
+	if s.pluginLifecycleService != nil {
+		s.pluginLifecycleService.Close()
+	}
 }
 
 // TriggerDockerUpdatesRefresh starts a coalesced background refresh of the

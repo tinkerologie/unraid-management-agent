@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -117,5 +119,100 @@ func TestCancelHookWithNilCleanup(t *testing.T) {
 	defer cancel()
 	if _, err := ExecCommandOutputWithCancelHook(ctx, func(int) func() { return nil }, "sleep", "30"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline error, got %v", err)
+	}
+}
+
+func TestExecCommandStreamWithCancelHookBoundsHugeLines(t *testing.T) {
+	var mu sync.Mutex
+	var lines []string
+	var truncatedFlags []bool
+
+	// Emit a normal line, an oversized 20KB line, and a trailing stderr line.
+	script := `printf 'first\n'; head -c 20000 /dev/zero | tr '\0' 'x'; printf '\nlast-err\n' >&2`
+	err := ExecCommandStreamWithCancelHook(
+		t.Context(),
+		64,
+		nil,
+		func(line string, truncated bool) {
+			mu.Lock()
+			lines = append(lines, line)
+			truncatedFlags = append(truncatedFlags, truncated)
+			mu.Unlock()
+		},
+		"sh", "-c", script,
+	)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines (%v), want 3", len(lines), lines)
+	}
+	if lines[0] != "first" || truncatedFlags[0] {
+		t.Fatalf("line 0 = (%q, %v), want (first, false)", lines[0], truncatedFlags[0])
+	}
+	if len(lines[1]) != 64 || !truncatedFlags[1] || strings.Trim(lines[1], "x") != "" {
+		t.Fatalf("line 1 len=%d truncated=%v, want len=64 truncated=true", len(lines[1]), truncatedFlags[1])
+	}
+	if lines[2] != "last-err" || truncatedFlags[2] {
+		t.Fatalf("line 2 = (%q, %v), want (last-err, false)", lines[2], truncatedFlags[2])
+	}
+}
+
+func TestExecCommandStreamWithCancelHookKillsGrandchildGroupOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	childPIDFile := filepath.Join(t.TempDir(), "child.pid")
+	var cleanups int
+	errCh := make(chan error, 1)
+
+	go func() {
+		errCh <- ExecCommandStreamWithCancelHook(
+			ctx,
+			4096,
+			func(int) func() {
+				return func() { cleanups++ }
+			},
+			func(string, bool) {},
+			"sh", "-c", `sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; echo started; wait`,
+			"fixture", childPIDFile,
+		)
+	}()
+
+	var childPID int
+	deadline := time.Now().Add(3 * time.Second)
+	for childPID == 0 {
+		if data, err := os.ReadFile(childPIDFile); err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("grandchild process did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancelled streaming command did not return")
+	}
+	if cleanups != 1 {
+		t.Fatalf("cleanup ran %d times, want 1", cleanups)
+	}
+
+	// Verify grandchild process is gone.
+	checkDeadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		if time.Now().After(checkDeadline) {
+			t.Fatalf("grandchild PID %d still alive after cancel (err=%v)", childPID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

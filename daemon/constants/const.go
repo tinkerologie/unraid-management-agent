@@ -233,6 +233,17 @@ const (
 	// PluginCheckTimeout bounds a whole plugin update check. Unraid 7.4+
 	// downloads full candidate archives during `plugin check` (issue #397).
 	PluginCheckTimeout = 3*time.Minute + 30*time.Second
+	// PluginOperationTimeout bounds a single plugin lifecycle command
+	// (`plugin install`, `plugin update`, or `plugin remove`).
+	PluginOperationTimeout = 5 * time.Minute
+	// PluginOperationMaxOutputLines caps retained output lines per plugin operation.
+	PluginOperationMaxOutputLines = 500
+	// PluginOperationMaxLineBytes caps retained byte length per output line.
+	PluginOperationMaxLineBytes = 4096
+	// PluginOperationMaxCompleted caps completed plugin operations kept in memory.
+	PluginOperationMaxCompleted = 50
+	// PluginOperationTTL is the in-memory retention window for completed operations.
+	PluginOperationTTL = time.Hour
 
 	// WSPingInterval is the WebSocket ping interval in seconds.
 	WSPingInterval = 30
