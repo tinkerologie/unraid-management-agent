@@ -575,3 +575,60 @@ func TestPluginLifecycleSingleRecheckPreservesExactRuntimeLink(t *testing.T) {
 		t.Fatalf("remove command = %v, want [remove alpha.plg]", commands[1])
 	}
 }
+
+func TestPluginLifecycleSingleReverifyGuardsAndSlotCancel(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	f.addInstalled(t, "cancellable.plg", "cancellable", "2026.01.01", "https://example.com/cancellable.plg")
+	f.addInstalled(t, "protected-alias.plg", "dynamix", "2026.01.01", "https://example.com/protected-alias.plg")
+
+	sharedSlot := make(chan struct{}, 1)
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     sharedSlot,
+		Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+			return nil
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	// Direct reverifySinglePluginTargetByLink guardrails: invalid filename, protected link, protected manifest, missing.
+	if _, err := svc.reverifySinglePluginTargetByLink(t.Context(), "../bad.plg"); !errors.Is(err, ErrInvalidPluginName) {
+		t.Fatalf("reverify invalid link err = %v, want ErrInvalidPluginName", err)
+	}
+	if _, err := svc.reverifySinglePluginTargetByLink(t.Context(), "unraid-management-agent.plg"); !errors.Is(err, ErrProtectedPlugin) {
+		t.Fatalf("reverify protected link err = %v, want ErrProtectedPlugin", err)
+	}
+	if _, err := svc.reverifySinglePluginTargetByLink(t.Context(), "protected-alias.plg"); !errors.Is(err, ErrProtectedPlugin) {
+		t.Fatalf("reverify protected manifest err = %v, want ErrProtectedPlugin", err)
+	}
+	if _, err := svc.reverifySinglePluginTargetByLink(t.Context(), "missing.plg"); !errors.Is(err, ErrPluginNotFound) {
+		t.Fatalf("reverify missing link err = %v, want ErrPluginNotFound", err)
+	}
+
+	// Cancelled while waiting for pluginCheckSlot on UpdatePlugin and RemovePlugin.
+	sharedSlot <- struct{}{}
+	upOp, err := svc.UpdatePlugin(t.Context(), "cancellable", false)
+	if err != nil {
+		t.Fatalf("UpdatePlugin failed: %v", err)
+	}
+	if _, err := svc.CancelOperation(upOp.ID); err != nil {
+		t.Fatalf("CancelOperation(update) failed: %v", err)
+	}
+	upDone := waitForOperationDone(t, svc, upOp.ID)
+	if upDone.Status != dto.PluginOperationStatusCancelled {
+		t.Fatalf("update cancel status = %q, want cancelled", upDone.Status)
+	}
+
+	rmOp, err := svc.RemovePlugin(t.Context(), "cancellable")
+	if err != nil {
+		t.Fatalf("RemovePlugin failed: %v", err)
+	}
+	if _, err := svc.CancelOperation(rmOp.ID); err != nil {
+		t.Fatalf("CancelOperation(remove) failed: %v", err)
+	}
+	rmDone := waitForOperationDone(t, svc, rmOp.ID)
+	if rmDone.Status != dto.PluginOperationStatusCancelled {
+		t.Fatalf("remove cancel status = %q, want cancelled", rmDone.Status)
+	}
+	<-sharedSlot
+}

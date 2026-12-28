@@ -526,3 +526,75 @@ func TestPluginLifecycleInstallRejectsRenamedDuplicateManifestWithoutForced(t *t
 		t.Fatalf("forced runner calls=%d args=%v, want 1 call [install <local>/renamed-mirror.plg forced]", runnerCalls, capturedArgs)
 	}
 }
+
+func TestPluginLifecycleDownloadEdgeCasesAndDialFailover(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     make(chan struct{}, 1),
+		LookupIP: func(_ context.Context, host string) ([]net.IP, error) {
+			switch host {
+			case "err.example.com":
+				return nil, errors.New("dns failure")
+			case "empty.example.com":
+				return nil, nil
+			case "badslice.example.com":
+				return []net.IP{{1, 2, 3}}, nil
+			default:
+				return []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("93.184.216.35")}, nil
+			}
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	// Invalid filenames and invalid URL rejected directly.
+	for _, bad := range []string{"", ".", "..", "sub/a.plg"} {
+		if _, _, err := svc.downloadPluginManifest(t.Context(), "https://example.com/a.plg", bad); !errors.Is(err, ErrInvalidPluginURL) {
+			t.Fatalf("downloadPluginManifest(filename=%q) err = %v, want ErrInvalidPluginURL", bad, err)
+		}
+	}
+	if _, _, err := svc.downloadPluginManifest(t.Context(), "http://example.com/a.plg", "a.plg"); !errors.Is(err, ErrInvalidPluginURL) {
+		t.Fatalf("downloadPluginManifest(http) err = %v, want ErrInvalidPluginURL", err)
+	}
+
+	// resolveAndValidateDialIPs literal public, literal blocked, DNS error, empty, invalid IP bytes.
+	if ips, err := svc.resolveAndValidateDialIPs(t.Context(), "93.184.216.34"); err != nil || len(ips) != 1 {
+		t.Fatalf("resolveAndValidateDialIPs(public literal) = (%v, %v), want 1 IP", ips, err)
+	}
+	for _, host := range []string{"127.0.0.1", "err.example.com", "empty.example.com", "badslice.example.com"} {
+		if _, err := svc.resolveAndValidateDialIPs(t.Context(), host); !errors.Is(err, ErrInvalidPluginURL) {
+			t.Fatalf("resolveAndValidateDialIPs(%q) err = %v, want ErrInvalidPluginURL", host, err)
+		}
+	}
+
+	// Dial failover: first pinned IP fails to connect, second succeeds; also all-fail case.
+	ts, clientTLS, port := newManifestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`<PLUGIN name="failover" version="1.0"/>`))
+	}))
+	svc.downloadTLSConfig = clientTLS
+	var attempts []string
+	svc.downloadDialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		attempts = append(attempts, addr)
+		if len(attempts) == 1 {
+			return nil, errors.New("first ip unreachable")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+
+	path, cleanup, err := svc.downloadPluginManifest(t.Context(), fmt.Sprintf("https://multi.example.com:%s/failover.plg", port), "failover.plg")
+	if err != nil {
+		t.Fatalf("expected second pinned IP to succeed, got %v", err)
+	}
+	cleanup()
+	if filepath.Base(path) != "failover.plg" || len(attempts) != 2 {
+		t.Fatalf("path=%q attempts=%v, want failover.plg with 2 dial attempts", path, attempts)
+	}
+
+	// When all pinned IPs fail to dial, returns the dial error.
+	svc.downloadDialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		return nil, errors.New("connection refused")
+	}
+	if _, _, err := svc.downloadPluginManifest(t.Context(), fmt.Sprintf("https://multi.example.com:%s/failover.plg", port), "failover.plg"); err == nil || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("expected dial error when all pinned IPs fail, got %v", err)
+	}
+}

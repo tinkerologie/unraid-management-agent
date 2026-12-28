@@ -348,4 +348,16 @@ func TestResolveInstalledAndLookupInstalled(t *testing.T) {
 	if _, ok, err := resolver.LookupInstalled(t.Context(), "does-not-exist"); err != nil || ok {
 		t.Fatalf("LookupInstalled(unknown) = (ok=%v, err=%v), want (false, nil)", ok, err)
 	}
+
+	// LookupInstalledByLink matches only the exact runtime symlink filename.
+	if _, ok, err := resolver.LookupInstalledByLink(t.Context(), ""); err != nil || ok {
+		t.Fatalf("LookupInstalledByLink(empty) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := resolver.LookupInstalledByLink(t.Context(), "Fix Common Problems"); err != nil || ok {
+		t.Fatalf("LookupInstalledByLink(manifest name) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	byLink, ok, err := resolver.LookupInstalledByLink(t.Context(), "fix.common.problems.plg")
+	if err != nil || !ok || byLink.Link != "fix.common.problems.plg" {
+		t.Fatalf("LookupInstalledByLink(exact) = (%+v, %v, %v), want exact match", byLink, ok, err)
+	}
 }
