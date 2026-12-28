@@ -22,6 +22,10 @@ Measurements taken inside a configured virtual machine, distinct from the host's
 The icon Unraid associates with a container or VM: a locally cached or installed image, or an external icon URL.
 _Avoid_: Fallback icon, consumer icon.
 
+**Boot config file**:
+A persisted Unraid configuration file stored on the server's boot device (such as `ident.cfg` or `shares/<name>.cfg`), distinct from live runtime state.
+_Avoid_: Runtime state, emhttp INI state.
+
 ### Collection and source health
 
 **Collector**:
