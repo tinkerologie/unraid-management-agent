@@ -122,7 +122,7 @@ func NewClient(config *dto.MQTTConfig, hostname, agentVersion string, domainCtx 
 		domainCtx:      domainCtx,
 		connectContext: context.Background(),
 		deviceInfo: &dto.HADeviceInfo{
-			Identifiers:  []string{fmt.Sprintf("unraid_%s", strings.ReplaceAll(hostname, " ", "_"))},
+			Identifiers:  []string{fmt.Sprintf("unraid_%s", discoveryHostID(hostname))},
 			Name:         hostname,
 			Manufacturer: "Lime Technology",
 			Model:        "Unraid Server",
@@ -167,10 +167,19 @@ func (c *Client) Connect(ctx context.Context) error {
 		return nil
 	}
 
+	cleanSession := c.config.CleanSession
+	if !cleanSession && c.shouldReconcileRetained() {
+		// MQTT 3.1.1 retained reconciliation subscribes to wildcard cleanup filters
+		// without unsubscribing after replay completes, relying on CleanSession=true
+		// so the broker expires those temporary subscriptions on disconnect.
+		logger.Info("MQTT: Enabling clean session for retained record reconciliation (configured clean_session=false overridden)")
+		cleanSession = true
+	}
+
 	opts := pahomqtt.NewClientOptions()
 	opts.AddBroker(c.config.Broker)
 	opts.SetClientID(c.clientID())
-	opts.SetCleanSession(c.config.CleanSession || c.config.DisableCommands || len(c.config.DisabledTopics) != 0)
+	opts.SetCleanSession(cleanSession)
 	opts.SetAutoReconnect(c.config.AutoReconnect)
 	opts.SetConnectTimeout(time.Duration(c.config.ConnectTimeout) * time.Second)
 	opts.SetWriteTimeout(5 * time.Second)
@@ -340,15 +349,18 @@ func (c *Client) handleConnect() {
 	availabilityTopic := c.buildTopic("availability")
 	_ = c.publish(availabilityTopic, "online", true)
 
-	// Publish Home Assistant discovery if enabled
-	if c.config.HomeAssistantMode || c.config.DisableCommands || len(c.config.DisabledTopics) != 0 {
+	// Reconcile retained records and publish Home Assistant discovery if enabled
+	c.clientMu.RLock()
+	hasClient := c.client != nil
+	c.clientMu.RUnlock()
+	if hasClient && (c.config.HomeAssistantMode || c.shouldReconcileRetained()) {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
 					logger.LogPanicWithStack("MQTT HA discovery goroutine", r)
 				}
 			}()
-			// Run discovery, initial states, then subscribe — sequentially —
+			// Run reconciliation, discovery, initial states, then subscribe — sequentially —
 			// so command subscriptions exist only after discovery completes.
 			if ctx.Err() != nil {
 				return

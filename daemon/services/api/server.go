@@ -57,6 +57,7 @@ type SystemControllerInterface interface {
 // It maintains an in-memory cache of data from collectors and broadcasts updates to WebSocket clients.
 type Server struct {
 	ctx                   *domain.Context
+	configCollector       *collectors.ConfigCollector
 	networkAccess         *collectors.NetworkAccessDiscovery
 	networkServicesStatus func() (*dto.NetworkServicesStatus, error)
 	httpServer            *http.Server
@@ -762,10 +763,18 @@ func (s *Server) GetContext() *domain.Context {
 	return s.ctx
 }
 
+// getConfigCollector returns the configured boot config collector, defaulting
+// to the production /boot/config collector when none has been injected.
+func (s *Server) getConfigCollector() *collectors.ConfigCollector {
+	if s.configCollector != nil {
+		return s.configCollector
+	}
+	return collectors.NewConfigCollector()
+}
+
 // GetSystemSettings returns system settings from config collector.
 func (s *Server) GetSystemSettings() *dto.SystemSettings {
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetSystemSettings()
+	settings, err := s.getConfigCollector().GetSystemSettings()
 	if err != nil {
 		logger.Error("Failed to get system settings: %v", err)
 		return nil
@@ -775,8 +784,7 @@ func (s *Server) GetSystemSettings() *dto.SystemSettings {
 
 // GetDockerSettings returns Docker daemon settings from config collector.
 func (s *Server) GetDockerSettings() *dto.DockerSettings {
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDockerSettings()
+	settings, err := s.getConfigCollector().GetDockerSettings()
 	if err != nil {
 		logger.Error("Failed to get Docker settings: %v", err)
 		return nil
@@ -786,8 +794,7 @@ func (s *Server) GetDockerSettings() *dto.DockerSettings {
 
 // GetVMSettings returns VM manager settings from config collector.
 func (s *Server) GetVMSettings() *dto.VMSettings {
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetVMSettings()
+	settings, err := s.getConfigCollector().GetVMSettings()
 	if err != nil {
 		logger.Error("Failed to get VM settings: %v", err)
 		return nil
@@ -797,8 +804,7 @@ func (s *Server) GetVMSettings() *dto.VMSettings {
 
 // GetDiskSettings returns disk settings from config collector.
 func (s *Server) GetDiskSettings() *dto.DiskSettings {
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDiskSettings()
+	settings, err := s.getConfigCollector().GetDiskSettings()
 	if err != nil {
 		logger.Error("Failed to get disk settings: %v", err)
 		return nil
@@ -808,8 +814,7 @@ func (s *Server) GetDiskSettings() *dto.DiskSettings {
 
 // GetShareConfig returns configuration for a specific share.
 func (s *Server) GetShareConfig(name string) *dto.ShareConfig {
-	configCollector := collectors.NewConfigCollector()
-	config, err := configCollector.GetShareConfig(name)
+	config, err := s.getConfigCollector().GetShareConfig(name)
 	if err != nil {
 		logger.Error("Failed to get share config for %s: %v", name, err)
 		return nil
@@ -889,6 +894,12 @@ func (s *Server) GetHealthStatus() map[string]any {
 	health["total_vms"] = len(vms)
 
 	return health
+}
+
+// SetConfigCollector injects the boot config collector used by config endpoints
+// and settings methods. Passing nil reverts to the default /boot/config collector.
+func (s *Server) SetConfigCollector(cc *collectors.ConfigCollector) {
+	s.configCollector = cc
 }
 
 // SetResourceIcons sets the resolver shared with the Docker and VM collectors.

@@ -3,6 +3,7 @@ package mqtt
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
@@ -61,7 +62,9 @@ func (t *discoveryTracker) update(category string, currentIDs []string) []string
 	prev := t.entities[category]
 	next := make(map[string]bool, len(currentIDs))
 	for _, id := range currentIDs {
-		next[id] = true
+		if objectID := sanitizeHADiscoveryID(id); objectID != "" {
+			next[objectID] = true
+		}
 	}
 	t.entities[category] = next
 
@@ -76,21 +79,28 @@ func (t *discoveryTracker) update(category string, currentIDs []string) []string
 
 // publishHAEntity publishes a single Home Assistant discovery config.
 func (c *Client) publishHAEntity(opts haEntityOpts) {
-	if !c.allowDiscovery(opts.id, opts.stateTopic, opts.commandTopic) {
+	if !c.hasValidDiscoveryPrefix() {
+		return
+	}
+	objectID := sanitizeHADiscoveryID(opts.id)
+	if !c.allowDiscovery(objectID, opts.stateTopic, opts.commandTopic) {
 		return
 	}
 	hostID := c.discoveryHost()
+	if hostID == "" || objectID == "" {
+		return
+	}
 
 	discoveryTopic := fmt.Sprintf("%s/%s/%s/%s/config",
 		c.config.HADiscoveryPrefix,
 		opts.entityType,
 		hostID,
-		opts.id,
+		objectID,
 	)
 
 	config := map[string]any{
 		"name":                  opts.name,
-		"unique_id":             fmt.Sprintf("unraid_%s_%s", hostID, opts.id),
+		"unique_id":             fmt.Sprintf("unraid_%s_%s", hostID, objectID),
 		"availability_topic":    c.buildTopic("availability"),
 		"payload_available":     "online",
 		"payload_not_available": "offline",
@@ -189,26 +199,40 @@ func (c *Client) publishHAEntity(opts haEntityOpts) {
 	}
 
 	if err := c.publishJSON(discoveryTopic, config); err != nil {
-		logger.Warning("MQTT: Failed to publish HA discovery for %s: %v", opts.id, err)
+		logger.Warning("MQTT: Failed to publish HA discovery for %s: %v", objectID, err)
 	}
 }
 
 func (c *Client) discoveryHost() string {
-	return strings.ReplaceAll(c.hostname, " ", "_")
+	return discoveryHostID(c.hostname)
+}
+
+func discoveryHostID(hostname string) string {
+	if strings.TrimSpace(hostname) == "" {
+		return ""
+	}
+	return sanitizeHADiscoveryID(strings.ReplaceAll(hostname, " ", "_"))
 }
 
 // removeHAEntity removes a Home Assistant discovery entity by publishing empty payload.
 func (c *Client) removeHAEntity(entityType, id string) {
+	if !c.hasValidDiscoveryPrefix() {
+		return
+	}
 	hostID := c.discoveryHost()
+	objectID := sanitizeHADiscoveryID(id)
+	if hostID == "" || objectID == "" {
+		return
+	}
 	discoveryTopic := fmt.Sprintf("%s/%s/%s/%s/config",
 		c.config.HADiscoveryPrefix,
 		entityType,
 		hostID,
-		id,
+		objectID,
 	)
 
 	if err := c.publish(discoveryTopic, "", true); err != nil {
-		logger.Debug("MQTT: Failed to remove HA entity %s: %v", id, err)
+		logger.Debug("MQTT: Failed to remove HA entity %s: %v", objectID, err)
 	}
 }
 
@@ -2188,4 +2212,49 @@ func sanitizeID(s string) string {
 	s = strings.ReplaceAll(s, ".", "_")
 	s = strings.ReplaceAll(s, "-", "_")
 	return s
+}
+
+func isHADiscoveryRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') ||
+		(r >= 'A' && r <= 'Z') ||
+		(r >= '0' && r <= '9') ||
+		r == '_' || r == '-'
+}
+
+// isValidHADiscoveryID reports whether s satisfies Home Assistant MQTT
+// Discovery's ^[a-zA-Z0-9_-]+$ constraint for <node_id> and <object_id>.
+func isValidHADiscoveryID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !isHADiscoveryRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeHADiscoveryID enforces Home Assistant MQTT Discovery's
+// ^[a-zA-Z0-9_-]+$ constraint. Inputs that already match are returned
+// byte-for-byte unchanged. Inputs with disallowed characters have each
+// disallowed rune replaced with '_' and a deterministic 8-hex SHA-256 suffix
+// computed from the original input appended to avoid collisions.
+func sanitizeHADiscoveryID(s string) string {
+	if s == "" || isValidHADiscoveryID(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 9)
+	for _, r := range s {
+		if isHADiscoveryRune(r) {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	sum := sha256.Sum256([]byte(s))
+	b.WriteByte('_')
+	_, _ = fmt.Fprintf(&b, "%x", sum[:4])
+	return b.String()
 }

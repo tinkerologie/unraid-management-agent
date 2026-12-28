@@ -1312,8 +1312,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	configCollector := collectors.NewConfigCollector()
-	config, err := configCollector.GetShareConfig(shareName)
+	config, err := s.getConfigCollector().GetShareConfig(shareName)
 
 	if err != nil {
 		logger.Error("API: Failed to get share config: %v", err)
@@ -1343,8 +1342,7 @@ func (s *Server) handleNetworkConfig(w http.ResponseWriter, r *http.Request) {
 	interfaceName := vars["interface"]
 	logger.Debug("API: Getting network config for %s", interfaceName)
 
-	configCollector := collectors.NewConfigCollector()
-	config, err := configCollector.GetNetworkConfig(interfaceName)
+	config, err := s.getConfigCollector().GetNetworkConfig(interfaceName)
 
 	if err != nil {
 		logger.Error("API: Failed to get network config: %v", err)
@@ -1371,8 +1369,7 @@ func (s *Server) handleNetworkConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSystemSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting system settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetSystemSettings()
+	settings, err := s.getConfigCollector().GetSystemSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get system settings: %v", err)
@@ -1399,8 +1396,7 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleDockerSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting Docker settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDockerSettings()
+	settings, err := s.getConfigCollector().GetDockerSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get Docker settings: %v", err)
@@ -1427,8 +1423,7 @@ func (s *Server) handleDockerSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleVMSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting VM settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetVMSettings()
+	settings, err := s.getConfigCollector().GetVMSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get VM settings: %v", err)
@@ -1455,8 +1450,7 @@ func (s *Server) handleVMSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting disk settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDiskSettings()
+	settings, err := s.getConfigCollector().GetDiskSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get disk settings: %v", err)
@@ -1469,6 +1463,31 @@ func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, settings)
+}
+
+const maxBootConfigRequestBodyBytes = 1 << 20 // 1 MiB
+
+// decodeStrictUTF8JSON reads a bounded JSON request body and rejects raw
+// invalid UTF-8 bytes before encoding/json can silently replace them with
+// U+FFFD.
+func decodeStrictUTF8JSON(body io.Reader, dst any) error {
+	if body == nil {
+		return errors.New("empty request body")
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxBootConfigRequestBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return io.EOF
+	}
+	if len(raw) > maxBootConfigRequestBodyBytes {
+		return fmt.Errorf("request body exceeds maximum size of %d bytes", maxBootConfigRequestBodyBytes)
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("request body contains invalid UTF-8")
+	}
+	return json.Unmarshal(raw, dst)
 }
 
 // handleUpdateShareConfig godoc
@@ -1487,7 +1506,6 @@ func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	shareName := vars["name"]
-	logger.Info("API: Updating share config for %s", shareName)
 
 	// Validate share name to prevent path traversal attacks
 	if err := lib.ValidateShareName(shareName); err != nil {
@@ -1500,8 +1518,10 @@ func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	logger.Info("API: Updating share config for %s", shareName)
+
 	var config dto.ShareConfig
-	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
+	if err := decodeStrictUTF8JSON(r.Body, &config); err != nil {
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   fmt.Sprintf("Invalid request body: %v", err),
@@ -1513,8 +1533,16 @@ func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request)
 	// Ensure name matches URL parameter
 	config.Name = shareName
 
-	configCollector := collectors.NewConfigCollector()
-	if err := configCollector.UpdateShareConfig(&config); err != nil {
+	if err := s.getConfigCollector().UpdateShareConfig(&config); err != nil {
+		if errors.Is(err, collectors.ErrInvalidBootConfigValue) {
+			logger.Warning("API: Invalid share config value: %v", err)
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Invalid share config: %v", err),
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		logger.Error("API: Failed to update share config: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{
 			Success:   false,
@@ -1547,7 +1575,7 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	logger.Info("API: Updating system settings")
 
 	var settings dto.SystemSettings
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+	if err := decodeStrictUTF8JSON(r.Body, &settings); err != nil {
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   fmt.Sprintf("Invalid request body: %v", err),
@@ -1556,8 +1584,16 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	configCollector := collectors.NewConfigCollector()
-	if err := configCollector.UpdateSystemSettings(&settings); err != nil {
+	if err := s.getConfigCollector().UpdateSystemSettings(&settings); err != nil {
+		if errors.Is(err, collectors.ErrInvalidBootConfigValue) {
+			logger.Warning("API: Invalid system settings value: %v", err)
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Invalid system settings: %v", err),
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		logger.Error("API: Failed to update system settings: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{
 			Success:   false,

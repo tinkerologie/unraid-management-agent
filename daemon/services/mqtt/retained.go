@@ -16,15 +16,60 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
+func (c *Client) hasValidDiscoveryPrefix() bool {
+	return strings.TrimSpace(c.config.HADiscoveryPrefix) != "" &&
+		!strings.ContainsAny(c.config.HADiscoveryPrefix, "+#\x00")
+}
+
+func (c *Client) legacyDiscoveryHost() string {
+	if strings.TrimSpace(c.hostname) == "" {
+		return ""
+	}
+	return strings.ReplaceAll(c.hostname, " ", "_")
+}
+
+func (c *Client) discoveryReconcileFilters() []string {
+	if !c.hasValidDiscoveryPrefix() {
+		return nil
+	}
+	host := c.discoveryHost()
+	if host == "" || !isValidHADiscoveryID(host) {
+		return nil
+	}
+	filters := []string{c.config.HADiscoveryPrefix + "/+/" + host + "/+/config"}
+	if legacyHost := c.legacyDiscoveryHost(); legacyHost != "" && legacyHost != host &&
+		!strings.ContainsAny(legacyHost, "/+#\x00") {
+		filters = append(filters, c.config.HADiscoveryPrefix+"/+/"+legacyHost+"/+/config")
+	}
+	return filters
+}
+
+func (c *Client) shouldReconcileRetained() bool {
+	if strings.ContainsAny(c.config.TopicPrefix, "+#\x00") {
+		return false
+	}
+	if c.config.DisableCommands || len(c.config.DisabledTopics) != 0 {
+		return true
+	}
+	return len(c.discoveryReconcileFilters()) > 0
+}
+
+func (c *Client) matchesDiscoveryHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if host == c.discoveryHost() {
+		return true
+	}
+	legacy := c.legacyDiscoveryHost()
+	return legacy != "" && host == legacy
+}
+
 // reconcileRetained subscribes to the affected namespaces so a restart can
 // clean up records produced before this process (including older releases).
 // MQTT delivers retained records on subscribe and does not signal the end of
 // that replay. Ignore live traffic and let the clean session expire the filters.
 func (c *Client) reconcileRetained(ctx context.Context) {
-	filterTelemetryOrCommands := c.config.DisableCommands || len(c.config.DisabledTopics) != 0
-	if !filterTelemetryOrCommands && !c.config.HomeAssistantMode {
-		return
-	}
 	if strings.ContainsAny(c.config.TopicPrefix, "+#\x00") {
 		logger.Warning("MQTT: Cannot reconcile retained records with an invalid topic prefix")
 		return
@@ -41,25 +86,24 @@ func (c *Client) reconcileRetained(ctx context.Context) {
 			filters[c.buildTopic(resource+"/+")] = 1
 		}
 	}
-	host := c.discoveryHost()
-	if host != "" && !strings.ContainsAny(host, "/+#\x00") &&
-		!strings.ContainsAny(c.config.HADiscoveryPrefix, "+#\x00") {
-		entityType := "+"
-		if !filterTelemetryOrCommands {
-			// Check read-only service records left by an earlier connection
-			// with commands disabled. Verify ownership before deleting them.
-			entityType = "binary_sensor"
-		}
-		filters[c.config.HADiscoveryPrefix+"/"+entityType+"/"+host+"/+/config"] = 1
+	for _, filter := range c.discoveryReconcileFilters() {
+		filters[filter] = 1
 	}
 	if len(filters) == 0 {
+		return
+	}
+
+	c.clientMu.RLock()
+	pahoClient := c.client
+	c.clientMu.RUnlock()
+	if pahoClient == nil {
 		return
 	}
 
 	var mu sync.Mutex
 	pending := make(map[string]struct{})
 	wake := make(chan struct{}, 1)
-	token := c.client.SubscribeMultiple(filters, func(_ pahomqtt.Client, msg pahomqtt.Message) {
+	token := pahoClient.SubscribeMultiple(filters, func(_ pahomqtt.Client, msg pahomqtt.Message) {
 		if ctx.Err() != nil || !c.shouldClearRetained(msg) {
 			return
 		}
@@ -110,6 +154,12 @@ func (c *Client) reconcileRetained(ctx context.Context) {
 }
 
 func (c *Client) clearRetained(ctx context.Context, topic string) bool {
+	c.clientMu.RLock()
+	pahoClient := c.client
+	c.clientMu.RUnlock()
+	if pahoClient == nil {
+		return false
+	}
 	suffix := strings.TrimPrefix(topic, c.buildTopic(""))
 	qos := byte(1)
 	if _, shared := sharedZFSPoolID(suffix); shared && c.TelemetryEnabled(suffix) {
@@ -122,7 +172,7 @@ func (c *Client) clearRetained(ctx context.Context, topic string) bool {
 		// could erase a fresh aggregate. The new session checks it again.
 		qos = 0
 	}
-	return ctx.Err() == nil && waitForCleanupToken(ctx, c.client.Publish(topic, qos, true, ""))
+	return ctx.Err() == nil && waitForCleanupToken(ctx, pahoClient.Publish(topic, qos, true, ""))
 }
 
 func waitForCleanupToken(ctx context.Context, token pahomqtt.Token) bool {
@@ -143,11 +193,12 @@ func (c *Client) shouldClearRetained(msg pahomqtt.Message) bool {
 		return false
 	}
 
-	relative, underDiscoveryPrefix := strings.CutPrefix(msg.Topic(), c.config.HADiscoveryPrefix+"/")
-	if underDiscoveryPrefix {
-		parts := strings.Split(relative, "/")
-		if len(parts) == 4 && parts[1] == c.discoveryHost() && parts[3] == "config" {
-			return c.shouldClearDiscovery(parts[0], parts[2], msg.Payload())
+	if c.hasValidDiscoveryPrefix() {
+		if relative, underDiscoveryPrefix := strings.CutPrefix(msg.Topic(), c.config.HADiscoveryPrefix+"/"); underDiscoveryPrefix {
+			parts := strings.Split(relative, "/")
+			if len(parts) == 4 && c.matchesDiscoveryHost(parts[1]) && parts[3] == "config" {
+				return c.shouldClearDiscovery(parts[0], parts[1], parts[2], msg.Payload())
+			}
 		}
 	}
 
@@ -226,7 +277,7 @@ func matchesRetainedResource(resource, id string, payload []byte) bool {
 	return json.Unmarshal(record[fields.id], &name) == nil && name != "" && sanitizeID(name) == id
 }
 
-func (c *Client) shouldClearDiscovery(entityType, id string, payload []byte) bool {
+func (c *Client) shouldClearDiscovery(entityType, host, id string, payload []byte) bool {
 	var record struct {
 		dto.HADiscoveryConfig
 		Availability []struct {
@@ -236,7 +287,7 @@ func (c *Client) shouldClearDiscovery(entityType, id string, payload []byte) boo
 	if json.Unmarshal(payload, &record) != nil || record.Device == nil {
 		return false
 	}
-	deviceID := "unraid_" + c.discoveryHost()
+	deviceID := "unraid_" + host
 	if !slices.Contains(record.Device.Identifiers, deviceID) || record.UniqueID != deviceID+"_"+id {
 		return false
 	}
@@ -251,7 +302,13 @@ func (c *Client) shouldClearDiscovery(entityType, id string, payload []byte) boo
 	if !ownsRecord {
 		return false
 	}
-	if c.config.HomeAssistantMode && !c.config.DisableCommands && entityType == "binary_sensor" &&
+	if !c.config.HomeAssistantMode {
+		return true
+	}
+	if !isValidHADiscoveryID(host) || !isValidHADiscoveryID(id) {
+		return true
+	}
+	if !c.config.DisableCommands && entityType == "binary_sensor" &&
 		record.StateTopic == c.buildTopic(TopicServices) && record.CommandTopic == "" {
 		service, hasPrefix := strings.CutPrefix(id, "service_")
 		service, hasSuffix := strings.CutSuffix(service, "_running")
