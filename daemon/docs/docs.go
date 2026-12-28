@@ -12711,6 +12711,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "status": {
+                    "description": "Status is one of \"succeeded\", \"failed\", \"skipped\", or \"cancelled\".",
                     "type": "string",
                     "example": "succeeded"
                 },

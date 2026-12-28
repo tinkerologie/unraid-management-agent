@@ -72,9 +72,10 @@ wait`
 	t.Setenv("PIDFILE", grandchildPIDFile)
 
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: publicLookup,
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
 		Runner: func(ctx context.Context, onLine func(string, bool), _ string, _ ...string) error {
 			return lib.ExecCommandStreamWithCancelHook(ctx, 4096, pluginLifecycleCancelInspect, onLine, "sh", "-c", script)
 		},
@@ -112,10 +113,11 @@ func TestPluginLifecycleTimeoutKillsUnixProcessGroup(t *testing.T) {
 	script := `sleep 30 & echo $! > "$1.tmp" && mv "$1.tmp" "$1"; echo "hanging..."; wait`
 
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver:       &f.resolver,
-		Slot:           make(chan struct{}, 1),
-		LookupIP:       publicLookup,
-		CommandTimeout: 400 * time.Millisecond,
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
+		CommandTimeout:   400 * time.Millisecond,
 		Runner: func(ctx context.Context, onLine func(string, bool), _ string, _ ...string) error {
 			return lib.ExecCommandStreamWithCancelHook(ctx, 4096, nil, onLine, "sh", "-c", script, "fixture", grandchildPIDFile)
 		},

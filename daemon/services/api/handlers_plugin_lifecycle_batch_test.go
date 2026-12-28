@@ -415,4 +415,19 @@ func TestPluginUpdateAllRESTCancelMidBatch(t *testing.T) {
 	if !slices.Equal(gotInvoked, []string{"p1.plg", "p2.plg"}) {
 		t.Fatalf("invoked = %v, want [p1.plg p2.plg] (p3 skipped on cancel)", gotInvoked)
 	}
+
+	byName := make(map[string]dto.PluginOperationItem, len(done.Results))
+	for _, r := range done.Results {
+		byName[r.Name] = r
+	}
+	if byName["p1"].Status != dto.PluginBatchItemStatusSucceeded {
+		t.Fatalf("p1 result = %+v, want succeeded", byName["p1"])
+	}
+	p2Res, ok := byName["p2"]
+	if !ok || p2Res.Status != dto.PluginBatchItemStatusCancelled || !strings.Contains(strings.ToLower(p2Res.Reason), "cancelled") {
+		t.Fatalf("p2 result = %+v (present=%v), want cancelled with reason", p2Res, ok)
+	}
+	if _, ok := byName["p3"]; ok {
+		t.Fatalf("p3 should not be in results after mid-batch cancellation: %+v", byName["p3"])
+	}
 }

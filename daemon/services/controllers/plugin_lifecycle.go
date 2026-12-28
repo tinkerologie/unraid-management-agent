@@ -3,10 +3,13 @@ package controllers
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -95,6 +98,7 @@ type PluginStreamRunner func(ctx context.Context, onLine func(line string, trunc
 type PluginLifecycleOptions struct {
 	Resolver                  *plugininventory.Resolver
 	Runner                    PluginStreamRunner
+	DownloadManifest          PluginManifestDownloader
 	LookupIP                  func(ctx context.Context, host string) ([]net.IP, error)
 	Hub                       *domain.EventBus
 	Slot                      chan struct{}
@@ -114,7 +118,10 @@ type PluginLifecycleOptions struct {
 type PluginLifecycleService struct {
 	resolver                  plugininventory.Resolver
 	runner                    PluginStreamRunner
+	downloadManifest          PluginManifestDownloader
 	lookupIP                  func(ctx context.Context, host string) ([]net.IP, error)
+	downloadDialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
+	downloadTLSConfig         *tls.Config
 	hub                       *domain.EventBus
 	slot                      chan struct{}
 	now                       func() time.Time
@@ -195,7 +202,7 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 	}
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
-	return &PluginLifecycleService{
+	svc := &PluginLifecycleService{
 		resolver:                  resolver,
 		runner:                    runner,
 		lookupIP:                  lookupIP,
@@ -214,6 +221,12 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 		ops:                       make(map[string]*dto.PluginOperation),
 		lastProgressBroadcast:     make(map[string]time.Time),
 	}
+	if opts.DownloadManifest != nil {
+		svc.downloadManifest = opts.DownloadManifest
+	} else {
+		svc.downloadManifest = svc.downloadPluginManifest
+	}
+	return svc
 }
 
 // Close cancels any running plugin operation, kills its process group cleanly,
@@ -278,11 +291,78 @@ func (s *PluginLifecycleService) InstallPlugin(ctx context.Context, rawURL strin
 		if found && installed.Link != "" {
 			handle.RecordAffectedLink(installed.Link)
 		}
-		args := []string{"install", rawURL}
+
+		dlCtx, dlCancel := context.WithTimeout(opCtx, s.commandTimeout)
+		localPath, cleanup, err := s.downloadManifest(dlCtx, rawURL, filename)
+		dlCancel()
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if err != nil {
+			switch {
+			case errors.Is(opCtx.Err(), context.Canceled):
+				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+			case errors.Is(err, context.DeadlineExceeded) || errors.Is(dlCtx.Err(), context.DeadlineExceeded):
+				handle.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("plugin manifest download timed out after %v", s.commandTimeout))
+			default:
+				handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+			}
+			return
+		}
+
+		manifest, err := plugininventory.ParseManifestFile(localPath)
+		if err != nil {
+			handle.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("invalid plugin manifest %q: %v", filename, err))
+			return
+		}
+
+		if protectedID, isProtected := protectedManifestIdentity(filename, manifest); isProtected {
+			handle.SetOutcome(
+				dto.PluginOperationStatusFailed,
+				fmt.Sprintf("%s: %q cannot be installed or overwritten through the Management Agent", ErrProtectedPlugin.Error(), protectedID),
+			)
+			return
+		}
+
+		queries := []string{filename}
+		if manifestName := strings.TrimSpace(manifest.Name); manifestName != "" && !strings.EqualFold(manifestName, filename) {
+			queries = append(queries, manifestName)
+		}
+		for _, query := range queries {
+			cur, curFound, lookupErr := s.resolver.LookupInstalled(opCtx, query)
+			if lookupErr != nil {
+				if errors.Is(opCtx.Err(), context.Canceled) {
+					handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+					return
+				}
+				handle.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("inspect installed plugins: %v", lookupErr))
+				return
+			}
+			if !curFound {
+				continue
+			}
+			if isProtectedInstalledPlugin(cur) {
+				handle.SetOutcome(
+					dto.PluginOperationStatusFailed,
+					fmt.Sprintf("%s: %q cannot be overwritten through the Management Agent", ErrProtectedPlugin.Error(), cur.Info.Name),
+				)
+				return
+			}
+			if !forced {
+				handle.SetOutcome(
+					dto.PluginOperationStatusFailed,
+					fmt.Sprintf("%s: %q is already installed (pass forced=true to reinstall)", ErrPluginAlreadyInstalled.Error(), cur.Info.Name),
+				)
+				return
+			}
+			handle.RecordAffectedLink(cur.Link)
+		}
+
+		args := []string{"install", localPath}
 		if forced {
 			args = append(args, "forced")
 		}
-		err := handle.RunCommand(opCtx, args...)
+		err = handle.RunCommand(opCtx, args...)
 		switch {
 		case err == nil:
 			handle.SetOutcome(dto.PluginOperationStatusSucceeded, "")
@@ -294,6 +374,26 @@ func (s *PluginLifecycleService) InstallPlugin(ctx context.Context, rawURL strin
 			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
 		}
 	})
+}
+
+func protectedManifestIdentity(filename string, manifest plugininventory.ManifestInfo) (string, bool) {
+	if lib.IsProtectedPluginName(filename) {
+		return filename, true
+	}
+	if name := strings.TrimSpace(manifest.Name); name != "" && lib.IsProtectedPluginName(name) {
+		return name, true
+	}
+	if rawURL := strings.TrimSpace(manifest.URL); rawURL != "" {
+		if parsed, err := url.Parse(rawURL); err == nil && parsed.Path != "" {
+			if base := path.Base(parsed.Path); base != "" && base != "." && base != "/" && lib.IsProtectedPluginName(base) {
+				return base, true
+			}
+		}
+		if base := path.Base(rawURL); base != "" && base != "." && base != "/" && lib.IsProtectedPluginName(base) {
+			return base, true
+		}
+	}
+	return "", false
 }
 
 // ListOperations returns tracked in-memory operations sorted newest-first after
@@ -380,6 +480,10 @@ func (h *operationHandle) AppendLine(line string, truncated bool) {
 
 func (h *operationHandle) AddResult(item dto.PluginOperationItem) {
 	h.svc.appendResultItem(h.id, item)
+}
+
+func (h *operationHandle) SetResults(items []dto.PluginOperationItem) {
+	h.svc.setResultItems(h.id, items)
 }
 
 func (h *operationHandle) SetOutcome(status, errMsg string) {
@@ -567,6 +671,30 @@ func (s *PluginLifecycleService) appendResultItem(id string, item dto.PluginOper
 	if op, ok := s.ops[id]; ok {
 		now := s.now()
 		op.Results = append(op.Results, item)
+		op.UpdatedAt = now
+		snap := op.Clone()
+		toBroadcast = &snap
+	}
+	s.mu.Unlock()
+
+	if toBroadcast != nil {
+		s.publishOperation(toBroadcast)
+	}
+}
+
+func (s *PluginLifecycleService) setResultItems(id string, items []dto.PluginOperationItem) {
+	var toBroadcast *dto.PluginOperation
+
+	s.mu.Lock()
+	if op, ok := s.ops[id]; ok {
+		now := s.now()
+		if items != nil {
+			cloned := make([]dto.PluginOperationItem, len(items))
+			copy(cloned, items)
+			op.Results = cloned
+		} else {
+			op.Results = nil
+		}
 		op.UpdatedAt = now
 		snap := op.Clone()
 		toBroadcast = &snap

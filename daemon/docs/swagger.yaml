@@ -4297,6 +4297,7 @@ definitions:
       reason:
         type: string
       status:
+        description: Status is one of "succeeded", "failed", "skipped", or "cancelled".
         example: succeeded
         type: string
       target_version:

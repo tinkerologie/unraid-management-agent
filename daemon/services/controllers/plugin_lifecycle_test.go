@@ -80,6 +80,19 @@ func publicLookup(_ context.Context, _ string) ([]net.IP, error) {
 	return []net.IP{net.ParseIP("93.184.216.34")}, nil
 }
 
+func newTestManifestDownloader(t *testing.T) PluginManifestDownloader {
+	t.Helper()
+	return func(_ context.Context, rawURL, filename string) (string, func(), error) {
+		dir := t.TempDir()
+		localPath := filepath.Join(dir, filename)
+		manifest := fmt.Sprintf(`<PLUGIN name=%q version="2026.01.01" pluginURL=%q/>`, trimPluginExt(filename), rawURL)
+		if err := os.WriteFile(localPath, []byte(manifest), 0o600); err != nil {
+			return "", nil, err
+		}
+		return localPath, func() { _ = os.RemoveAll(dir) }, nil
+	}
+}
+
 func waitForOperationDone(t *testing.T, svc *PluginLifecycleService, id string) dto.PluginOperation {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -116,10 +129,11 @@ func TestPluginLifecycleInstallSucceedsAndRefreshesInventory(t *testing.T) {
 	var capturedCmd string
 	var capturedArgs []string
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Hub:      hub,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: publicLookup,
+		Resolver:         &f.resolver,
+		Hub:              hub,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
 		Runner: func(_ context.Context, onLine func(string, bool), command string, args ...string) error {
 			capturedCmd = command
 			capturedArgs = append([]string(nil), args...)
@@ -148,8 +162,12 @@ func TestPluginLifecycleInstallSucceedsAndRefreshesInventory(t *testing.T) {
 	if done.CompletedAt == nil {
 		t.Fatal("CompletedAt should be set on terminal operation")
 	}
-	if capturedCmd != constants.PluginBin || !slices.Equal(capturedArgs, []string{"install", "https://example.com/sample.plg"}) {
-		t.Fatalf("invoked %q %v, want %q [install https://example.com/sample.plg]", capturedCmd, capturedArgs, constants.PluginBin)
+	if capturedCmd != constants.PluginBin || len(capturedArgs) != 2 || capturedArgs[0] != "install" ||
+		!filepath.IsAbs(capturedArgs[1]) || filepath.Base(capturedArgs[1]) != "sample.plg" {
+		t.Fatalf("invoked %q %v, want %q [install <local>/sample.plg]", capturedCmd, capturedArgs, constants.PluginBin)
+	}
+	if _, err := os.Stat(capturedArgs[1]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected downloaded temp manifest %q to be cleaned up, stat err = %v", capturedArgs[1], err)
 	}
 	if !slices.Equal(done.Output, []string{"downloading sample.plg", "installed sample.plg"}) {
 		t.Fatalf("output = %v", done.Output)
@@ -196,9 +214,10 @@ func TestPluginLifecycleInstallConflictAndForcedAndProtected(t *testing.T) {
 
 	var capturedArgs []string
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: publicLookup,
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
 		Runner: func(_ context.Context, _ func(string, bool), _ string, args ...string) error {
 			capturedArgs = append([]string(nil), args...)
 			return nil
@@ -232,8 +251,10 @@ func TestPluginLifecycleInstallConflictAndForcedAndProtected(t *testing.T) {
 	if done.Status != dto.PluginOperationStatusSucceeded {
 		t.Fatalf("status = %q, want succeeded", done.Status)
 	}
-	if !slices.Equal(capturedArgs, []string{"install", "https://example.com/existing.plg", "forced"}) {
-		t.Fatalf("args = %v, want [install https://example.com/existing.plg forced]", capturedArgs)
+	if len(capturedArgs) != 3 || capturedArgs[0] != "install" ||
+		!filepath.IsAbs(capturedArgs[1]) || filepath.Base(capturedArgs[1]) != "existing.plg" ||
+		capturedArgs[2] != "forced" {
+		t.Fatalf("args = %v, want [install <local>/existing.plg forced]", capturedArgs)
 	}
 }
 
@@ -263,8 +284,9 @@ func TestPluginLifecycleRejectsConcurrentMutationWithActiveID(t *testing.T) {
 	release := make(chan struct{})
 	var lookupCalls atomic.Int32
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Slot:     make(chan struct{}, 1),
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		DownloadManifest: newTestManifestDownloader(t),
 		LookupIP: func(ctx context.Context, host string) ([]net.IP, error) {
 			lookupCalls.Add(1)
 			return publicLookup(ctx, host)
@@ -315,9 +337,10 @@ func TestPluginLifecycleSerializesWithSharedSlotAndCancelsWhileWaiting(t *testin
 
 	var runnerCalled atomic.Bool
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Slot:     sharedSlot,
-		LookupIP: publicLookup,
+		Resolver:         &f.resolver,
+		Slot:             sharedSlot,
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
 		Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
 			runnerCalled.Store(true)
 			return nil
@@ -375,14 +398,15 @@ func TestPluginLifecycleBoundsOutputAndRetentionAndTTL(t *testing.T) {
 	}
 
 	svc := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver:       &f.resolver,
-		Slot:           make(chan struct{}, 1),
-		LookupIP:       publicLookup,
-		Now:            now,
-		MaxOutputLines: 5,
-		MaxLineBytes:   16,
-		MaxCompleted:   3,
-		CompletedTTL:   time.Hour,
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
+		Now:              now,
+		MaxOutputLines:   5,
+		MaxLineBytes:     16,
+		MaxCompleted:     3,
+		CompletedTTL:     time.Hour,
 		Runner: func(_ context.Context, onLine func(string, bool), _ string, args ...string) error {
 			if strings.HasSuffix(args[1], "noisy.plg") {
 				for i := range 8 {
@@ -510,6 +534,7 @@ func TestPluginLifecycleOutputTruncationStopsBroadcastsAndUpdatedAt(t *testing.T
 		Hub:                       hub,
 		Slot:                      make(chan struct{}, 1),
 		LookupIP:                  publicLookup,
+		DownloadManifest:          newTestManifestDownloader(t),
 		Now:                       now,
 		MaxOutputLines:            2,
 		ProgressBroadcastInterval: 100 * time.Millisecond,

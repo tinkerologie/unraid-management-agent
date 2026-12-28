@@ -400,3 +400,126 @@ func TestPluginLifecycleRemoveProtectedInvalidNotFoundAndOutcomes(t *testing.T) 
 	}
 	close(release)
 }
+
+func TestPluginLifecycleUpdateAndRemoveRecheckEligibilityUnderSlot(t *testing.T) {
+	t.Run("update refuses candidate that becomes validation_failed while waiting for slot", func(t *testing.T) {
+		f := newPluginLifecycleFixture(t)
+		f.addInstalled(t, "stale.plg", "stale", "2026.01.01", "https://example.com/stale.plg")
+		f.addCandidate(t, "stale.plg", "2026.02.01", "7.0.0")
+
+		sharedSlot := make(chan struct{}, 1)
+		sharedSlot <- struct{}{}
+
+		runnerCalled := false
+		svc := NewPluginLifecycleService(PluginLifecycleOptions{
+			Resolver: &f.resolver,
+			Slot:     sharedSlot,
+			Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+				runnerCalled = true
+				return nil
+			},
+		})
+		t.Cleanup(svc.Close)
+
+		op, err := svc.UpdatePlugin(t.Context(), "stale", false)
+		if err != nil {
+			t.Fatalf("UpdatePlugin failed: %v", err)
+		}
+
+		// Candidate fails validation while slot is held.
+		f.addInvalidMarker(t, "stale.plg", "2026.02.01", "bad digest")
+		<-sharedSlot
+
+		done := waitForOperationDone(t, svc, op.ID)
+		if done.Status != dto.PluginOperationStatusFailed {
+			t.Fatalf("status = %q, want failed", done.Status)
+		}
+		if !strings.Contains(done.Error, ErrPluginUpdateBlocked.Error()) || !strings.Contains(done.Error, "bad digest") {
+			t.Fatalf("error = %q, want ErrPluginUpdateBlocked with validation message", done.Error)
+		}
+		if runnerCalled {
+			t.Fatal("runner must not be called when candidate becomes validation_failed under slot")
+		}
+	})
+
+	t.Run("update refuses candidate that becomes update_incompatible while waiting for slot", func(t *testing.T) {
+		f := newPluginLifecycleFixture(t)
+		f.addInstalled(t, "compat.plg", "compat", "2026.01.01", "https://example.com/compat.plg")
+		f.addCandidate(t, "compat.plg", "2026.02.01", "7.0.0")
+
+		sharedSlot := make(chan struct{}, 1)
+		sharedSlot <- struct{}{}
+
+		runnerCalled := false
+		svc := NewPluginLifecycleService(PluginLifecycleOptions{
+			Resolver: &f.resolver,
+			Slot:     sharedSlot,
+			Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+				runnerCalled = true
+				return nil
+			},
+		})
+		t.Cleanup(svc.Close)
+
+		op, err := svc.UpdatePlugin(t.Context(), "compat", false)
+		if err != nil {
+			t.Fatalf("UpdatePlugin failed: %v", err)
+		}
+
+		// Candidate becomes incompatible while slot is held.
+		f.addCandidate(t, "compat.plg", "2026.02.01", "9.0.0")
+		<-sharedSlot
+
+		done := waitForOperationDone(t, svc, op.ID)
+		if done.Status != dto.PluginOperationStatusFailed {
+			t.Fatalf("status = %q, want failed", done.Status)
+		}
+		if !strings.Contains(done.Error, ErrPluginUpdateBlocked.Error()) {
+			t.Fatalf("error = %q, want ErrPluginUpdateBlocked", done.Error)
+		}
+		if runnerCalled {
+			t.Fatal("runner must not be called when candidate becomes incompatible under slot")
+		}
+	})
+
+	t.Run("remove fails cleanly when plugin is removed while waiting for slot", func(t *testing.T) {
+		f := newPluginLifecycleFixture(t)
+		f.addInstalled(t, "vanish.plg", "vanish", "2026.01.01", "https://example.com/vanish.plg")
+
+		sharedSlot := make(chan struct{}, 1)
+		sharedSlot <- struct{}{}
+
+		runnerCalled := false
+		svc := NewPluginLifecycleService(PluginLifecycleOptions{
+			Resolver: &f.resolver,
+			Slot:     sharedSlot,
+			Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+				runnerCalled = true
+				return nil
+			},
+		})
+		t.Cleanup(svc.Close)
+
+		op, err := svc.RemovePlugin(t.Context(), "vanish")
+		if err != nil {
+			t.Fatalf("RemovePlugin failed: %v", err)
+		}
+
+		// Remove runtime symlink while slot is held.
+		if err := os.Remove(filepath.Join(f.runtimeDir, "vanish.plg")); err != nil {
+			t.Fatal(err)
+		}
+		<-sharedSlot
+
+		done := waitForOperationDone(t, svc, op.ID)
+		if done.Status != dto.PluginOperationStatusFailed {
+			t.Fatalf("status = %q, want failed", done.Status)
+		}
+		if !strings.Contains(done.Error, ErrPluginNotFound.Error()) {
+			t.Fatalf("error = %q, want ErrPluginNotFound", done.Error)
+		}
+		if runnerCalled {
+			t.Fatal("runner must not be called when plugin disappeared while waiting for slot")
+		}
+	})
+}

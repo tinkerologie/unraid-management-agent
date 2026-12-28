@@ -104,6 +104,16 @@ func newTestPluginLifecycleService(t *testing.T, fix *pluginMCPFixture, runner c
 	svc := controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
 		Resolver: &fix.resolver,
 		Runner:   runner,
+		DownloadManifest: func(_ context.Context, rawURL, filename string) (string, func(), error) {
+			dir := t.TempDir()
+			localPath := filepath.Join(dir, filename)
+			name := strings.TrimSuffix(filename, filepath.Ext(filename))
+			manifest := fmt.Sprintf(`<PLUGIN name=%q version="2026.01.01" pluginURL=%q/>`, name, rawURL)
+			if err := os.WriteFile(localPath, []byte(manifest), 0o600); err != nil {
+				return "", nil, err
+			}
+			return localPath, func() { _ = os.RemoveAll(dir) }, nil
+		},
 		LookupIP: func(_ context.Context, _ string) ([]net.IP, error) {
 			return []net.IP{net.ParseIP("93.184.216.34")}, nil
 		},

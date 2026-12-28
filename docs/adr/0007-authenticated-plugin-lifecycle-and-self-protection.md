@@ -24,11 +24,19 @@ Plugin lifecycle mutations execute asynchronously behind a single in-memory oper
 serialized plugin-manager slot with native plugin update checks (`plugin check`), rejecting any overlapping
 mutation immediately with `409 Conflict` including the active `operation_id`. Install URLs are restricted to
 `https://` with a safe `.plg` path suffix, no embedded credentials, no control characters or traversal, and
-no loopback, link-local, unspecified, or multicast literal or DNS-resolved targets. Each plugin command runs
-with a 5-minute timeout in its own Unix process group so cancellation or timeout terminates child and
-grandchild processes cleanly and removes allowlisted temp files owned by that group. Output and history are
-bounded in memory (500 lines at 4096 bytes per line, 50 completed operations, 1-hour TTL), broadcast on
-`plugin_operation_update`, and followed by an automatic plugin inventory refresh on `plugin_updates_update`.
+no loopback, link-local, `0.0.0.0/8`, unspecified, or multicast literal or DNS-resolved targets. To prevent
+DNS-rebinding TOCTOU and renamed-manifest bypasses, the install worker downloads the remote `.plg` manifest
+itself over a pinned-IP SSRF-safe HTTPS transport (re-validating every redirect target and enforcing a 1 MiB
+cap into an isolated `0700` temporary directory), parses the XML manifest with literal-only entity expansion
+to verify declared identity (`name`, `pluginURL`, and live inventory) against protected-plugin and
+duplicate-install guardrails, and passes the verified local manifest path to `/usr/local/sbin/plugin install`.
+Single-plugin and batch updates similarly re-verify target existence, protection, and candidate eligibility
+after acquiring the serialization slot, and mid-batch cancellation records the interrupted plugin with
+`cancelled` item status. Each plugin command runs with a 5-minute timeout in its own Unix process group so
+cancellation or timeout terminates child and grandchild processes cleanly and removes allowlisted temp files
+owned by that group. Output and history are bounded in memory (500 lines at 4096 bytes per line, 50 completed
+operations, 1-hour TTL), broadcast on `plugin_operation_update`, and followed by an automatic plugin inventory
+refresh on `plugin_updates_update`.
 
 Mutations targeting a protected plugin (`unraid-management-agent`, `unRAIDServer`, `unRAIDServer-`, or
 `dynamix`, matched case-insensitively with or without `.plg`) are rejected with `409 Conflict` directing the

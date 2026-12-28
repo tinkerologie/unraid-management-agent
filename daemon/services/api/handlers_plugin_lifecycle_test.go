@@ -78,6 +78,20 @@ func testPublicLookup(_ context.Context, _ string) ([]net.IP, error) {
 	return []net.IP{net.ParseIP("93.184.216.34")}, nil
 }
 
+func newAPITestManifestDownloader(t *testing.T) controllers.PluginManifestDownloader {
+	t.Helper()
+	return func(_ context.Context, rawURL, filename string) (string, func(), error) {
+		dir := t.TempDir()
+		localPath := filepath.Join(dir, filename)
+		name := strings.TrimSuffix(filename, filepath.Ext(filename))
+		manifest := fmt.Sprintf(`<PLUGIN name=%q version="2026.01.01" pluginURL=%q/>`, name, rawURL)
+		if err := os.WriteFile(localPath, []byte(manifest), 0o600); err != nil {
+			return "", nil, err
+		}
+		return localPath, func() { _ = os.RemoveAll(dir) }, nil
+	}
+}
+
 func waitRESTPluginOpDone(t *testing.T, server *Server, token, id string) dto.PluginOperation {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -165,10 +179,11 @@ func TestPluginInstallRESTRequiresVerifiedBearer(t *testing.T) {
 			server := NewServer(ctx)
 			t.Cleanup(server.Stop)
 			server.SetPluginLifecycleService(controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
-				Resolver: &f.resolver,
-				Hub:      ctx.Hub,
-				Slot:     make(chan struct{}, 1),
-				LookupIP: testPublicLookup,
+				Resolver:         &f.resolver,
+				Hub:              ctx.Hub,
+				Slot:             make(chan struct{}, 1),
+				LookupIP:         testPublicLookup,
+				DownloadManifest: newAPITestManifestDownloader(t),
 				Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
 					return nil
 				},
@@ -233,9 +248,10 @@ func TestPluginInstallRESTValidationConflictsAndConcurrency(t *testing.T) {
 	server := NewServer(ctx)
 	t.Cleanup(server.Stop)
 	server.SetPluginLifecycleService(controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Hub:      ctx.Hub,
-		Slot:     make(chan struct{}, 1),
+		Resolver:         &f.resolver,
+		Hub:              ctx.Hub,
+		Slot:             make(chan struct{}, 1),
+		DownloadManifest: newAPITestManifestDownloader(t),
 		LookupIP: func(_ context.Context, host string) ([]net.IP, error) {
 			if host == "rebind.example.com" {
 				return []net.IP{net.ParseIP("127.0.0.1")}, nil
@@ -342,10 +358,11 @@ func TestPluginOperationsListGetAndCancelREST(t *testing.T) {
 	server := NewServer(ctx)
 	t.Cleanup(server.Stop)
 	server.SetPluginLifecycleService(controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Hub:      ctx.Hub,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: testPublicLookup,
+		Resolver:         &f.resolver,
+		Hub:              ctx.Hub,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         testPublicLookup,
+		DownloadManifest: newAPITestManifestDownloader(t),
 		Runner: func(runCtx context.Context, onLine func(string, bool), _ string, _ ...string) error {
 			onLine("starting install", false)
 			close(started)
@@ -461,10 +478,11 @@ func TestPluginLifecycleWebSocketBroadcastsAndCacheRefresh(t *testing.T) {
 	}
 	server := NewServer(ctx)
 	server.SetPluginLifecycleService(controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Hub:      ctx.Hub,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: testPublicLookup,
+		Resolver:         &f.resolver,
+		Hub:              ctx.Hub,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         testPublicLookup,
+		DownloadManifest: newAPITestManifestDownloader(t),
 		Runner: func(_ context.Context, onLine func(string, bool), _ string, _ ...string) error {
 			onLine("downloading plugin archive", false)
 			f.addInstalled(t, "streamed.plg", "streamed", "2026.01.01", "https://example.com/streamed.plg")

@@ -902,12 +902,18 @@ func isDisallowedPluginInstallHost(host string) bool {
 	return strings.HasSuffix(normalized, ".localhost")
 }
 
-func isDisallowedPluginInstallIP(ip net.IP) bool {
-	if ip == nil {
-		return true
+// ValidatePluginInstallIP validates that addr is permitted for remote plugin
+// manifest downloads, blocking loopback, 0.0.0.0/8, link-local unicast and
+// multicast, unspecified, multicast, zoned, and IPv4-mapped IPv6 equivalents.
+func ValidatePluginInstallIP(addr netip.Addr) error {
+	if isDisallowedPluginInstallAddr(addr) {
+		return fmt.Errorf("target IP %q is not allowed", addr.String())
 	}
-	addr, ok := netip.AddrFromSlice(ip)
-	if !ok {
+	return nil
+}
+
+func isDisallowedPluginInstallAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
 		return true
 	}
 	addr = addr.Unmap()
@@ -918,6 +924,17 @@ func isDisallowedPluginInstallIP(ip net.IP) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsUnspecified() ||
 		addr.IsMulticast()
+}
+
+func isDisallowedPluginInstallIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isDisallowedPluginInstallAddr(addr)
 }
 
 func hasTraversalSegment(p string) bool {

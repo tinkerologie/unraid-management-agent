@@ -48,7 +48,7 @@ func (s *PluginLifecycleService) UpdateAllPlugins(ctx context.Context) (PluginUp
 	}
 
 	op, err := s.startOperation(initial, func(opCtx context.Context, handle *operationHandle) {
-		s.runBatchUpdates(opCtx, handle, eligible)
+		s.runBatchUpdates(opCtx, handle)
 	})
 	if err != nil {
 		return PluginUpdateAllResult{}, err
@@ -64,10 +64,28 @@ func (s *PluginLifecycleService) UpdateAllPlugins(ctx context.Context) (PluginUp
 func (s *PluginLifecycleService) runBatchUpdates(
 	opCtx context.Context,
 	handle *operationHandle,
-	eligible []plugininventory.InstalledPlugin,
 ) {
+	// Re-inspect live inventory after acquiring pluginCheckSlot so any candidate
+	// changes (such as a concurrent check marking an update incompatible or
+	// validation_failed) are honored before invoking the native updater.
+	freshInstalled, err := s.resolver.ResolveInstalled(opCtx)
+	if err != nil {
+		if errors.Is(opCtx.Err(), context.Canceled) {
+			handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+			return
+		}
+		handle.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("inspect installed plugins: %v", err))
+		return
+	}
+	freshEligible, freshSkipped := classifyBatchUpdateTargets(freshInstalled)
+	handle.SetResults(freshSkipped)
+	if len(freshEligible) == 0 {
+		handle.SetOutcome(dto.PluginOperationStatusSucceeded, "")
+		return
+	}
+
 	failedNames := make([]string, 0)
-	for _, item := range eligible {
+	for _, item := range freshEligible {
 		if opCtx.Err() != nil {
 			handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
 			return
@@ -76,6 +94,14 @@ func (s *PluginLifecycleService) runBatchUpdates(
 		err := handle.RunCommand(opCtx, "update", item.Link)
 		if err != nil {
 			if errors.Is(opCtx.Err(), context.Canceled) {
+				handle.AddResult(dto.PluginOperationItem{
+					Name:            item.Info.Name,
+					Filename:        item.Link,
+					Status:          dto.PluginBatchItemStatusCancelled,
+					PreviousVersion: item.Info.Version,
+					TargetVersion:   item.Info.LatestVersion,
+					Reason:          "operation cancelled while update was in progress",
+				})
 				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
 				return
 			}
@@ -106,7 +132,7 @@ func (s *PluginLifecycleService) runBatchUpdates(
 	if len(failedNames) > 0 {
 		handle.SetOutcome(
 			dto.PluginOperationStatusFailed,
-			fmt.Sprintf("%d of %d plugin updates failed (%s)", len(failedNames), len(eligible), strings.Join(failedNames, ", ")),
+			fmt.Sprintf("%d of %d plugin updates failed (%s)", len(failedNames), len(freshEligible), strings.Join(failedNames, ", ")),
 		)
 		return
 	}

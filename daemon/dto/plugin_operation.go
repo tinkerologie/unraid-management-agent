@@ -23,6 +23,7 @@ const (
 	PluginBatchItemStatusSucceeded = "succeeded"
 	PluginBatchItemStatusFailed    = "failed"
 	PluginBatchItemStatusSkipped   = "skipped"
+	PluginBatchItemStatusCancelled = "cancelled"
 )
 
 // PluginInstallRequest is the request payload for POST /api/v1/plugins/install.
@@ -38,8 +39,9 @@ type PluginUpdateRequest struct {
 
 // PluginOperationItem records one plugin's outcome within a batch update_all operation.
 type PluginOperationItem struct {
-	Name            string `json:"name" example:"example"`
-	Filename        string `json:"filename,omitempty" example:"example.plg"`
+	Name     string `json:"name" example:"example"`
+	Filename string `json:"filename,omitempty" example:"example.plg"`
+	// Status is one of "succeeded", "failed", "skipped", or "cancelled".
 	Status          string `json:"status" example:"succeeded"`
 	PreviousVersion string `json:"previous_version,omitempty" example:"2026.01.01"`
 	TargetVersion   string `json:"target_version,omitempty" example:"2026.02.01"`

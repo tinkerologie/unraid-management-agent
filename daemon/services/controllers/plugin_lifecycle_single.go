@@ -38,6 +38,22 @@ func (s *PluginLifecycleService) resolveSinglePluginTarget(ctx context.Context, 
 	return installed, nil
 }
 
+func validateSinglePluginUpdateEligibility(installed plugininventory.InstalledPlugin, force bool) error {
+	if force {
+		return nil
+	}
+	switch installed.Info.UpdateStatus {
+	case pluginUpdateStatusIncompatible, pluginUpdateStatusValidationFailed:
+		detail := ""
+		if installed.Info.ValidationMessage != "" {
+			detail = fmt.Sprintf(" (%s)", installed.Info.ValidationMessage)
+		}
+		return fmt.Errorf("%w: %q has status %q%s (pass force=true to override)", ErrPluginUpdateBlocked, installed.Info.Name, installed.Info.UpdateStatus, detail)
+	default:
+		return nil
+	}
+}
+
 // UpdatePlugin resolves an installed user plugin by manifest name, runtime .plg
 // symlink filename, or symlink stem, enforces protected-plugin and update
 // compatibility/validation guardrails, and launches an asynchronous update.
@@ -47,15 +63,8 @@ func (s *PluginLifecycleService) UpdatePlugin(ctx context.Context, name string, 
 		return dto.PluginOperation{}, err
 	}
 
-	if !force {
-		switch installed.Info.UpdateStatus {
-		case pluginUpdateStatusIncompatible, pluginUpdateStatusValidationFailed:
-			detail := ""
-			if installed.Info.ValidationMessage != "" {
-				detail = fmt.Sprintf(" (%s)", installed.Info.ValidationMessage)
-			}
-			return dto.PluginOperation{}, fmt.Errorf("%w: %q has status %q%s (pass force=true to override)", ErrPluginUpdateBlocked, installed.Info.Name, installed.Info.UpdateStatus, detail)
-		}
+	if err := validateSinglePluginUpdateEligibility(installed, force); err != nil {
+		return dto.PluginOperation{}, err
 	}
 
 	initial := dto.PluginOperation{
@@ -67,7 +76,22 @@ func (s *PluginLifecycleService) UpdatePlugin(ctx context.Context, name string, 
 	}
 
 	return s.startOperation(initial, func(opCtx context.Context, handle *operationHandle) {
-		s.runSinglePluginCommand(opCtx, handle, "update", installed.Link)
+		// Re-resolve and re-validate under pluginCheckSlot so a concurrent check or
+		// removal cannot make the pre-slot eligibility check stale.
+		current, err := s.resolveSinglePluginTarget(opCtx, installed.Link)
+		if err != nil {
+			if errors.Is(opCtx.Err(), context.Canceled) {
+				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+				return
+			}
+			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+			return
+		}
+		if err := validateSinglePluginUpdateEligibility(current, force); err != nil {
+			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+			return
+		}
+		s.runSinglePluginCommand(opCtx, handle, "update", current.Link)
 	})
 }
 
@@ -88,7 +112,16 @@ func (s *PluginLifecycleService) RemovePlugin(ctx context.Context, name string) 
 	}
 
 	return s.startOperation(initial, func(opCtx context.Context, handle *operationHandle) {
-		s.runSinglePluginCommand(opCtx, handle, "remove", installed.Link)
+		current, err := s.resolveSinglePluginTarget(opCtx, installed.Link)
+		if err != nil {
+			if errors.Is(opCtx.Err(), context.Canceled) {
+				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+				return
+			}
+			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+			return
+		}
+		s.runSinglePluginCommand(opCtx, handle, "remove", current.Link)
 	})
 }
 

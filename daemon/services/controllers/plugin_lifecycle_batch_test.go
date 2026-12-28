@@ -87,9 +87,10 @@ func TestPluginLifecycleUpdateAllZeroEligibleAndConcurrency(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	svc2 := NewPluginLifecycleService(PluginLifecycleOptions{
-		Resolver: &f.resolver,
-		Slot:     make(chan struct{}, 1),
-		LookupIP: publicLookup,
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
 		Runner: func(ctx context.Context, _ func(string, bool), _ string, _ ...string) error {
 			close(started)
 			select {
@@ -409,7 +410,8 @@ func TestPluginLifecycleUpdateAllCancelMidBatchStopsRemaining(t *testing.T) {
 		t.Fatalf("executed = %v, want p3-never skipped on cancel", gotExecuted)
 	}
 
-	// Verify dynamix skipped + p1-first succeeded are recorded, and p3-never was never attempted.
+	// Verify dynamix skipped, p1-first succeeded, p2-slow recorded as cancelled,
+	// and p3-never was never attempted.
 	byName := make(map[string]dto.PluginOperationItem, len(done.Results))
 	for _, r := range done.Results {
 		byName[r.Name] = r
@@ -420,9 +422,131 @@ func TestPluginLifecycleUpdateAllCancelMidBatchStopsRemaining(t *testing.T) {
 	if byName["p1-first"].Status != dto.PluginBatchItemStatusSucceeded {
 		t.Fatalf("p1-first result = %+v, want succeeded", byName["p1-first"])
 	}
+	p2Result, ok := byName["p2-slow"]
+	if !ok {
+		t.Fatalf("expected interrupted p2-slow to be recorded in results: %+v", done.Results)
+	}
+	if p2Result.Status != dto.PluginBatchItemStatusCancelled ||
+		p2Result.Filename != "p2-slow.plg" ||
+		p2Result.PreviousVersion != "2026.01.01" ||
+		p2Result.TargetVersion != "2026.02.01" ||
+		!strings.Contains(strings.ToLower(p2Result.Reason), "cancelled") {
+		t.Fatalf("p2-slow result = %+v, want cancelled with versions and reason", p2Result)
+	}
 	if _, ok := byName["p3-never"]; ok {
 		t.Fatalf("p3-never should not have been attempted after cancel: %+v", byName["p3-never"])
 	}
+}
+
+func TestPluginLifecycleUpdateAllRechecksEligibilityUnderSlot(t *testing.T) {
+	t.Run("skips candidates that turn invalid or incompatible while waiting for slot", func(t *testing.T) {
+		f := newPluginLifecycleFixture(t)
+		f.addInstalled(t, "a-invalid.plg", "a-invalid", "2026.01.01", "https://example.com/a-invalid.plg")
+		f.addCandidate(t, "a-invalid.plg", "2026.02.01", "7.0.0")
+		f.addInstalled(t, "b-incompat.plg", "b-incompat", "2026.01.01", "https://example.com/b-incompat.plg")
+		f.addCandidate(t, "b-incompat.plg", "2026.02.01", "7.0.0")
+		f.addInstalled(t, "c-ok.plg", "c-ok", "2026.01.01", "https://example.com/c-ok.plg")
+		f.addCandidate(t, "c-ok.plg", "2026.02.01", "7.0.0")
+
+		sharedSlot := make(chan struct{}, 1)
+		sharedSlot <- struct{}{} // Hold slot as if plugin check is running.
+
+		var mu sync.Mutex
+		var invoked []string
+		svc := NewPluginLifecycleService(PluginLifecycleOptions{
+			Resolver: &f.resolver,
+			Slot:     sharedSlot,
+			Runner: func(_ context.Context, _ func(string, bool), _ string, args ...string) error {
+				mu.Lock()
+				invoked = append(invoked, args[1])
+				mu.Unlock()
+				return nil
+			},
+		})
+		t.Cleanup(svc.Close)
+
+		res, err := svc.UpdateAllPlugins(t.Context())
+		if err != nil {
+			t.Fatalf("UpdateAllPlugins failed: %v", err)
+		}
+		if !res.Started {
+			t.Fatal("expected Started=true")
+		}
+
+		// Mutate candidates while the worker is blocked waiting for sharedSlot.
+		f.addInvalidMarker(t, "a-invalid.plg", "2026.02.01", "sha256 mismatch")
+		f.addCandidate(t, "b-incompat.plg", "2026.02.01", "9.0.0")
+
+		<-sharedSlot // Release slot so worker proceeds with fresh re-inspection.
+
+		done := waitForOperationDone(t, svc, res.Operation.ID)
+		if done.Status != dto.PluginOperationStatusSucceeded {
+			t.Fatalf("status = %q, want succeeded (err=%q)", done.Status, done.Error)
+		}
+
+		mu.Lock()
+		gotInvoked := slices.Clone(invoked)
+		mu.Unlock()
+		if !slices.Equal(gotInvoked, []string{"c-ok.plg"}) {
+			t.Fatalf("invoked = %v, want only [c-ok.plg]", gotInvoked)
+		}
+
+		byName := make(map[string]dto.PluginOperationItem, len(done.Results))
+		for _, r := range done.Results {
+			byName[r.Name] = r
+		}
+		if byName["a-invalid"].Status != dto.PluginBatchItemStatusSkipped || !strings.Contains(byName["a-invalid"].Reason, "sha256 mismatch") {
+			t.Fatalf("a-invalid result = %+v, want skipped with sha256 mismatch", byName["a-invalid"])
+		}
+		if byName["b-incompat"].Status != dto.PluginBatchItemStatusSkipped || !strings.Contains(strings.ToLower(byName["b-incompat"].Reason), "incompatible") {
+			t.Fatalf("b-incompat result = %+v, want skipped with incompatible reason", byName["b-incompat"])
+		}
+		if byName["c-ok"].Status != dto.PluginBatchItemStatusSucceeded {
+			t.Fatalf("c-ok result = %+v, want succeeded", byName["c-ok"])
+		}
+	})
+
+	t.Run("completes cleanly without calling runner when all candidates become ineligible under slot", func(t *testing.T) {
+		f := newPluginLifecycleFixture(t)
+		f.addInstalled(t, "only.plg", "only", "2026.01.01", "https://example.com/only.plg")
+		f.addCandidate(t, "only.plg", "2026.02.01", "7.0.0")
+
+		sharedSlot := make(chan struct{}, 1)
+		sharedSlot <- struct{}{}
+
+		runnerCalled := false
+		svc := NewPluginLifecycleService(PluginLifecycleOptions{
+			Resolver: &f.resolver,
+			Slot:     sharedSlot,
+			Runner: func(_ context.Context, _ func(string, bool), _ string, _ ...string) error {
+				runnerCalled = true
+				return nil
+			},
+		})
+		t.Cleanup(svc.Close)
+
+		res, err := svc.UpdateAllPlugins(t.Context())
+		if err != nil {
+			t.Fatalf("UpdateAllPlugins failed: %v", err)
+		}
+		if !res.Started {
+			t.Fatal("expected Started=true")
+		}
+
+		f.addInvalidMarker(t, "only.plg", "2026.02.01", "corrupt archive")
+		<-sharedSlot
+
+		done := waitForOperationDone(t, svc, res.Operation.ID)
+		if done.Status != dto.PluginOperationStatusSucceeded {
+			t.Fatalf("status = %q, want succeeded (err=%q)", done.Status, done.Error)
+		}
+		if runnerCalled {
+			t.Fatal("runner must not be called when zero plugins remain eligible after slot acquisition")
+		}
+		if len(done.Results) != 1 || done.Results[0].Name != "only" || done.Results[0].Status != dto.PluginBatchItemStatusSkipped {
+			t.Fatalf("results = %+v, want [only skipped]", done.Results)
+		}
+	})
 }
 
 func TestPluginLifecycleUpdateAllEdgeCases(t *testing.T) {

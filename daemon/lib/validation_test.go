@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -1070,6 +1071,38 @@ func TestValidatePluginInstallHostIPs(t *testing.T) {
 			t.Fatal("DNS lookup should not be called for literal IP")
 		}
 	})
+}
+
+func TestValidatePluginInstallIP(t *testing.T) {
+	tests := []struct {
+		name    string
+		addr    netip.Addr
+		wantErr bool
+	}{
+		{name: "public IPv4", addr: netip.MustParseAddr("93.184.216.34"), wantErr: false},
+		{name: "public IPv6", addr: netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"), wantErr: false},
+		{name: "invalid zero addr", addr: netip.Addr{}, wantErr: true},
+		{name: "IPv4 loopback", addr: netip.MustParseAddr("127.0.0.1"), wantErr: true},
+		{name: "IPv6 loopback", addr: netip.MustParseAddr("::1"), wantErr: true},
+		{name: "0.0.0.0/8", addr: netip.MustParseAddr("0.1.2.3"), wantErr: true},
+		{name: "unspecified IPv4", addr: netip.MustParseAddr("0.0.0.0"), wantErr: true},
+		{name: "unspecified IPv6", addr: netip.MustParseAddr("::"), wantErr: true},
+		{name: "IPv4 link-local", addr: netip.MustParseAddr("169.254.169.254"), wantErr: true},
+		{name: "IPv6 link-local", addr: netip.MustParseAddr("fe80::1"), wantErr: true},
+		{name: "IPv6 link-local with zone", addr: netip.MustParseAddr("fe80::1%eth0"), wantErr: true},
+		{name: "IPv4 multicast", addr: netip.MustParseAddr("224.0.0.1"), wantErr: true},
+		{name: "IPv6 multicast", addr: netip.MustParseAddr("ff02::1"), wantErr: true},
+		{name: "IPv4-mapped IPv6 loopback", addr: netip.MustParseAddr("::ffff:127.0.0.1"), wantErr: true},
+		{name: "IPv4-mapped IPv6 0.0.0.0/8", addr: netip.MustParseAddr("::ffff:0.1.2.3"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidatePluginInstallIP(tt.addr); (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePluginInstallIP(%q) error = %v, wantErr %v", tt.addr, err, tt.wantErr)
+			}
+		})
+	}
 }
 
 func TestValidatePluginTargetName(t *testing.T) {
