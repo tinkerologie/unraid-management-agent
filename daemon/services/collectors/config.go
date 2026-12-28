@@ -24,11 +24,19 @@ type ConfigCollector struct {
 	// bootConfigDir overrides the Unraid boot config directory. Empty means
 	// the production default (/boot/config); tests point it at a fixture dir.
 	bootConfigDir string
+	// chmodFn overrides (*os.File).Chmod in tests to simulate FAT32 errors.
+	chmodFn func(*os.File, os.FileMode) error
 }
 
 // NewConfigCollector creates a new config collector
 func NewConfigCollector() *ConfigCollector {
 	return &ConfigCollector{}
+}
+
+// NewConfigCollectorWithDir creates a config collector rooted at dir instead of
+// the production /boot/config directory. An empty dir falls back to /boot/config.
+func NewConfigCollectorWithDir(dir string) *ConfigCollector {
+	return &ConfigCollector{bootConfigDir: dir}
 }
 
 // bootConfigPath resolves a file under the boot config directory, honouring an
@@ -243,6 +251,8 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 		Timestamp: time.Now(),
 	}
 
+	var sysModel, legacyModel string
+
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -263,8 +273,10 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 			settings.ServerName = value
 		case "COMMENT":
 			settings.Description = value
+		case "SYS_MODEL":
+			sysModel = value
 		case "MODEL":
-			settings.Model = value
+			legacyModel = value
 		case "TIMEZONE":
 			settings.Timezone = value
 		case "DATE_FORMAT":
@@ -278,6 +290,12 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("error reading system config: %w", err)
+	}
+
+	if sysModel != "" {
+		settings.Model = sysModel
+	} else {
+		settings.Model = legacyModel
 	}
 
 	return settings, nil
@@ -499,67 +517,44 @@ func (c *ConfigCollector) UpdateShareConfig(config *dto.ShareConfig) error {
 	return nil
 }
 
-// UpdateSystemSettings writes system settings to /boot/config/ident.cfg
+// UpdateSystemSettings patches system settings in /boot/config/ident.cfg while
+// preserving comments, blank lines, unknown keys, key order, and line endings.
 func (c *ConfigCollector) UpdateSystemSettings(settings *dto.SystemSettings) error {
-	configPath := "/boot/config/ident.cfg"
-	logger.Info("Config: Writing system settings to %s", configPath)
-
-	// Create backup
-	backupPath := configPath + ".bak"
-	if _, err := os.Stat(configPath); err == nil {
-		if err := os.Rename(configPath, backupPath); err != nil {
-			logger.Error("Config: Failed to create backup: %v", err)
-		}
+	if settings == nil {
+		return fmt.Errorf("%w: system settings cannot be nil", ErrInvalidBootConfigValue)
 	}
 
-	file, err := os.Create(configPath)
-	if err != nil {
-		return fmt.Errorf("failed to create system config: %w", err)
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			logger.Debug("Error closing system config file: %v", err)
-		}
-	}()
-
-	// Write configuration
+	var updates []bootConfigUpdate
 	if settings.ServerName != "" {
-		if _, err := fmt.Fprintf(file, "NAME=\"%s\"\n", settings.ServerName); err != nil {
-			return fmt.Errorf("failed to write NAME: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "NAME", value: settings.ServerName})
 	}
 	if settings.Description != "" {
-		if _, err := fmt.Fprintf(file, "COMMENT=\"%s\"\n", settings.Description); err != nil {
-			return fmt.Errorf("failed to write COMMENT: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "COMMENT", value: settings.Description})
 	}
 	if settings.Model != "" {
-		if _, err := fmt.Fprintf(file, "MODEL=\"%s\"\n", settings.Model); err != nil {
-			return fmt.Errorf("failed to write MODEL: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "SYS_MODEL", value: settings.Model, fallbackKey: "MODEL"})
 	}
 	if settings.Timezone != "" {
-		if _, err := fmt.Fprintf(file, "TIMEZONE=\"%s\"\n", settings.Timezone); err != nil {
-			return fmt.Errorf("failed to write TIMEZONE: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "TIMEZONE", value: settings.Timezone})
 	}
 	if settings.DateFormat != "" {
-		if _, err := fmt.Fprintf(file, "DATE_FORMAT=\"%s\"\n", settings.DateFormat); err != nil {
-			return fmt.Errorf("failed to write DATE_FORMAT: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "DATE_FORMAT", value: settings.DateFormat})
 	}
 	if settings.TimeFormat != "" {
-		if _, err := fmt.Fprintf(file, "TIME_FORMAT=\"%s\"\n", settings.TimeFormat); err != nil {
-			return fmt.Errorf("failed to write TIME_FORMAT: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "TIME_FORMAT", value: settings.TimeFormat})
 	}
 	if settings.SecurityMode != "" {
-		if _, err := fmt.Fprintf(file, "SECURITY=\"%s\"\n", settings.SecurityMode); err != nil {
-			return fmt.Errorf("failed to write SECURITY: %w", err)
-		}
+		updates = append(updates, bootConfigUpdate{key: "SECURITY", value: settings.SecurityMode})
 	}
 
-	logger.Info("Config: System settings written successfully")
+	configPath := c.bootConfigPath("ident.cfg")
+	logger.Info("Config: Patching system settings in %s", configPath)
+
+	if err := c.patchBootConfigFile(configPath, updates, bootConfigPatchOptions{allowCreate: false}); err != nil {
+		return err
+	}
+
+	logger.Info("Config: System settings updated successfully")
 	return nil
 }
 

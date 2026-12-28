@@ -1312,8 +1312,7 @@ func (s *Server) handleShareConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	configCollector := collectors.NewConfigCollector()
-	config, err := configCollector.GetShareConfig(shareName)
+	config, err := s.getConfigCollector().GetShareConfig(shareName)
 
 	if err != nil {
 		logger.Error("API: Failed to get share config: %v", err)
@@ -1343,8 +1342,7 @@ func (s *Server) handleNetworkConfig(w http.ResponseWriter, r *http.Request) {
 	interfaceName := vars["interface"]
 	logger.Debug("API: Getting network config for %s", interfaceName)
 
-	configCollector := collectors.NewConfigCollector()
-	config, err := configCollector.GetNetworkConfig(interfaceName)
+	config, err := s.getConfigCollector().GetNetworkConfig(interfaceName)
 
 	if err != nil {
 		logger.Error("API: Failed to get network config: %v", err)
@@ -1371,8 +1369,7 @@ func (s *Server) handleNetworkConfig(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSystemSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting system settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetSystemSettings()
+	settings, err := s.getConfigCollector().GetSystemSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get system settings: %v", err)
@@ -1399,8 +1396,7 @@ func (s *Server) handleSystemSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleDockerSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting Docker settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDockerSettings()
+	settings, err := s.getConfigCollector().GetDockerSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get Docker settings: %v", err)
@@ -1427,8 +1423,7 @@ func (s *Server) handleDockerSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleVMSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting VM settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetVMSettings()
+	settings, err := s.getConfigCollector().GetVMSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get VM settings: %v", err)
@@ -1455,8 +1450,7 @@ func (s *Server) handleVMSettings(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 	logger.Debug("API: Getting disk settings")
 
-	configCollector := collectors.NewConfigCollector()
-	settings, err := configCollector.GetDiskSettings()
+	settings, err := s.getConfigCollector().GetDiskSettings()
 
 	if err != nil {
 		logger.Error("API: Failed to get disk settings: %v", err)
@@ -1556,8 +1550,16 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	configCollector := collectors.NewConfigCollector()
-	if err := configCollector.UpdateSystemSettings(&settings); err != nil {
+	if err := s.getConfigCollector().UpdateSystemSettings(&settings); err != nil {
+		if errors.Is(err, collectors.ErrInvalidBootConfigValue) {
+			logger.Warning("API: Invalid system settings value: %v", err)
+			respondJSON(w, http.StatusBadRequest, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Invalid system settings: %v", err),
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		logger.Error("API: Failed to update system settings: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{
 			Success:   false,
