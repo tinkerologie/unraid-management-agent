@@ -80,6 +80,31 @@ func unraidCompatibilityContracts() []contractCapture {
 		Name: "sample.plugin", Version: "2026.11.01", LatestVersion: "2026.11.02",
 		Enabled: true, UpdateAvailable: true, UpdateStatus: "update_available",
 	}}, TotalCount: 1, UpdatesAvailable: 1, Timestamp: contractTime}
+	pluginOpCompleted := contractTime.Add(5 * time.Second)
+	pluginOp := &dto.PluginOperation{
+		ID:     "plgop_0123456789abcdef",
+		Action: dto.PluginOperationActionUpdateAll,
+		Status: dto.PluginOperationStatusSucceeded,
+		Output: []string{"plugin: updating: sample.plugin.plg"},
+		Results: []dto.PluginOperationItem{
+			{
+				Name:            "sample.plugin",
+				Filename:        "sample.plugin.plg",
+				Status:          dto.PluginBatchItemStatusSucceeded,
+				PreviousVersion: "2026.11.01",
+				TargetVersion:   "2026.11.02",
+			},
+			{
+				Name:     "unraid-management-agent",
+				Filename: "unraid-management-agent.plg",
+				Status:   dto.PluginBatchItemStatusSkipped,
+				Reason:   "protected plugin; update via Unraid's native Plugin Manager",
+			},
+		},
+		StartedAt:   contractTime,
+		UpdatedAt:   pluginOpCompleted,
+		CompletedAt: &pluginOpCompleted,
+	}
 	progress := &dto.MoverStatus{Active: true, StatusSource: "native", Timestamp: contractTime,
 		ProgressTotalBytes: new(uint64(20000000)), ProgressRemainingBytes: new(uint64(5000000)),
 		ProgressMovedBytes: new(uint64(15000000)), ProgressPercent: new(float64(75)),
@@ -102,6 +127,10 @@ func unraidCompatibilityContracts() []contractCapture {
 			func(s *Server) { s.pluginUpdatesCache.Store(plugins) }, "list")),
 		syntheticContract(eventContract("plugin-updates-event", "plugin_updates_update", "*dto.PluginList", "Installable update event",
 			constants.TopicPluginUpdatesUpdate, plugins, "list")),
+		normalizeTimestamp(restContract("plugin-operations-empty", "/plugins/operations", "dto.PluginOperationList", "No tracked plugin lifecycle operations", 200, nil, "list", "zero")),
+		normalizeTimestamp(restContract("plugin-operation-missing", "/plugins/operations/missing", "dto.PluginOperationErrorResponse", "Unknown or expired plugin lifecycle operation", 404, nil, "object")),
+		syntheticContract(eventContract("plugin-operation-event", "plugin_operation_update", "*dto.PluginOperation", "Completed batch plugin update operation event",
+			constants.TopicPluginOperationUpdate, pluginOp, "object", "list")),
 		normalizeTimestamp(restContract("mover-empty", "/mover", "dto.MoverStatus", "No cached Mover observation", 200, nil, "null")),
 		syntheticContract(eventContract("mover-event", "mover_update", "*dto.MoverStatus", "Native progress event", constants.TopicMoverUpdate, progress, "object")),
 	}

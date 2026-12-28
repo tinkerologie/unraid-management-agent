@@ -66,16 +66,11 @@ func TestToolPolicyHiddenHidesFromListAndCall(t *testing.T) {
 	}
 }
 
-// TestPluginUpdateToolsRemoved guards #244: the agent must not install or
-// update other plugins. The update tools stay unregistered even when a stored
-// policy still allows them, while the read-only update checks remain.
-func TestPluginUpdateToolsRemoved(t *testing.T) {
-	removed := []string{"update_plugin", "update_all_plugins"}
-	policies := map[string]domain.ToolPolicyValue{}
-	for _, name := range removed {
-		policies[name] = domain.PolicyAllow
-	}
-	server, _, store := setupPolicyServer(t, policies, false)
+// TestPluginLifecycleToolsRegistered verifies #410/#414: all 7 plugin lifecycle
+// tools plus the 2 update-check tools are registered in ListTools and the
+// ToolPolicyStore catalog with exact readOnly, destructive, and category metadata.
+func TestPluginLifecycleToolsRegistered(t *testing.T) {
+	server, _, store := setupPolicyServer(t, nil, false)
 	cs, cleanup := connectClientToServer(t, server)
 	defer cleanup()
 
@@ -84,32 +79,65 @@ func TestPluginUpdateToolsRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	listed := make(map[string]bool, len(toolsRes.Tools))
+	listed := make(map[string]*mcp.Tool, len(toolsRes.Tools))
 	for _, tool := range toolsRes.Tools {
-		listed[tool.Name] = true
+		listed[tool.Name] = tool
 	}
-	for _, name := range []string{"check_plugin_updates", "refresh_plugin_updates"} {
-		if !listed[name] {
-			t.Errorf("expected tool %q to be registered", name)
+
+	catalog := make(map[string]struct {
+		category    string
+		readOnly    bool
+		destructive bool
+	})
+	for _, item := range store.GetCatalog(false) {
+		catalog[item.Name] = struct {
+			category    string
+			readOnly    bool
+			destructive bool
+		}{
+			category:    item.Category,
+			readOnly:    item.ReadOnly,
+			destructive: item.Destructive,
 		}
 	}
 
-	catalog := make(map[string]bool)
-	for _, item := range store.GetCatalog(false) {
-		catalog[item.Name] = true
+	expected := []struct {
+		name        string
+		readOnly    bool
+		destructive bool
+	}{
+		{"check_plugin_updates", true, false},
+		{"refresh_plugin_updates", false, false},
+		{"list_plugin_operations", true, false},
+		{"get_plugin_operation", true, false},
+		{"install_plugin", false, true},
+		{"update_plugin", false, true},
+		{"update_all_plugins", false, true},
+		{"remove_plugin", false, true},
+		{"cancel_plugin_operation", false, false},
 	}
-	for _, name := range removed {
-		if listed[name] {
-			t.Errorf("expected tool %q to be removed from ListTools", name)
+
+	for _, want := range expected {
+		tool, ok := listed[want.name]
+		if !ok {
+			t.Errorf("expected tool %q to be registered in ListTools", want.name)
+			continue
 		}
-		if catalog[name] {
-			t.Errorf("expected tool %q to be absent from the policy catalog", name)
+		gotReadOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
+		gotDestructive := tool.Annotations != nil && tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
+		if gotReadOnly != want.readOnly || gotDestructive != want.destructive {
+			t.Errorf("tool %q annotations readOnly=%v destructive=%v, want readOnly=%v destructive=%v",
+				want.name, gotReadOnly, gotDestructive, want.readOnly, want.destructive)
 		}
-		if _, err := cs.CallTool(ctx, &mcp.CallToolParams{
-			Name:      name,
-			Arguments: map[string]any{"plugin_name": "example", "confirm": true},
-		}); err == nil {
-			t.Errorf("expected CallTool for removed tool %q to fail", name)
+
+		item, inCatalog := catalog[want.name]
+		if !inCatalog {
+			t.Errorf("expected tool %q to be registered in ToolPolicyStore catalog", want.name)
+			continue
+		}
+		if item.category != "plugin" || item.readOnly != want.readOnly || item.destructive != want.destructive {
+			t.Errorf("catalog %q = %+v, want category=plugin readOnly=%v destructive=%v",
+				want.name, item, want.readOnly, want.destructive)
 		}
 	}
 }

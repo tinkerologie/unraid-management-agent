@@ -3779,6 +3779,69 @@ for the next scheduled `plugin_update` collector run.
 curl -X POST http://192.168.20.21:8043/api/v1/plugins/updates/refresh
 ```
 
+### Plugin Lifecycle Operations (Async)
+
+> **Authentication & Self-Protection (ADR 0007):** All plugin lifecycle mutation endpoints below require a verified `Authorization: Bearer <token>` header (`401 Unauthorized` with `WWW-Authenticate` even when `ALLOW_UNAUTHENTICATED_WRITES=true`) and return `403 Forbidden` in read-only mode. Mutations serialize against a single plugin-manager slot shared with native update checks (`409 Conflict` with active `operation_id` if another mutation is running) and refuse protected plugins (`unraid-management-agent`, `unRAIDServer`, `unRAIDServer-`, `dynamix`) with `409 Conflict` directing the operator to Unraid's native Plugin Manager. Progress and completion events broadcast over WebSocket on `plugin_operation_update`, followed by an automatic plugin inventory refresh on `plugin_updates_update`.
+
+#### POST /plugins/install
+
+Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path traversal, and loopback/link-local/unspecified/multicast literal or DNS-resolved hosts) and start an asynchronous plugin installation. Returns `409 Conflict` if the plugin is already installed unless `"forced": true` is provided.
+
+**Request Body**:
+
+```json
+{
+  "url": "https://raw.githubusercontent.com/org/repo/main/example.plg",
+  "forced": false
+}
+```
+
+**Response (`202 Accepted`, `Location: /api/v1/plugins/operations/{id}`)**:
+
+```json
+{
+  "success": true,
+  "operation_id": "plgop_0123456789abcdef",
+  "message": "Plugin install started",
+  "operation": {
+    "id": "plgop_0123456789abcdef",
+    "action": "install",
+    "target": "example",
+    "filename": "example.plg",
+    "url": "https://raw.githubusercontent.com/org/repo/main/example.plg",
+    "status": "running",
+    "output": [],
+    "started_at": "2026-12-28T12:00:00Z",
+    "updated_at": "2026-12-28T12:00:00Z"
+  },
+  "timestamp": "2026-12-28T12:00:00Z"
+}
+```
+
+#### POST /plugins/{name}/update
+
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous update (`202 Accepted` + `Location`). Refuses plugins with `update_incompatible` or `validation_failed` status (`409 Conflict`, code `plugin_update_blocked`) unless optional JSON body `{"force": true}` is supplied.
+
+#### POST /plugins/update-all
+
+Inspect installed plugins and sequentially update all non-protected plugins with `update_available` status in one tracked async operation (`202 Accepted` + `Location`), automatically skipping protected, incompatible, and validation-failed plugins with recorded reasons in `results`. When zero plugins are eligible, returns `200 OK` with a `PluginUpdateAllResponse` summary without starting a background operation.
+
+#### DELETE /plugins/{name}
+
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous removal (`202 Accepted` + `Location`). Returns `404 Not Found` if not installed and `409 Conflict` for protected plugins.
+
+#### GET /plugins/operations
+
+List active and recently completed in-memory plugin lifecycle operations, sorted newest-first (bounded to 50 completed operations with a 1-hour TTL; accessible in read-only mode).
+
+#### GET /plugins/operations/{id}
+
+Return status, timestamps, bounded output lines (max 500 lines at 4096 bytes per line), and any batch `results` for one tracked plugin operation (`404 Not Found` if unknown or expired; accessible in read-only mode).
+
+#### POST /plugins/operations/{id}/cancel
+
+Cancel a running plugin lifecycle operation and terminate its child Unix process group cleanly (`200 OK` on cancellation request, `404 Not Found` if unknown, `409 Conflict` if not running).
+
 ---
 
 ### GET /updates

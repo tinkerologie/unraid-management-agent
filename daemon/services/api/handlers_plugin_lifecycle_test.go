@@ -269,7 +269,7 @@ func TestPluginInstallRESTValidationConflictsAndConcurrency(t *testing.T) {
 	for _, bad := range []string{
 		`{not-json`,
 		`{"url":"http://example.com/foo.plg"}`,
-		`{"url":"https://user:pass@example.com/foo.plg"}`,
+		`{"url":"https://user:pass@example.com/foo.plg"}`, // pragma: allowlist secret
 		`{"url":"https://127.0.0.1/foo.plg"}`,
 		`{"url":"https://169.254.169.254/foo.plg"}`,
 		`{"url":"https://rebind.example.com/foo.plg"}`,

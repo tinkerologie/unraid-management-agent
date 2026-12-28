@@ -968,7 +968,7 @@ func TestValidatePluginInstallURL(t *testing.T) {
 		{name: "non-plg extension", rawURL: "https://example.com/my-plugin.sh", wantErr: true},
 		{name: "empty basename before .plg", rawURL: "https://example.com/.plg", wantErr: true},
 		{name: "leading hyphen filename", rawURL: "https://example.com/-evil.plg", wantErr: true},
-		{name: "embedded user credentials", rawURL: "https://user:pass@example.com/my-plugin.plg", wantErr: true},
+		{name: "embedded user credentials", rawURL: "https://user:pass@example.com/my-plugin.plg", wantErr: true}, // pragma: allowlist secret
 		{name: "embedded username only", rawURL: "https://user@example.com/my-plugin.plg", wantErr: true},
 		{name: "embedded whitespace", rawURL: "https://example.com/my plugin.plg", wantErr: true},
 		{name: "embedded newline control char", rawURL: "https://example.com/my-plugin.plg\n", wantErr: true},
