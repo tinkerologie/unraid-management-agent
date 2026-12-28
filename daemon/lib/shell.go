@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"time"
 )
@@ -163,6 +165,114 @@ func ExecCommandOutputWithCancelHook(ctx context.Context, inspect func(pgid int)
 		return string(output), fmt.Errorf("command failed: %w", err)
 	}
 	return string(output), nil
+}
+
+// ExecCommandStreamWithCancelHook executes a command directly without shell
+// expansion, streaming combined stdout and stderr line by line to onLine.
+// Each emitted line is bounded to maxLineBytes (defaulting to 4096 when <= 0),
+// draining any excess bytes without failing or growing memory unboundedly and
+// reporting truncated=true for that line. When ctx is cancelled, it freezes
+// the child process group, calls inspect(pgid), kills the group with SIGKILL,
+// and runs the cleanup callback returned by inspect once the command exits.
+func ExecCommandStreamWithCancelHook(
+	ctx context.Context,
+	maxLineBytes int,
+	inspect func(pgid int) func(),
+	onLine func(line string, truncated bool),
+	command string,
+	args ...string,
+) error {
+	if maxLineBytes <= 0 {
+		maxLineBytes = 4096
+	}
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("failed to create output pipe: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	var cleanup func()
+	cancelProcessGroupWithHook(cmd, func(pgid int) {
+		if inspect != nil {
+			cleanup = inspect(pgid)
+		}
+	})
+	cmd.WaitDelay = time.Second
+
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		return fmt.Errorf("failed to start command: %w", err)
+	}
+	// Close the parent's copy of the write end so pr observes EOF once the
+	// child process group finishes.
+	_ = pw.Close()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		streamBoundedLines(pr, maxLineBytes, onLine)
+	}()
+
+	waitErr := cmd.Wait()
+	// Wait for buffered pipe output to drain; if cancellation left an orphan
+	// outside the process group holding the pipe, close pr after WaitDelay.
+	select {
+	case <-readDone:
+	case <-time.After(time.Second):
+		_ = pr.Close()
+		<-readDone
+	}
+	_ = pr.Close()
+
+	// cmd.Wait returns only after cmd.Cancel has finished, so cleanup is visible here.
+	if cleanup != nil {
+		cleanup()
+	}
+	if ctxErr := ctx.Err(); waitErr != nil && ctxErr != nil {
+		return fmt.Errorf("command failed: %w", ctxErr)
+	}
+	if waitErr != nil {
+		return fmt.Errorf("command failed: %w", waitErr)
+	}
+	return nil
+}
+
+func streamBoundedLines(r io.Reader, maxLineBytes int, onLine func(line string, truncated bool)) {
+	reader := bufio.NewReaderSize(r, 4096)
+	buf := make([]byte, 0, min(maxLineBytes, 4096))
+	truncated := false
+	for {
+		frag, isPrefix, err := reader.ReadLine()
+		if len(frag) > 0 {
+			remaining := maxLineBytes - len(buf)
+			if remaining > 0 {
+				if len(frag) <= remaining {
+					buf = append(buf, frag...)
+				} else {
+					buf = append(buf, frag[:remaining]...)
+					truncated = true
+				}
+			} else {
+				truncated = true
+			}
+		}
+		if isPrefix && err == nil {
+			continue
+		}
+		if err == nil || len(buf) > 0 || truncated {
+			if onLine != nil {
+				onLine(string(buf), truncated)
+			}
+			buf = buf[:0]
+			truncated = false
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // ExecCommandWithEnvAndDir executes a command directly without shell expansion

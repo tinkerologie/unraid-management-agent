@@ -62,6 +62,9 @@ var (
 	TopicDockerNetworksUpdate = domain.NewTopic[*dto.DockerNetworkList]("docker_networks_update")
 	// TopicPluginUpdatesUpdate is published by the plugin_update collector with *dto.PluginList.
 	TopicPluginUpdatesUpdate = domain.NewTopic[*dto.PluginList]("plugin_updates_update")
+	// TopicPluginOperationUpdate is published by PluginLifecycleService with *dto.PluginOperation
+	// on operation start, throttled output progress, batch step updates, and terminal completion.
+	TopicPluginOperationUpdate = domain.NewTopic[*dto.PluginOperation]("plugin_operation_update")
 	// TopicOSUpdateUpdate is published by the os_update collector with *dto.OSUpdateStatus.
 	TopicOSUpdateUpdate = domain.NewTopic[*dto.OSUpdateStatus]("os_update_update")
 	// TopicMoverUpdate is published by the mover collector with *dto.MoverStatus.

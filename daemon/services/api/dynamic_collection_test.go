@@ -722,6 +722,8 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/settings/services":           true,
 	"/api/v1/settings/network-services":   true,
 	"/api/v1/plugins":                     true,
+	"/api/v1/plugins/operations":          true,
+	"/api/v1/plugins/operations/{id}":     true,
 	"/api/v1/user-scripts":                true,
 	"/api/v1/logs":                        true,
 	"/api/v1/logs/{filename}":             true,

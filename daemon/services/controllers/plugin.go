@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -29,10 +30,23 @@ var (
 	pluginCheckExec     = runPluginCheck
 	pluginCheckSlot     = make(chan struct{}, 1)
 	pluginCheckFilename = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*\.plg$`)
-	// pluginCheckCooldowns records each target's last clean check. It is shared
-	// by all controllers and only accessed while holding pluginCheckSlot.
-	pluginCheckCooldowns = map[string]pluginCooldown{}
+	// pluginCheckCooldowns records each target's last clean check. Guarded by
+	// pluginCheckCooldownsMu so mutations running with an injected test slot
+	// can safely clear cooldowns without racing package-level checks.
+	pluginCheckCooldownsMu sync.Mutex
+	pluginCheckCooldowns   = map[string]pluginCooldown{}
 )
+
+// ClearPluginCheckCooldown removes a cached update-check cooldown entry for the
+// given runtime .plg link so subsequent scheduled checks re-evaluate it cleanly.
+func ClearPluginCheckCooldown(link string) {
+	if link == "" {
+		return
+	}
+	pluginCheckCooldownsMu.Lock()
+	delete(pluginCheckCooldowns, link)
+	pluginCheckCooldownsMu.Unlock()
+}
 
 type pluginCooldown struct {
 	version   string
@@ -141,7 +155,9 @@ func refreshPluginTargets(ctx context.Context, targets []plugininventory.CheckTa
 			}
 			continue
 		}
+		pluginCheckCooldownsMu.Lock()
 		pluginCheckCooldowns[target.Link] = pluginCooldown{version: target.Version, checkedAt: now()}
+		pluginCheckCooldownsMu.Unlock()
 		checked = true
 	}
 	if checked {
@@ -159,6 +175,8 @@ func coolingDown(target plugininventory.CheckTarget, now time.Time) bool {
 	if !target.Pending() {
 		return false
 	}
+	pluginCheckCooldownsMu.Lock()
 	last, ok := pluginCheckCooldowns[target.Link]
+	pluginCheckCooldownsMu.Unlock()
 	return ok && last.version == target.Version && now.Sub(last.checkedAt) < pluginCheckCooldown
 }

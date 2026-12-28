@@ -133,3 +133,11 @@ _Avoid_: Home Assistant repair issue.
 **Watchdog**:
 The optional server supervision facility that checks services and can perform configured recovery actions.
 _Avoid_: Alert rule, collector.
+
+**Plugin operation**:
+An asynchronous Unraid `.plg` plugin install, update, batch update, or removal tracked in memory with a unique identifier, bounded output, live WebSocket updates, and process-group cancellation.
+_Avoid_: Plugin update check, Community Applications install attempt.
+
+**Protected plugin**:
+A core Unraid plugin (`unRAIDServer`, `unRAIDServer-`, `dynamix`) or the Management Agent itself (`unraid-management-agent`) that the Management Agent refuses to install over, update, or remove, directing the operator to Unraid's native Plugin Manager instead.
+_Avoid_: Built-in plugin when referring to lifecycle mutation guardrails.
