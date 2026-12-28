@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Patch Unraid boot config files (`/boot/config/ident.cfg` via `POST /api/v1/settings/system` and `/boot/config/shares/{name}.cfg` via `POST /api/v1/shares/{name}/config`) safely in place instead of overwriting them from scratch: unrelated keys, comments, blank lines, key order, and line endings (`\r\n` vs `\n`) are preserved, omitted/empty fields remain untouched, `{}` is a clean no-op, writes are per-path serialized and atomic (same-directory temp file + sync + rename with FAT32-safe mode handling and a best-effort `.bak` copy that never moves the live file), `SYS_MODEL` read/write alignment falls back cleanly to legacy `MODEL`, `shareExportNFS` now has read/write symmetry, and disallowed INI characters (`\r`, `\n`, `\x00`, control characters, `"`, `\`, and empty or comma-delimited disk entries) are rejected with `400 Bad Request` before touching disk (#407, #408, #409).
 - Report CPU temperature on AMD systems: `k10temp` sensors labelled `Tctl`, `Tdie` and `TccdN` are now classified as CPU, so `cpu_temp_celsius` and the `unraid_cpu_temperature_celsius` Prometheus metric no longer read 0 on Ryzen/EPYC hosts. When `Tdie` is present, the offset `Tctl` reading is not used for the CPU temperature (#402).
 
 ## [2026.12.03] - 2026-12-18
