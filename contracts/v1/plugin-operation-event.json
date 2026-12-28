@@ -1,0 +1,30 @@
+{
+  "event": "plugin_operation_update",
+  "timestamp": "2026-01-01T00:00:00Z",
+  "data": {
+    "id": "plgop_0123456789abcdef",
+    "action": "update_all",
+    "status": "succeeded",
+    "output": [
+      "plugin: updating: sample.plugin.plg"
+    ],
+    "results": [
+      {
+        "name": "sample.plugin",
+        "filename": "sample.plugin.plg",
+        "status": "succeeded",
+        "previous_version": "2026.11.01",
+        "target_version": "2026.11.02"
+      },
+      {
+        "name": "unraid-management-agent",
+        "filename": "unraid-management-agent.plg",
+        "status": "skipped",
+        "reason": "protected plugin; update via Unraid's native Plugin Manager"
+      }
+    ],
+    "started_at": "2026-01-01T00:00:00Z",
+    "updated_at": "2026-01-01T00:00:05Z",
+    "completed_at": "2026-01-01T00:00:05Z"
+  }
+}

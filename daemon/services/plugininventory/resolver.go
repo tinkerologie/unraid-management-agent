@@ -45,18 +45,48 @@ func NewResolver() Resolver {
 	}
 }
 
+// InstalledPlugin pairs a resolved user plugin's metadata with its runtime
+// symlink filename (under /var/log/plugins) and target manifest basename.
+type InstalledPlugin struct {
+	Info   dto.PluginInfo
+	Link   string
+	Target string
+}
+
 // Resolve reads the installed inventory and each plugin's current update status.
 func (r Resolver) Resolve(ctx context.Context) (*dto.PluginList, error) {
+	now := r.now()
+	installed, err := r.ResolveInstalled(ctx)
+	if err != nil {
+		return nil, err
+	}
+	list := &dto.PluginList{
+		Plugins:   make([]dto.PluginInfo, 0, len(installed)),
+		Timestamp: now,
+	}
+	for _, item := range installed {
+		if item.Info.UpdateAvailable {
+			list.UpdatesAvailable++
+		}
+		list.Plugins = append(list.Plugins, item.Info)
+	}
+	list.TotalCount = len(list.Plugins)
+	return list, nil
+}
+
+// ResolveInstalled reads installed user plugins along with their runtime symlink
+// filenames and resolved update status, sorted by manifest name.
+func (r Resolver) ResolveInstalled(ctx context.Context) ([]InstalledPlugin, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	now := r.Now()
-	list := &dto.PluginList{Plugins: []dto.PluginInfo{}, Timestamp: now}
+	now := r.now()
 	installed, err := r.installed(ctx)
 	if err != nil {
 		return nil, err
 	}
 	osVersion := r.osVersion()
+	results := make([]InstalledPlugin, 0, len(installed))
 	for _, item := range installed {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -67,17 +97,89 @@ func (r Resolver) Resolve(ctx context.Context) (*dto.PluginList, error) {
 		}
 		r.resolveUpdate(&plugin, item.target, osVersion, now)
 		plugin.UpdateAvailable = plugin.UpdateStatus == updateAvailable
-		if plugin.UpdateAvailable {
-			list.UpdatesAvailable++
-		}
-		list.Plugins = append(list.Plugins, plugin)
+		results = append(results, InstalledPlugin{
+			Info:   plugin,
+			Link:   item.link,
+			Target: item.target,
+		})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	slices.SortFunc(list.Plugins, func(a, b dto.PluginInfo) int { return cmp.Compare(a.Name, b.Name) })
-	list.TotalCount = len(list.Plugins)
-	return list, nil
+	slices.SortFunc(results, func(a, b InstalledPlugin) int { return cmp.Compare(a.Info.Name, b.Info.Name) })
+	return results, nil
+}
+
+// LookupInstalled resolves an installed user plugin by manifest name, runtime
+// .plg symlink name, or symlink stem (exact match first, then case-insensitive).
+func (r Resolver) LookupInstalled(ctx context.Context, query string) (InstalledPlugin, bool, error) {
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return InstalledPlugin{}, false, nil
+	}
+	installed, err := r.ResolveInstalled(ctx)
+	if err != nil {
+		return InstalledPlugin{}, false, err
+	}
+	for _, item := range installed {
+		linkStem := trimPlgSuffix(item.Link)
+		if item.Info.Name == query || item.Link == query || linkStem == query {
+			return item, true, nil
+		}
+	}
+	queryStem := trimPlgSuffix(query)
+	for _, item := range installed {
+		linkStem := trimPlgSuffix(item.Link)
+		targetStem := trimPlgSuffix(item.Target)
+		if strings.EqualFold(item.Info.Name, query) ||
+			strings.EqualFold(item.Link, query) ||
+			strings.EqualFold(linkStem, query) ||
+			strings.EqualFold(linkStem, queryStem) ||
+			strings.EqualFold(item.Target, query) ||
+			strings.EqualFold(targetStem, queryStem) {
+			return item, true, nil
+		}
+	}
+	return InstalledPlugin{}, false, nil
+}
+
+// LookupInstalledByLink finds an installed user plugin by its exact runtime
+// .plg symlink filename without matching manifest names or stems.
+func (r Resolver) LookupInstalledByLink(ctx context.Context, link string) (InstalledPlugin, bool, error) {
+	if link == "" {
+		return InstalledPlugin{}, false, nil
+	}
+	installed, err := r.ResolveInstalled(ctx)
+	if err != nil {
+		return InstalledPlugin{}, false, err
+	}
+	for _, item := range installed {
+		if item.Link == link {
+			return item, true, nil
+		}
+	}
+	return InstalledPlugin{}, false, nil
+}
+
+func (r Resolver) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r Resolver) fileChange(info os.FileInfo) time.Time {
+	if r.changeTime != nil {
+		return r.changeTime(info)
+	}
+	return fileChangeTime(info)
+}
+
+func trimPlgSuffix(name string) string {
+	if len(name) >= 4 && strings.EqualFold(name[len(name)-4:], ".plg") {
+		return name[:len(name)-4]
+	}
+	return name
 }
 
 // CheckTarget is a registered user plugin that `plugin check` can refresh,
@@ -104,7 +206,7 @@ func (r Resolver) CheckTargets(ctx context.Context) ([]CheckTarget, error) {
 	if err != nil {
 		return nil, err
 	}
-	now, osVersion := r.Now(), r.osVersion()
+	now, osVersion := r.now(), r.osVersion()
 	var targets []CheckTarget
 	for _, item := range installed {
 		if item.URL == "" {
@@ -184,7 +286,7 @@ func (r Resolver) resolveUpdate(plugin *dto.PluginInfo, target, osVersion string
 			if compatible(candidate, osVersion) {
 				plugin.UpdateStatus = updateAvailable
 			}
-		case err == nil && r.changeTime(info).After(now.Add(-24*time.Hour)):
+		case err == nil && r.fileChange(info).After(now.Add(-24*time.Hour)):
 			plugin.UpdateStatus = statusCurrent
 		case info != nil:
 			plugin.UpdateStatus = needCheck

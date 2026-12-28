@@ -121,6 +121,7 @@ type Server struct {
 	toolPolicyStore         *ToolPolicyStore
 	communityAppsCatalog    *communityapps.Catalog
 	communityAppsService    *communityapps.Service
+	pluginLifecycleService  *controllers.PluginLifecycleService
 	toolsListLoggedSessions sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
@@ -140,9 +141,17 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 	}
 	if apiServer, ok := cacheProvider.(*api.Server); ok {
 		s.communityAppsCatalog, s.communityAppsService = apiServer.CommunityApps()
+		s.pluginLifecycleService = apiServer.PluginLifecycle()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
+		var hub *domain.EventBus
+		if ctx != nil {
+			hub = ctx.Hub
+		}
+		s.pluginLifecycleService = controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
+			Hub: hub,
+		})
 	}
 	return s
 }
@@ -332,6 +341,7 @@ func (s *Server) Initialize() error {
 	// Register all tools, resources, and prompts
 	s.registerMonitoringTools()
 	s.registerCommunityAppsTools()
+	s.registerPluginLifecycleTools()
 	s.registerNewMonitoringTools()
 	s.registerControlTools()
 	s.registerNewControlTools()

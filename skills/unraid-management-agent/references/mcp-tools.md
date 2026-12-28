@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **126 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **133 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **126 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 126 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 133 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -133,6 +133,8 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R | `get_os_update` | Cached Unraid OS update availability |
 | R | `check_plugin_updates` | Cached plugin update status |
 | R | `refresh_plugin_updates` | Force a plugin update check (all) |
+| R | `list_plugin_operations` | List active and recently completed in-memory plugin lifecycle operations |
+| R | `get_plugin_operation` | Get status, bounded output lines, timestamps, and batch results for one plugin operation |
 | R | `get_mover_status` | Mover active state, schedule, last run |
 | R | `get_storage_topology` | SAS controllers, HBA ports, shelves (PSUs, fans, sensors, IOM firmware, cabling), drive paths |
 | R | `get_network_cards` | PCI network cards: ASIC/PHY/MAC temperatures, port link state, SFP/QSFP optic diagnostics (DDM) |
@@ -196,6 +198,11 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 
 | R/W | Tool | Purpose |
 | --- | --- | --- |
+| W ⚠️ | `install_plugin` | Validate an HTTPS `.plg` URL and start an async plugin install (verified HTTP credential + confirm=true) |
+| W ⚠️ | `update_plugin` | Start an async update for an installed user plugin (verified HTTP credential + confirm=true) |
+| W ⚠️ | `update_all_plugins` | Sequentially update all plugins with `update_available` in one async op (verified HTTP credential + confirm=true) |
+| W ⚠️ | `remove_plugin` | Start an async removal for an installed user plugin (verified HTTP credential + confirm=true) |
+| W | `cancel_plugin_operation` | Cancel a running plugin operation and terminate its process group (verified HTTP credential) |
 | W ⚠️ | `remote_share_action` | Mount/unmount an SMB/NFS remote share by source (confirm=true) |
 
 ---

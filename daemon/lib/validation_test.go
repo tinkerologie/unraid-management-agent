@@ -1,7 +1,10 @@
 package lib
 
 import (
+	"context"
+	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -943,6 +946,225 @@ func TestValidateMCPConnectSecret(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := ValidateMCPConnectSecret(tt.secret); (err != nil) != tt.wantErr {
 				t.Errorf("ValidateMCPConnectSecret(%q) error = %v, wantErr %v", tt.secret, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePluginInstallURL(t *testing.T) {
+	tests := []struct {
+		name    string
+		rawURL  string
+		wantErr bool
+	}{
+		{name: "valid github raw plg", rawURL: "https://raw.githubusercontent.com/org/repo/main/my-plugin.plg", wantErr: false},
+		{name: "valid uppercase PLG suffix", rawURL: "https://example.com/plugins/Tool.PLG", wantErr: false},
+		{name: "valid with port", rawURL: "https://plugins.example.com:8443/v1/my_plugin.plg", wantErr: false},
+		{name: "valid public IPv4 literal", rawURL: "https://93.184.216.34/my-plugin.plg", wantErr: false},
+		{name: "query string ref rejected", rawURL: "https://plugins.example.com:8443/v1/my_plugin.plg?ref=main", wantErr: true},
+		{name: "query string protected basename bypass rejected", rawURL: "https://example.com/safe.plg?x=/unraid-management-agent.plg", wantErr: true},
+		{name: "fragment basename bypass rejected", rawURL: "https://example.com/safe.plg#/existing.plg", wantErr: true},
+		{name: "fragment rejected", rawURL: "https://example.com/safe.plg#frag", wantErr: true},
+		{name: "bare query mark rejected", rawURL: "https://example.com/safe.plg?", wantErr: true},
+		{name: "bare fragment hash rejected", rawURL: "https://example.com/safe.plg#", wantErr: true},
+		{name: "empty URL", rawURL: "", wantErr: true},
+		{name: "too long URL", rawURL: "https://example.com/" + strings.Repeat("a", 2040) + ".plg", wantErr: true},
+		{name: "http scheme rejected", rawURL: "http://example.com/my-plugin.plg", wantErr: true},
+		{name: "file scheme rejected", rawURL: "file:///boot/config/plugins/my-plugin.plg", wantErr: true},
+		{name: "missing host", rawURL: "https:///my-plugin.plg", wantErr: true},
+		{name: "non-plg extension", rawURL: "https://example.com/my-plugin.sh", wantErr: true},
+		{name: "empty basename before .plg", rawURL: "https://example.com/.plg", wantErr: true},
+		{name: "leading hyphen filename", rawURL: "https://example.com/-evil.plg", wantErr: true},
+		{name: "embedded user credentials", rawURL: "https://user:pass@example.com/my-plugin.plg", wantErr: true}, // pragma: allowlist secret
+		{name: "embedded username only", rawURL: "https://user@example.com/my-plugin.plg", wantErr: true},
+		{name: "embedded whitespace", rawURL: "https://example.com/my plugin.plg", wantErr: true},
+		{name: "embedded newline control char", rawURL: "https://example.com/my-plugin.plg\n", wantErr: true},
+		{name: "embedded null byte", rawURL: "https://example.com/my-plugin\x00.plg", wantErr: true},
+		{name: "path traversal segment", rawURL: "https://example.com/plugins/../secret.plg", wantErr: true},
+		{name: "percent encoded traversal", rawURL: "https://example.com/plugins/%2e%2e/secret.plg", wantErr: true},
+		{name: "backslash in path", rawURL: `https://example.com/plugins\my-plugin.plg`, wantErr: true},
+		{name: "localhost rejected", rawURL: "https://localhost/my-plugin.plg", wantErr: true},
+		{name: "subdomain of localhost rejected", rawURL: "https://api.localhost/my-plugin.plg", wantErr: true},
+		{name: "localhost with trailing dot rejected", rawURL: "https://localhost./my-plugin.plg", wantErr: true},
+		{name: "ipv4 loopback rejected", rawURL: "https://127.0.0.1/my-plugin.plg", wantErr: true},
+		{name: "ipv4 loopback alternate rejected", rawURL: "https://127.0.1.5/my-plugin.plg", wantErr: true},
+		{name: "ipv6 loopback rejected", rawURL: "https://[::1]/my-plugin.plg", wantErr: true},
+		{name: "ipv4 link-local metadata rejected", rawURL: "https://169.254.169.254/latest.plg", wantErr: true},
+		{name: "ipv6 link-local rejected", rawURL: "https://[fe80::1]/my-plugin.plg", wantErr: true},
+		{name: "ipv4-mapped ipv6 loopback rejected", rawURL: "https://[::ffff:127.0.0.1]/my-plugin.plg", wantErr: true},
+		{name: "ipv4-mapped ipv6 link-local rejected", rawURL: "https://[::ffff:169.254.169.254]/my-plugin.plg", wantErr: true},
+		{name: "unspecified ipv4 rejected", rawURL: "https://0.0.0.0/my-plugin.plg", wantErr: true},
+		{name: "this-network ipv4 0.0.0.0/8 rejected", rawURL: "https://0.1.2.3/test.plg", wantErr: true},
+		{name: "ipv4-mapped ipv6 0.0.0.0/8 rejected", rawURL: "https://[::ffff:0.1.2.3]/test.plg", wantErr: true},
+		{name: "unspecified ipv6 rejected", rawURL: "https://[::]/my-plugin.plg", wantErr: true},
+		{name: "multicast rejected", rawURL: "https://224.0.0.1/my-plugin.plg", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidatePluginInstallURL(tt.rawURL)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePluginInstallURL(%q) error = %v, wantErr %v", tt.rawURL, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePluginInstallHostIPs(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("public IP resolution succeeds", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("93.184.216.34")}, nil
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://example.com/my-plugin.plg", lookup); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("dns rebinding to loopback rejected", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("127.0.0.1")}, nil
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://rebind.example.com/my-plugin.plg", lookup); err == nil {
+			t.Fatal("expected DNS rebinding to loopback to be rejected")
+		}
+	})
+
+	t.Run("dns rebinding to link-local rejected", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("169.254.169.254")}, nil
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://meta.example.com/my-plugin.plg", lookup); err == nil {
+			t.Fatal("expected DNS rebinding to link-local to be rejected")
+		}
+	})
+
+	t.Run("dns rebinding to 0.0.0.0/8 rejected", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("0.1.2.3")}, nil
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://zero.example.com/my-plugin.plg", lookup); err == nil {
+			t.Fatal("expected DNS rebinding to 0.0.0.0/8 to be rejected")
+		}
+	})
+
+	t.Run("dns lookup failure returns error", func(t *testing.T) {
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			return nil, errors.New("no such host")
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://missing.example.invalid/my-plugin.plg", lookup); err == nil {
+			t.Fatal("expected DNS lookup error to fail validation")
+		}
+	})
+
+	t.Run("literal public IP skips dns lookup", func(t *testing.T) {
+		called := false
+		lookup := func(_ context.Context, _ string) ([]net.IP, error) {
+			called = true
+			return nil, errors.New("should not be called")
+		}
+		if err := ValidatePluginInstallHostIPs(ctx, "https://93.184.216.34/my-plugin.plg", lookup); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called {
+			t.Fatal("DNS lookup should not be called for literal IP")
+		}
+	})
+}
+
+func TestValidatePluginInstallIP(t *testing.T) {
+	tests := []struct {
+		name    string
+		addr    netip.Addr
+		wantErr bool
+	}{
+		{name: "public IPv4", addr: netip.MustParseAddr("93.184.216.34"), wantErr: false},
+		{name: "public IPv6", addr: netip.MustParseAddr("2606:2800:220:1:248:1893:25c8:1946"), wantErr: false},
+		{name: "invalid zero addr", addr: netip.Addr{}, wantErr: true},
+		{name: "IPv4 loopback", addr: netip.MustParseAddr("127.0.0.1"), wantErr: true},
+		{name: "IPv6 loopback", addr: netip.MustParseAddr("::1"), wantErr: true},
+		{name: "0.0.0.0/8", addr: netip.MustParseAddr("0.1.2.3"), wantErr: true},
+		{name: "unspecified IPv4", addr: netip.MustParseAddr("0.0.0.0"), wantErr: true},
+		{name: "unspecified IPv6", addr: netip.MustParseAddr("::"), wantErr: true},
+		{name: "IPv4 link-local", addr: netip.MustParseAddr("169.254.169.254"), wantErr: true},
+		{name: "IPv6 link-local", addr: netip.MustParseAddr("fe80::1"), wantErr: true},
+		{name: "IPv6 link-local with zone", addr: netip.MustParseAddr("fe80::1%eth0"), wantErr: true},
+		{name: "IPv4 multicast", addr: netip.MustParseAddr("224.0.0.1"), wantErr: true},
+		{name: "IPv6 multicast", addr: netip.MustParseAddr("ff02::1"), wantErr: true},
+		{name: "IPv4-mapped IPv6 loopback", addr: netip.MustParseAddr("::ffff:127.0.0.1"), wantErr: true},
+		{name: "IPv4-mapped IPv6 0.0.0.0/8", addr: netip.MustParseAddr("::ffff:0.1.2.3"), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidatePluginInstallIP(tt.addr); (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePluginInstallIP(%q) error = %v, wantErr %v", tt.addr, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidatePluginTargetName(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		wantErr bool
+	}{
+		{name: "simple stem", input: "community.applications", wantErr: false},
+		{name: "plg filename", input: "fix.common.problems.plg", wantErr: false},
+		{name: "manifest name with spaces", input: "Community Applications", wantErr: false},
+		{name: "hyphens and underscores", input: "unassigned_devices-plus", wantErr: false},
+		{name: "empty", input: "", wantErr: true},
+		{name: "whitespace only", input: "   ", wantErr: true},
+		{name: "too long", input: strings.Repeat("a", 256), wantErr: true},
+		{name: "path traversal", input: "../etc/passwd", wantErr: true},
+		{name: "double dot anywhere", input: "foo..bar", wantErr: true},
+		{name: "forward slash", input: "dir/plugin.plg", wantErr: true},
+		{name: "backslash", input: `dir\plugin.plg`, wantErr: true},
+		{name: "null byte", input: "plugin\x00.plg", wantErr: true},
+		{name: "leading hyphen flag injection", input: "-f", wantErr: true},
+		{name: "leading dot", input: ".hidden.plg", wantErr: true},
+		{name: "newline control char", input: "plugin\n.plg", wantErr: true},
+		{name: "shell metachar semicolon", input: "plugin;id", wantErr: true},
+		{name: "shell metachar pipe", input: "plugin|cat", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ValidatePluginTargetName(tt.input); (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePluginTargetName(%q) error = %v, wantErr %v", tt.input, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestIsProtectedPluginName(t *testing.T) {
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{name: "unraid-management-agent", want: true},
+		{name: "unraid-management-agent.plg", want: true},
+		{name: "UNRAID-MANAGEMENT-AGENT.PLG", want: true},
+		{name: "unRAIDServer", want: true},
+		{name: "unRAIDServer.plg", want: true},
+		{name: "unraidserver-", want: true},
+		{name: "unRAIDServer-.plg", want: true},
+		{name: "dynamix", want: true},
+		{name: "dynamix.plg", want: true},
+		{name: "DYNAMIX.PLG", want: true},
+		{name: "dynamix.system.temp", want: false},
+		{name: "dynamix.system.temp.plg", want: false},
+		{name: "community.applications.plg", want: false},
+		{name: "fix.common.problems", want: false},
+		{name: "", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsProtectedPluginName(tt.name); got != tt.want {
+				t.Errorf("IsProtectedPluginName(%q) = %v, want %v", tt.name, got, tt.want)
 			}
 		})
 	}

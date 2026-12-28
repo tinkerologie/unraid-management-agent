@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (126 total)
+## Available Tools (133 total)
 
 ### System Monitoring Tools
 
@@ -343,10 +343,19 @@ listed and report that no data is available.
 
 ### Plugin Tools
 
-| Tool                     | Description                                                           |
-| ------------------------ | --------------------------------------------------------------------- |
-| `check_plugin_updates`   | Return cached installable plugin updates (read-only)                  |
-| `refresh_plugin_updates` | Refresh native update metadata and publish installable plugin updates |
+| Tool                      | Description                                                                                                                                         |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check_plugin_updates`    | Return cached installable plugin updates (read-only)                                                                                                |
+| `refresh_plugin_updates`  | Refresh native update metadata and publish installable plugin updates                                                                               |
+| `list_plugin_operations`  | List active and recently completed in-memory plugin lifecycle operations, newest first (read-only)                                                  |
+| `get_plugin_operation`    | Inspect status, bounded output lines, timestamps, and batch results for one plugin operation by `id` or `operation_id` (read-only)                  |
+| `install_plugin`          | Validate an HTTPS `.plg` URL and start an async plugin install (`forced: true` to reinstall; requires verified HTTP credential + `confirm: true`)   |
+| `update_plugin`           | Start an async update for an installed user plugin (`force: true` to override incompatible/validation blocks; verified HTTP cred + `confirm: true`) |
+| `update_all_plugins`      | Sequentially update all plugins with `update_available` in one async op, skipping protected/blocked ones (verified HTTP cred + `confirm: true`)     |
+| `remove_plugin`           | Start an async removal for an installed user plugin (refuses protected plugins; requires verified HTTP credential + `confirm: true`)                |
+| `cancel_plugin_operation` | Cancel a running plugin operation by `id` or `operation_id` and terminate its process group cleanly (requires verified HTTP credential)             |
+
+> **Security & self-protection (ADR 0007):** All five plugin lifecycle mutation tools (`install_plugin`, `update_plugin`, `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`) require Streamable HTTP MCP with a verified credential (`API_TOKEN` bearer or configured connect secret) and refuse STDIO or unauthenticated HTTP requests even when `ALLOW_UNAUTHENTICATED_WRITES=true`. Protected plugins (`unraid-management-agent`, `unRAIDServer`, `unRAIDServer-`, `dynamix`) are rejected for single-plugin mutations and skipped automatically in `update_all_plugins`. Read-only tools (`list_plugin_operations`, `get_plugin_operation`) remain available in read-only mode.
 
 ### Service & Process Tools
 
@@ -526,7 +535,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (77 tools)
+### Read-Only Tools (79 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -540,7 +549,8 @@ list_containers, list_compose_projects, get_container_info, get_container_config
 search_containers, get_docker_settings, check_container_updates, check_container_update,
 get_container_logs, get_container_size, list_docker_networks,
 list_vms, get_vm_info, search_vms, get_vm_settings, list_vm_snapshots,
-check_plugin_updates, get_service_status, list_services, list_processes,
+check_plugin_updates, list_plugin_operations, get_plugin_operation,
+get_service_status, list_services, list_processes,
 get_notifications, get_notifications_overview, list_log_files, get_log_content,
 get_syslog, get_docker_log, get_parity_history, list_user_scripts, get_user_script,
 list_collectors, get_collector_status, get_system_settings,
@@ -548,7 +558,7 @@ get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (21 tools) — `destructiveHint: true`
+### Destructive Tools (25 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
@@ -577,10 +587,14 @@ These tools make changes that may be difficult or impossible to reverse:
 | `create_fan_profile`       | —                      | Yes (`confirm: true`)                               |
 | `restore_fan_defaults`     | `idempotentHint: true` | Yes (`confirm: true`)                               |
 | `remote_share_action`      | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `install_plugin`           | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_all_plugins`       | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `remove_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (10 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (11 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
@@ -595,6 +609,7 @@ These tools make changes that are safe and easily reversible:
 | `collector_action`          | `idempotentHint: true` |
 | `update_collector_interval` | `idempotentHint: true` |
 | `refresh_plugin_updates`    | `idempotentHint: true` |
+| `cancel_plugin_operation`   | —                      |
 | `enable_alert_template`     | `idempotentHint: true` |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,

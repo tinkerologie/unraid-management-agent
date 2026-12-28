@@ -1,13 +1,18 @@
 package lib
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
@@ -766,5 +771,221 @@ func ValidateProcessQuery(sortBy, name, command, user string, pid *int, offset, 
 		return nil
 	default:
 		return fmt.Errorf("invalid sort_by %q: must be cpu, memory, pid, or name", sortBy)
+	}
+}
+
+const maxPluginInstallURLLen = 2048
+
+var (
+	pluginInstallFilenameRegex = regexp.MustCompile(`(?i)^[A-Za-z0-9_][A-Za-z0-9_.-]*\.plg$`)
+	pluginTargetNameRegex      = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9 _.-]{0,254}$`)
+)
+
+// ValidatePluginInstallURL validates a remote Unraid .plg install URL.
+// It enforces https:// only, requires a non-empty host and a safe .plg path
+// suffix, and rejects query strings, fragments, embedded credentials,
+// whitespace/control characters, path traversal, and loopback/link-local/
+// 0.0.0.0/8/unspecified/multicast SSRF targets.
+func ValidatePluginInstallURL(rawURL string) error {
+	if rawURL == "" {
+		return errors.New("plugin install URL cannot be empty")
+	}
+	if len(rawURL) > maxPluginInstallURLLen {
+		return fmt.Errorf("plugin install URL too long: maximum %d characters, got %d", maxPluginInstallURLLen, len(rawURL))
+	}
+	if strings.HasPrefix(rawURL, "-") {
+		return errors.New("invalid plugin install URL: must not start with a hyphen")
+	}
+	for _, r := range rawURL {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("invalid plugin install URL: must not contain control characters or whitespace")
+		}
+	}
+	if strings.Contains(rawURL, "\\") {
+		return errors.New("invalid plugin install URL: must not contain backslashes")
+	}
+
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid plugin install URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return errors.New("invalid plugin install URL: scheme must be https")
+	}
+	if u.User != nil {
+		return errors.New("invalid plugin install URL: embedded credentials are not allowed")
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(rawURL, "?#") {
+		return errors.New("invalid plugin install URL: query strings and fragments are not allowed")
+	}
+	if strings.Contains(u.Host, "%") {
+		return errors.New("invalid plugin install URL: host must not contain percent-encoding or zone identifiers")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return errors.New("invalid plugin install URL: host cannot be empty")
+	}
+	if strings.HasPrefix(host, "-") {
+		return errors.New("invalid plugin install URL: host must not start with a hyphen")
+	}
+	if isDisallowedPluginInstallHost(host) {
+		return fmt.Errorf("invalid plugin install URL: host %q is not allowed", host)
+	}
+	if ip := net.ParseIP(host); ip != nil && isDisallowedPluginInstallIP(ip) {
+		return fmt.Errorf("invalid plugin install URL: target IP %q is not allowed", host)
+	}
+
+	if hasTraversalSegment(u.Path) || (u.RawPath != "" && hasTraversalSegment(u.RawPath)) {
+		return errors.New("invalid plugin install URL: path must not contain traversal segments")
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.RawPath, "\\") {
+		return errors.New("invalid plugin install URL: path must not contain backslashes")
+	}
+	if !strings.HasSuffix(strings.ToLower(u.Path), ".plg") {
+		return errors.New("invalid plugin install URL: path must end with .plg")
+	}
+	filename := path.Base(u.Path)
+	if !pluginInstallFilenameRegex.MatchString(filename) {
+		return fmt.Errorf("invalid plugin install URL: invalid plugin filename %q", filename)
+	}
+	return nil
+}
+
+// ValidatePluginInstallHostIPs validates rawURL and resolves non-IP hosts with
+// lookupIP to block DNS rebinding toward loopback, link-local, unspecified, or
+// multicast addresses.
+func ValidatePluginInstallHostIPs(ctx context.Context, rawURL string, lookupIP func(context.Context, string) ([]net.IP, error)) error {
+	if err := ValidatePluginInstallURL(rawURL); err != nil {
+		return err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid plugin install URL: %w", err)
+	}
+	host := u.Hostname()
+	if net.ParseIP(host) != nil || lookupIP == nil {
+		return nil
+	}
+	ips, err := lookupIP(ctx, host)
+	if err != nil {
+		return fmt.Errorf("failed to resolve plugin install host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("plugin install host %q resolved to no IP addresses", host)
+	}
+	for _, ip := range ips {
+		if isDisallowedPluginInstallIP(ip) {
+			return fmt.Errorf("invalid plugin install URL: host %q resolved to disallowed IP address", host)
+		}
+	}
+	return nil
+}
+
+// PluginInstallFilenameFromURL extracts the validated .plg filename from a URL.
+func PluginInstallFilenameFromURL(rawURL string) (string, error) {
+	if err := ValidatePluginInstallURL(rawURL); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid plugin install URL: %w", err)
+	}
+	return path.Base(u.Path), nil
+}
+
+func isDisallowedPluginInstallHost(host string) bool {
+	normalized := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	switch normalized {
+	case "localhost", "ip6-localhost", "ip6-loopback":
+		return true
+	}
+	return strings.HasSuffix(normalized, ".localhost")
+}
+
+// ValidatePluginInstallIP validates that addr is permitted for remote plugin
+// manifest downloads, blocking loopback, 0.0.0.0/8, link-local unicast and
+// multicast, unspecified, multicast, zoned, and IPv4-mapped IPv6 equivalents.
+func ValidatePluginInstallIP(addr netip.Addr) error {
+	if isDisallowedPluginInstallAddr(addr) {
+		return fmt.Errorf("target IP %q is not allowed", addr.String())
+	}
+	return nil
+}
+
+func isDisallowedPluginInstallAddr(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return true
+	}
+	addr = addr.Unmap()
+	return !addr.IsValid() ||
+		(addr.Is4() && addr.As4()[0] == 0) ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsMulticast()
+}
+
+func isDisallowedPluginInstallIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	return isDisallowedPluginInstallAddr(addr)
+}
+
+func hasTraversalSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == ".." {
+			return true
+		}
+		if unescaped, err := url.PathUnescape(seg); err == nil && unescaped == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidatePluginTargetName validates a plugin name, stem, or .plg filename
+// passed by a caller to target an installed plugin for update or removal.
+func ValidatePluginTargetName(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New("plugin name cannot be empty")
+	}
+	if len(name) > 255 {
+		return fmt.Errorf("plugin name too long: maximum 255 characters, got %d", len(name))
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("invalid plugin name: must not contain control characters")
+		}
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
+		return errors.New("invalid plugin name: must not contain path separators or traversal")
+	}
+	if strings.HasPrefix(name, "-") || strings.HasPrefix(name, ".") {
+		return errors.New("invalid plugin name: must not start with a hyphen or dot")
+	}
+	if !pluginTargetNameRegex.MatchString(name) {
+		return errors.New("invalid plugin name: contains unsupported characters")
+	}
+	return nil
+}
+
+// IsProtectedPluginName reports whether name (manifest name, .plg filename, or
+// stem) refers to a protected core Unraid plugin or the Management Agent itself.
+func IsProtectedPluginName(name string) bool {
+	s := strings.TrimSpace(name)
+	if len(s) >= 4 && strings.EqualFold(s[len(s)-4:], ".plg") {
+		s = s[:len(s)-4]
+	}
+	switch strings.ToLower(s) {
+	case "unraid-management-agent", "unraidserver", "unraidserver-", "dynamix":
+		return true
+	default:
+		return false
 	}
 }

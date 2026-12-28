@@ -282,3 +282,82 @@ func TestCheckTargetPending(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveInstalledAndLookupInstalled(t *testing.T) {
+	root := t.TempDir()
+	runtimeDir := filepath.Join(root, "runtime")
+	bootDir := filepath.Join(root, "boot")
+	candidateDir := filepath.Join(root, "candidates")
+	for _, dir := range []string{runtimeDir, bootDir, candidateDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifestPath := filepath.Join(bootDir, "fix.common.problems.plg")
+	if err := os.WriteFile(manifestPath, []byte(`<PLUGIN name="Fix Common Problems" author="Squid" version="2026.01.01" pluginURL="https://example.test/fix.common.problems.plg"/>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(manifestPath, filepath.Join(runtimeDir, "fix.common.problems.plg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(candidateDir, "fix.common.problems.plg"), []byte(`<PLUGIN version="2026.02.01" min="7.0.0"/>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	versionPath := filepath.Join(root, "unraid-version")
+	if err := os.WriteFile(versionPath, []byte("version=\"7.4.0\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resolver := NewResolver()
+	resolver.RuntimeDir = runtimeDir
+	resolver.CandidateDir = candidateDir
+	resolver.OSVersionPath = versionPath
+
+	installed, err := resolver.ResolveInstalled(t.Context())
+	if err != nil {
+		t.Fatalf("ResolveInstalled failed: %v", err)
+	}
+	if len(installed) != 1 {
+		t.Fatalf("ResolveInstalled len = %d, want 1", len(installed))
+	}
+	got := installed[0]
+	if got.Link != "fix.common.problems.plg" || got.Target != "fix.common.problems.plg" {
+		t.Fatalf("unexpected link/target: %+v", got)
+	}
+	if got.Info.Name != "Fix Common Problems" || !got.Info.UpdateAvailable || got.Info.LatestVersion != "2026.02.01" {
+		t.Fatalf("unexpected resolved info: %+v", got.Info)
+	}
+
+	for _, query := range []string{
+		"Fix Common Problems",
+		"fix common problems",
+		"fix.common.problems.plg",
+		"FIX.COMMON.PROBLEMS.PLG",
+		"fix.common.problems",
+		"FIX.COMMON.PROBLEMS",
+	} {
+		found, ok, err := resolver.LookupInstalled(t.Context(), query)
+		if err != nil || !ok {
+			t.Fatalf("LookupInstalled(%q) = (%+v, %v, %v), want found", query, found, ok, err)
+		}
+		if found.Link != "fix.common.problems.plg" {
+			t.Fatalf("LookupInstalled(%q) link = %q, want fix.common.problems.plg", query, found.Link)
+		}
+	}
+
+	if _, ok, err := resolver.LookupInstalled(t.Context(), "does-not-exist"); err != nil || ok {
+		t.Fatalf("LookupInstalled(unknown) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+
+	// LookupInstalledByLink matches only the exact runtime symlink filename.
+	if _, ok, err := resolver.LookupInstalledByLink(t.Context(), ""); err != nil || ok {
+		t.Fatalf("LookupInstalledByLink(empty) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := resolver.LookupInstalledByLink(t.Context(), "Fix Common Problems"); err != nil || ok {
+		t.Fatalf("LookupInstalledByLink(manifest name) = (ok=%v, err=%v), want (false, nil)", ok, err)
+	}
+	byLink, ok, err := resolver.LookupInstalledByLink(t.Context(), "fix.common.problems.plg")
+	if err != nil || !ok || byLink.Link != "fix.common.problems.plg" {
+		t.Fatalf("LookupInstalledByLink(exact) = (%+v, %v, %v), want exact match", byLink, ok, err)
+	}
+}

@@ -199,6 +199,8 @@ var toolsWithoutCollectors = map[string]bool{
 	"search_community_applications":     true,
 	"inspect_community_application":     true,
 	"get_community_app_install_attempt": true,
+	"list_plugin_operations":            true,
+	"get_plugin_operation":              true,
 
 	"agent_get_memory":         true,
 	"agent_get_session":        true,
