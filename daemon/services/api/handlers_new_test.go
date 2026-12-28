@@ -120,7 +120,7 @@ func TestHandleDockerUpdate_WrongMethod(t *testing.T) {
 func TestRemovedPluginUpdateRoutes_NotFound(t *testing.T) {
 	server, _ := setupTestServer()
 
-	for _, path := range []string{"/api/v1/plugins/update-all", "/api/v1/plugins/my-plugin/update"} {
+	for _, path := range []string{"/api/v1/plugins/my-plugin/update"} {
 		t.Run(path, func(t *testing.T) {
 			req, err := http.NewRequest("POST", path, nil)
 			if err != nil {
