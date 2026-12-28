@@ -314,6 +314,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/plugins/operations", s.handlePluginOperationsList).Methods("GET")
 	api.HandleFunc("/plugins/operations/{id}", s.handlePluginOperationGet).Methods("GET")
 	api.HandleFunc("/plugins/operations/{id}/cancel", s.handlePluginOperationCancel).Methods("POST")
+	api.HandleFunc("/plugins/{name}/update", s.handlePluginUpdate).Methods("POST")
+	api.HandleFunc("/plugins/{name}", s.handlePluginRemove).Methods("DELETE")
 
 	// Update status endpoint (Issue #50)
 	api.HandleFunc("/updates", s.handleUpdateStatus).Methods("GET")
