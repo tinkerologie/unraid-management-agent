@@ -606,4 +606,48 @@ func TestUpdateShareConfigAtomicSafetyAndConcurrency(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("long 250-character share name saves atomically without ENAMETOOLONG", func(t *testing.T) {
+		dir := t.TempDir()
+		sharesDir := filepath.Join(dir, "shares")
+		if err := os.MkdirAll(sharesDir, 0o750); err != nil {
+			t.Fatalf("mkdir shares: %v", err)
+		}
+
+		longName := strings.Repeat("a", 250) // 254-byte "<name>.cfg" filename
+		c := NewConfigCollectorWithDir(dir)
+
+		if err := c.UpdateShareConfig(&dto.ShareConfig{
+			Name:      longName,
+			Comment:   "Initial long share",
+			ExportNFS: "e",
+		}); err != nil {
+			t.Fatalf("create 250-char share config: %v", err)
+		}
+
+		if err := c.UpdateShareConfig(&dto.ShareConfig{
+			Name:    longName,
+			Comment: "Updated long share",
+		}); err != nil {
+			t.Fatalf("update 250-char share config: %v", err)
+		}
+
+		got, err := c.GetShareConfig(longName)
+		if err != nil {
+			t.Fatalf("GetShareConfig(longName): %v", err)
+		}
+		if got.Comment != "Updated long share" || got.ExportNFS != "e" {
+			t.Errorf("unexpected long share config: %+v", got)
+		}
+
+		entries, err := os.ReadDir(sharesDir)
+		if err != nil {
+			t.Fatalf("read shares dir: %v", err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".tmp-") {
+				t.Errorf("leftover temp file found: %s", e.Name())
+			}
+		}
+	})
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -336,5 +337,52 @@ func TestSystemSettingsHTTP_ConcurrentUpdatesNoLostWrites(t *testing.T) {
 	}
 	if got.ServerName != "Vault" || got.Description != "Concurrent NAS" || got.Timezone != "Europe/London" || got.Model != "Supermicro" {
 		t.Errorf("lost concurrent update: %+v", got)
+	}
+}
+
+func TestSystemSettingsHTTP_RejectsRawInvalidUTF8AndOversizedBody(t *testing.T) {
+	server, dir := setupTestServerWithBootConfig(t)
+	cfgPath := filepath.Join(dir, "ident.cfg")
+	orig := "NAME=\"Tower\"\nCOMMENT=\"Original\"\n"
+	if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+		t.Fatalf("write ident.cfg: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{
+			name: "raw 0xff byte in JSON string",
+			body: []byte("{\"description\":\"bad\xffvalue\"}"),
+		},
+		{
+			name: "oversized request body",
+			body: append([]byte(`{"description":"`), append(bytes.Repeat([]byte("a"), maxBootConfigRequestBodyBytes+16), []byte(`"}`)...)...),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/settings/system", bytes.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rr := httptest.NewRecorder()
+			server.router.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400 Bad Request; body: %s", rr.Code, rr.Body.String())
+			}
+
+			gotBytes, err := os.ReadFile(cfgPath) // #nosec G304 -- test temp dir
+			if err != nil {
+				t.Fatalf("read ident.cfg: %v", err)
+			}
+			if string(gotBytes) != orig {
+				t.Errorf("ident.cfg modified on rejected request:\ngot:\n%q\nwant:\n%q", string(gotBytes), orig)
+			}
+			if _, bakErr := os.Stat(cfgPath + ".bak"); !os.IsNotExist(bakErr) {
+				t.Errorf("rejected request must not create .bak, stat err = %v", bakErr)
+			}
+		})
 	}
 }

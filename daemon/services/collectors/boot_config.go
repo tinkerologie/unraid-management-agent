@@ -56,13 +56,22 @@ var (
 	bootConfigLocks   = make(map[string]*pathLockEntry)
 )
 
-// lockBootConfigPath acquires a per-path mutex and returns an unlock function.
-// Reference counting removes idle entries so temporary test paths do not leak.
-func lockBootConfigPath(path string) func() {
+// bootConfigLockKey normalizes a boot config path into a lock key.
+// Unraid's /boot flash device is typically FAT32 (case-insensitive), so
+// case-equivalent paths such as shares/Media.cfg and shares/media.cfg alias
+// the same file and must share one lock.
+func bootConfigLockKey(path string) string {
 	key := filepath.Clean(path)
 	if abs, err := filepath.Abs(key); err == nil {
 		key = abs
 	}
+	return strings.ToLower(key)
+}
+
+// lockBootConfigPath acquires a per-path mutex and returns an unlock function.
+// Reference counting removes idle entries so temporary test paths do not leak.
+func lockBootConfigPath(path string) func() {
+	key := bootConfigLockKey(path)
 
 	bootConfigLocksMu.Lock()
 	entry, ok := bootConfigLocks[key]
@@ -232,7 +241,10 @@ func (c *ConfigCollector) writeBootConfigBackupBestEffort(backupPath string, ori
 
 func (c *ConfigCollector) writeBootConfigFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	// Use a short prefix independent of filepath.Base(path) so valid long
+	// share names (up to 250 chars / 254-byte .cfg filenames) never exceed the
+	// 255-byte filesystem filename limit during CreateTemp.
+	tmp, err := os.CreateTemp(dir, ".bootcfg.tmp-*")
 	if err != nil {
 		return err
 	}

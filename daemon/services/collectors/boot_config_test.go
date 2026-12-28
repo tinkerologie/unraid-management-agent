@@ -713,6 +713,40 @@ func TestPatchBootConfigFileSafetyEdgeCases(t *testing.T) {
 			t.Errorf("syncParentDir(%q) unexpected error: %v", dir, err)
 		}
 	})
+
+	t.Run("case-equivalent paths share one lock key", func(t *testing.T) {
+		dir := t.TempDir()
+		upper := filepath.Join(dir, "shares", "Media.cfg")
+		lower := filepath.Join(dir, "shares", "media.cfg")
+
+		if bootConfigLockKey(upper) != bootConfigLockKey(lower) {
+			t.Fatalf("case-equivalent lock keys differ: %q vs %q", bootConfigLockKey(upper), bootConfigLockKey(lower))
+		}
+
+		unlockUpper := lockBootConfigPath(upper)
+		acquiredLower := make(chan struct{})
+		doneLower := make(chan struct{})
+		go func() {
+			defer close(doneLower)
+			unlockLower := lockBootConfigPath(lower)
+			close(acquiredLower)
+			unlockLower()
+		}()
+
+		select {
+		case <-acquiredLower:
+			t.Fatal("lower-case path acquired lock while upper-case path still held it")
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		unlockUpper()
+
+		select {
+		case <-doneLower:
+		case <-time.After(2 * time.Second):
+			t.Fatal("lower-case path did not acquire lock after upper-case path released it")
+		}
+	})
 }
 
 func TestUpdateSystemSettingsConcurrentWrites(t *testing.T) {

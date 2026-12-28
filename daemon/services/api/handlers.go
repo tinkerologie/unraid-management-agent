@@ -1465,6 +1465,31 @@ func (s *Server) handleDiskSettings(w http.ResponseWriter, _ *http.Request) {
 	respondJSON(w, http.StatusOK, settings)
 }
 
+const maxBootConfigRequestBodyBytes = 1 << 20 // 1 MiB
+
+// decodeStrictUTF8JSON reads a bounded JSON request body and rejects raw
+// invalid UTF-8 bytes before encoding/json can silently replace them with
+// U+FFFD.
+func decodeStrictUTF8JSON(body io.Reader, dst any) error {
+	if body == nil {
+		return errors.New("empty request body")
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, maxBootConfigRequestBodyBytes+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) == 0 {
+		return io.EOF
+	}
+	if len(raw) > maxBootConfigRequestBodyBytes {
+		return fmt.Errorf("request body exceeds maximum size of %d bytes", maxBootConfigRequestBodyBytes)
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("request body contains invalid UTF-8")
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 // handleUpdateShareConfig godoc
 //
 //	@Summary		Update share configuration
@@ -1496,7 +1521,7 @@ func (s *Server) handleUpdateShareConfig(w http.ResponseWriter, r *http.Request)
 	logger.Info("API: Updating share config for %s", shareName)
 
 	var config dto.ShareConfig
-	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
+	if err := decodeStrictUTF8JSON(r.Body, &config); err != nil {
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   fmt.Sprintf("Invalid request body: %v", err),
@@ -1550,7 +1575,7 @@ func (s *Server) handleUpdateSystemSettings(w http.ResponseWriter, r *http.Reque
 	logger.Info("API: Updating system settings")
 
 	var settings dto.SystemSettings
-	if err := json.NewDecoder(r.Body).Decode(&settings); err != nil {
+	if err := decodeStrictUTF8JSON(r.Body, &settings); err != nil {
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   fmt.Sprintf("Invalid request body: %v", err),
