@@ -79,6 +79,9 @@ func (t *discoveryTracker) update(category string, currentIDs []string) []string
 
 // publishHAEntity publishes a single Home Assistant discovery config.
 func (c *Client) publishHAEntity(opts haEntityOpts) {
+	if !c.hasValidDiscoveryPrefix() {
+		return
+	}
 	objectID := sanitizeHADiscoveryID(opts.id)
 	if !c.allowDiscovery(objectID, opts.stateTopic, opts.commandTopic) {
 		return
@@ -213,6 +216,9 @@ func discoveryHostID(hostname string) string {
 
 // removeHAEntity removes a Home Assistant discovery entity by publishing empty payload.
 func (c *Client) removeHAEntity(entityType, id string) {
+	if !c.hasValidDiscoveryPrefix() {
+		return
+	}
 	hostID := c.discoveryHost()
 	objectID := sanitizeHADiscoveryID(id)
 	if hostID == "" || objectID == "" {

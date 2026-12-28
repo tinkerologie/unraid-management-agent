@@ -26,6 +26,10 @@ type ConfigCollector struct {
 	bootConfigDir string
 	// chmodFn overrides (*os.File).Chmod in tests to simulate FAT32 errors.
 	chmodFn func(*os.File, os.FileMode) error
+	// syncFileFn overrides (*os.File).Sync in tests to verify chmod/sync ordering.
+	syncFileFn func(*os.File) error
+	// syncDirFn overrides parent directory fsync in tests to simulate unsupported filesystems.
+	syncDirFn func(string) error
 }
 
 // NewConfigCollector creates a new config collector

@@ -1,8 +1,10 @@
 package mqtt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
 var haDiscoveryIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -244,40 +247,40 @@ func TestHostIDSanitizationMatchesDeviceIdentifiers(t *testing.T) {
 	cfg.Enabled = true
 	cfg.HomeAssistantMode = true
 
-	clientA := NewClient(cfg, "server.local", "2026.12.03", nil)
-	clientB := NewClient(cfg, "server_local", "2026.12.03", nil)
+	client1 := NewClient(cfg, "server.local", "2026.12.03", nil)
+	client2 := NewClient(cfg, "server_local", "2026.12.03", nil)
 
-	hostA := clientA.discoveryHost()
-	hostB := clientB.discoveryHost()
-	if !haDiscoveryIDPattern.MatchString(hostA) {
-		t.Fatalf("hostA %q violates ^[a-zA-Z0-9_-]+$", hostA)
+	host1 := client1.discoveryHost()
+	host2 := client2.discoveryHost()
+	if !haDiscoveryIDPattern.MatchString(host1) {
+		t.Fatalf("host1 %q violates ^[a-zA-Z0-9_-]+$", host1)
 	}
-	if hostB != "server_local" {
-		t.Fatalf("valid hostB = %q, want %q", hostB, "server_local")
+	if host2 != "server_local" {
+		t.Fatalf("valid host2 = %q, want %q", host2, "server_local")
 	}
-	if hostA == hostB {
-		t.Fatalf("host collision between server.local and server_local: both %q", hostA)
+	if host1 == host2 {
+		t.Fatalf("host collision between server.local and server_local: both %q", host1)
 	}
 
-	captureA := &capturingClient{published: make(map[string]string)}
-	clientA.client = captureA
-	clientA.publishHAEntity(haEntityOpts{
+	capture1 := &capturingClient{published: make(map[string]string)}
+	client1.client = capture1
+	client1.publishHAEntity(haEntityOpts{
 		entityType: "sensor",
-		stateTopic: clientA.buildTopic("system"),
+		stateTopic: client1.buildTopic("system"),
 		id:         "cpu_usage",
 		name:       "System: CPU Usage",
 	})
 
-	wantTopic := "homeassistant/sensor/" + hostA + "/cpu_usage/config"
-	raw, ok := captureA.published[wantTopic]
+	wantTopic := "homeassistant/sensor/" + host1 + "/cpu_usage/config"
+	raw, ok := capture1.published[wantTopic]
 	if !ok {
-		t.Fatalf("missing discovery topic %q; got %v", wantTopic, mapKeys(captureA.published))
+		t.Fatalf("missing discovery topic %q; got %v", wantTopic, mapKeys(capture1.published))
 	}
 	var payload dto.HADiscoveryConfig
 	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 		t.Fatalf("unmarshal discovery config: %v", err)
 	}
-	wantDeviceID := "unraid_" + hostA
+	wantDeviceID := "unraid_" + host1
 	if payload.Device == nil || len(payload.Device.Identifiers) != 1 || payload.Device.Identifiers[0] != wantDeviceID {
 		t.Fatalf("device.identifiers = %+v, want [%q]", payload.Device, wantDeviceID)
 	}
@@ -652,5 +655,128 @@ func TestReconcileRetainedClearsLegacyInvalidHostDiscoveryConfigs(t *testing.T) 
 	case extra := <-broker.deletedCh:
 		t.Errorf("unexpected extra topic cleared: %q", extra)
 	default:
+	}
+}
+
+func TestInvalidDiscoveryPrefixSkipsPublishAndRemove(t *testing.T) {
+	prefixes := []struct {
+		name   string
+		prefix string
+	}{
+		{"empty", ""},
+		{"whitespace", "   \t "},
+		{"plus wildcard", "homeassistant/+"},
+		{"hash wildcard", "homeassistant/#"},
+		{"null byte", "homeassistant\x00evil"},
+	}
+
+	for _, tt := range prefixes {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := DefaultConfig()
+			cfg.Enabled = true
+			cfg.HomeAssistantMode = true
+			cfg.HADiscoveryPrefix = tt.prefix
+			cfg.TopicPrefix = "unraid"
+
+			client := NewClient(cfg, "Unraid", "2026.12.03", nil)
+			capture := &capturingClient{published: make(map[string]string)}
+			client.client = capture
+			client.connected.Store(true)
+
+			client.publishHAEntity(haEntityOpts{
+				entityType: "sensor",
+				stateTopic: client.buildTopic("system"),
+				id:         "cpu_usage",
+				name:       "System: CPU Usage",
+			})
+			client.removeHAEntity("sensor", "cpu_usage")
+			client.removeHAEntities("cpu_usage")
+			client.publishHADiscovery()
+
+			if len(capture.published) != 0 {
+				t.Errorf("expected zero discovery publish/remove calls for prefix %q, got %v", tt.prefix, mapKeys(capture.published))
+			}
+		})
+	}
+}
+
+func TestConnectLogsCleanSessionOverrideForRetainedReconciliation(t *testing.T) {
+	tests := []struct {
+		name             string
+		cleanSession     bool
+		discoveryPrefix  string
+		wantCleanSession bool
+		wantLog          bool
+	}{
+		{
+			name:             "clean_session false overridden when retained reconciliation is active",
+			cleanSession:     false,
+			discoveryPrefix:  "homeassistant",
+			wantCleanSession: true,
+			wantLog:          true,
+		},
+		{
+			name:             "clean_session false preserved when retained reconciliation is inactive",
+			cleanSession:     false,
+			discoveryPrefix:  "",
+			wantCleanSession: false,
+			wantLog:          false,
+		},
+		{
+			name:             "clean_session true does not log override",
+			cleanSession:     true,
+			discoveryPrefix:  "homeassistant",
+			wantCleanSession: true,
+			wantLog:          false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			origWriter := log.Writer()
+			origLevel := logger.GetLevel()
+			log.SetOutput(&logBuf)
+			logger.SetLevel(logger.LevelInfo)
+			t.Cleanup(func() {
+				log.SetOutput(origWriter)
+				logger.SetLevel(origLevel)
+			})
+
+			addr := reserveClosedTCPAddr(t)
+			cfg := DefaultConfig()
+			cfg.Enabled = true
+			cfg.Broker = "tcp://" + addr
+			cfg.AutoReconnect = false
+			cfg.ConnectTimeout = 1
+			cfg.CleanSession = tt.cleanSession
+			cfg.HADiscoveryPrefix = tt.discoveryPrefix
+			cfg.HomeAssistantMode = false
+			cfg.DisableCommands = false
+			cfg.DisabledTopics = nil
+
+			client := NewClient(cfg, "Unraid", "2026.12.03", nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			_ = client.Connect(ctx)
+			defer client.Disconnect()
+
+			client.clientMu.RLock()
+			pahoClient := client.client
+			client.clientMu.RUnlock()
+			if pahoClient == nil {
+				t.Fatal("expected paho client to be initialized")
+			}
+
+			optsReader := pahoClient.OptionsReader()
+			if got := optsReader.CleanSession(); got != tt.wantCleanSession {
+				t.Errorf("CleanSession option = %v, want %v", got, tt.wantCleanSession)
+			}
+
+			logged := strings.Contains(logBuf.String(), "clean_session") || strings.Contains(strings.ToLower(logBuf.String()), "clean session")
+			if logged != tt.wantLog {
+				t.Errorf("clean session override log present = %v, want %v; log output:\n%s", logged, tt.wantLog, logBuf.String())
+			}
+		})
 	}
 }

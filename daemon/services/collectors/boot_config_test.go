@@ -363,6 +363,36 @@ func TestUpdateSystemSettingsValidationSecurity(t *testing.T) {
 			wantErr:  true,
 		},
 		{
+			name:     "Unicode C1 control character NEL (U+0085)",
+			settings: &dto.SystemSettings{Description: "line1\u0085line2"},
+			wantErr:  true,
+		},
+		{
+			name:     "Unicode C1 control character PAD (U+0080)",
+			settings: &dto.SystemSettings{Description: "ctrl\u0080pad"},
+			wantErr:  true,
+		},
+		{
+			name:     "Unicode C1 control character CSI (U+009B)",
+			settings: &dto.SystemSettings{Description: "ansi\u009b31mred"},
+			wantErr:  true,
+		},
+		{
+			name:     "invalid UTF-8 single byte",
+			settings: &dto.SystemSettings{ServerName: "Tower\xffbad"},
+			wantErr:  true,
+		},
+		{
+			name:     "invalid UTF-8 continuation byte",
+			settings: &dto.SystemSettings{Description: "bad\x80utf8"},
+			wantErr:  true,
+		},
+		{
+			name:     "invalid UTF-8 truncated sequence",
+			settings: &dto.SystemSettings{Model: "model\xc3\x28"},
+			wantErr:  true,
+		},
+		{
 			name:     "double quote breakout",
 			settings: &dto.SystemSettings{Description: `hello"world`},
 			wantErr:  true,
@@ -584,6 +614,103 @@ func TestPatchBootConfigFileSafetyEdgeCases(t *testing.T) {
 		}
 		if string(gotBytes) != orig {
 			t.Errorf("live ident.cfg altered after failed write:\ngot:\n%q\nwant:\n%q", string(gotBytes), orig)
+		}
+	})
+
+	t.Run("rejects directory target cleanly in patch and bounded read", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "ident.cfg")
+		if err := os.Mkdir(cfgPath, 0o700); err != nil {
+			t.Fatalf("mkdir ident.cfg: %v", err)
+		}
+
+		c := NewConfigCollectorWithDir(dir)
+		if err := c.UpdateSystemSettings(&dto.SystemSettings{ServerName: "DirTarget"}); err == nil {
+			t.Fatal("expected error when patching directory target, got nil")
+		}
+		if _, err := readBootConfigFileBounded(cfgPath, maxBootConfigFileSize); err == nil {
+			t.Fatal("expected readBootConfigFileBounded to reject directory target, got nil")
+		}
+		if _, bakErr := os.Stat(cfgPath + ".bak"); !os.IsNotExist(bakErr) {
+			t.Errorf("directory rejection must not create .bak, stat err = %v", bakErr)
+		}
+	})
+
+	t.Run("rejects FIFO non-regular file without hanging or modifying disk", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "ident.cfg")
+		if err := syscall.Mkfifo(cfgPath, 0o600); err != nil {
+			t.Fatalf("mkfifo ident.cfg: %v", err)
+		}
+
+		c := NewConfigCollectorWithDir(dir)
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- c.UpdateSystemSettings(&dto.SystemSettings{ServerName: "FifoTarget"})
+		}()
+
+		select {
+		case err := <-errCh:
+			if err == nil {
+				t.Fatal("expected error when patching FIFO target, got nil")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("patching FIFO target hung instead of rejecting non-regular file")
+		}
+
+		info, err := os.Lstat(cfgPath)
+		if err != nil {
+			t.Fatalf("lstat FIFO: %v", err)
+		}
+		if info.Mode()&os.ModeNamedPipe == 0 {
+			t.Errorf("FIFO was modified or replaced: mode=%v", info.Mode())
+		}
+		if _, bakErr := os.Stat(cfgPath + ".bak"); !os.IsNotExist(bakErr) {
+			t.Errorf("FIFO rejection must not create .bak, stat err = %v", bakErr)
+		}
+	})
+
+	t.Run("atomic write calls chmod before file sync and tolerates parent dir sync errors", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "ident.cfg")
+
+		var events []string
+		c := NewConfigCollectorWithDir(dir)
+		c.chmodFn = func(f *os.File, mode os.FileMode) error {
+			events = append(events, "chmod")
+			return f.Chmod(mode)
+		}
+		c.syncFileFn = func(f *os.File) error {
+			events = append(events, "file_sync")
+			return f.Sync()
+		}
+		c.syncDirFn = func(d string) error {
+			events = append(events, "dir_sync")
+			if d != dir {
+				t.Errorf("syncDir called with %q, want %q", d, dir)
+			}
+			// Verify the target file is already renamed into place when dir sync runs.
+			got, err := os.ReadFile(cfgPath) // #nosec G304 -- test temp dir
+			if err != nil {
+				t.Errorf("expected renamed file to exist before dir sync: %v", err)
+			} else if string(got) != "NAME=\"Ordered\"\n" {
+				t.Errorf("renamed file content before dir sync = %q, want NAME=\"Ordered\"\\n", string(got))
+			}
+			return syscall.EINVAL
+		}
+
+		if err := c.writeBootConfigFileAtomic(cfgPath, []byte("NAME=\"Ordered\"\n"), 0o600); err != nil {
+			t.Fatalf("writeBootConfigFileAtomic unexpected error despite dir sync EINVAL: %v", err)
+		}
+
+		wantEvents := []string{"chmod", "file_sync", "dir_sync"}
+		if strings.Join(events, ",") != strings.Join(wantEvents, ",") {
+			t.Errorf("atomic write event order = %v, want %v", events, wantEvents)
+		}
+
+		// Also exercise the real syncParentDir implementation against the temp dir.
+		if err := syncParentDir(dir); err != nil {
+			t.Errorf("syncParentDir(%q) unexpected error: %v", dir, err)
 		}
 	})
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
@@ -85,19 +86,22 @@ func lockBootConfigPath(path string) func() {
 	}
 }
 
-// validateBootConfigValue rejects characters that could corrupt a double-quoted
-// Unraid INI boot config file or inject unintended directives.
+// validateBootConfigValue rejects invalid UTF-8 and characters that could
+// corrupt a double-quoted Unraid INI boot config file or inject unintended
+// directives.
 func validateBootConfigValue(field, value string) error {
 	if len(value) > maxBootConfigValueLength {
 		return fmt.Errorf("%w: %s exceeds maximum length of %d bytes", ErrInvalidBootConfigValue, field, maxBootConfigValueLength)
 	}
-	for i := 0; i < len(value); i++ {
-		b := value[i]
-		if b < 0x20 || b == 0x7f {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: %s contains invalid UTF-8", ErrInvalidBootConfigValue, field)
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return fmt.Errorf("%w: %s contains disallowed control character", ErrInvalidBootConfigValue, field)
 		}
-		if b == '"' || b == '\\' {
-			return fmt.Errorf("%w: %s contains disallowed character %q", ErrInvalidBootConfigValue, field, b)
+		if r == '"' || r == '\\' {
+			return fmt.Errorf("%w: %s contains disallowed character %q", ErrInvalidBootConfigValue, field, r)
 		}
 	}
 	return nil
@@ -130,6 +134,9 @@ func (c *ConfigCollector) patchBootConfigFile(path string, updates []bootConfigU
 		}
 		if info.IsDir() {
 			return fmt.Errorf("boot config path is a directory: %s", path)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to patch non-regular boot config file: %s", path)
 		}
 		if len(updates) == 0 {
 			return nil
@@ -186,7 +193,14 @@ func readBootConfigFileBounded(path string, maxSize int64) ([]byte, error) {
 		}
 	}()
 
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxSize {
+	stat, statErr := f.Stat()
+	if statErr != nil {
+		return nil, statErr
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular boot config file: %s", path)
+	}
+	if stat.Size() > maxSize {
 		return nil, fmt.Errorf("boot config file exceeds maximum size of %d bytes", maxSize)
 	}
 
@@ -202,8 +216,8 @@ func readBootConfigFileBounded(path string, maxSize int64) ([]byte, error) {
 
 func (c *ConfigCollector) writeBootConfigBackupBestEffort(backupPath string, origBytes []byte, mode os.FileMode) {
 	if info, err := os.Lstat(backupPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-			logger.Warning("Config: Skipping backup for %s because backup path is a symlink or directory", backupPath)
+		if !info.Mode().IsRegular() {
+			logger.Warning("Config: Skipping backup for %s because backup path is not a regular file", backupPath)
 			return
 		}
 	} else if !os.IsNotExist(err) {
@@ -234,10 +248,6 @@ func (c *ConfigCollector) writeBootConfigFileAtomic(path string, data []byte, mo
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
 
 	chmod := c.chmodFn
 	if chmod == nil {
@@ -249,6 +259,15 @@ func (c *ConfigCollector) writeBootConfigFileAtomic(path string, data []byte, mo
 		logger.Debug("Config: Unable to set file mode %o on %s (tolerable on FAT32): %v", mode, tmpPath, err)
 	}
 
+	syncFile := c.syncFileFn
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+	if err := syncFile(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -256,7 +275,31 @@ func (c *ConfigCollector) writeBootConfigFileAtomic(path string, data []byte, mo
 		return err
 	}
 	cleanup = false
+
+	syncDir := c.syncDirFn
+	if syncDir == nil {
+		syncDir = syncParentDir
+	}
+	if err := syncDir(dir); err != nil {
+		// Some filesystems do not support fsync on directory descriptors; tolerate
+		// unsupported-fs errors after the atomic rename has already succeeded.
+		logger.Debug("Config: Unable to sync directory %s (tolerable on unsupported filesystems): %v", dir, err)
+	}
 	return nil
+}
+
+func syncParentDir(dir string) error {
+	// #nosec G304 -- dir is filepath.Dir of a validated boot config path
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 type bootConfigLine struct {

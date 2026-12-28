@@ -167,10 +167,19 @@ func (c *Client) Connect(ctx context.Context) error {
 		return nil
 	}
 
+	cleanSession := c.config.CleanSession
+	if !cleanSession && c.shouldReconcileRetained() {
+		// MQTT 3.1.1 retained reconciliation subscribes to wildcard cleanup filters
+		// without unsubscribing after replay completes, relying on CleanSession=true
+		// so the broker expires those temporary subscriptions on disconnect.
+		logger.Info("MQTT: Enabling clean session for retained record reconciliation (configured clean_session=false overridden)")
+		cleanSession = true
+	}
+
 	opts := pahomqtt.NewClientOptions()
 	opts.AddBroker(c.config.Broker)
 	opts.SetClientID(c.clientID())
-	opts.SetCleanSession(c.config.CleanSession || c.shouldReconcileRetained())
+	opts.SetCleanSession(cleanSession)
 	opts.SetAutoReconnect(c.config.AutoReconnect)
 	opts.SetConnectTimeout(time.Duration(c.config.ConnectTimeout) * time.Second)
 	opts.SetWriteTimeout(5 * time.Second)
