@@ -86,7 +86,7 @@ func (c *Client) publishPSUDiscovery(ctx context.Context, status *dto.PSUStatus)
 			if sensor.Value == nil {
 				continue
 			}
-			id := "psu_" + sanitizeID(dev.ID) + "_" + sanitizeID(sensor.Name)
+			id := sanitizeHADiscoveryID("psu_" + sanitizeID(dev.ID) + "_" + sanitizeID(sensor.Name))
 			// Retain attempted IDs even if cancellation interrupts this snapshot,
 			// so the next completed snapshot can remove partially published configs.
 			c.psuDiscoveryIDs[id] = true
