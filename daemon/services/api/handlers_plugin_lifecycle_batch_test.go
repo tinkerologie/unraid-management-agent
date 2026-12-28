@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -20,23 +18,6 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
-
-func (f *apiPluginFixture) addInvalidMarker(t *testing.T, targetFilename, version, summary string) {
-	t.Helper()
-	payload, err := json.Marshal(struct {
-		Version string `json:"version"`
-		Summary string `json:"summary"`
-	}{
-		Version: version,
-		Summary: summary,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(f.candidateDir, targetFilename+".invalid"), payload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestPluginUpdateAllRESTAuthReadOnlyAndZeroEligible(t *testing.T) {
 	for _, tc := range []struct {

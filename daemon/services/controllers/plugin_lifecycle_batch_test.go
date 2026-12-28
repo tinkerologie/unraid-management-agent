@@ -2,10 +2,7 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,23 +13,6 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
-
-func (f *pluginLifecycleFixture) addInvalidMarker(t *testing.T, targetFilename, version, summary string) {
-	t.Helper()
-	payload, err := json.Marshal(struct {
-		Version string `json:"version"`
-		Summary string `json:"summary"`
-	}{
-		Version: version,
-		Summary: summary,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(f.candidateDir, targetFilename+".invalid"), payload, 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestPluginLifecycleUpdateAllZeroEligibleAndConcurrency(t *testing.T) {
 	f := newPluginLifecycleFixture(t)
