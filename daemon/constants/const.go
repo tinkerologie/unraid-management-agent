@@ -14,6 +14,8 @@ const (
 	MoverProgress = "/usr/local/emhttp/state/mover.ini"
 	// DisksIni is the path to the Unraid disks.ini configuration file.
 	DisksIni = "/var/local/emhttp/disks.ini"
+	// DevsIni is the path to the Unraid devs.ini assignable disks file.
+	DevsIni = "/var/local/emhttp/devs.ini"
 	// SharesIni is the path to the Unraid shares.ini configuration file.
 	SharesIni = "/var/local/emhttp/shares.ini"
 	// NetworkIni is the path to the Unraid network.ini configuration file.
