@@ -874,6 +874,18 @@ spundown="0"
 	})
 
 	t.Run("cancellation aborts real blocking lsblk subprocess promptly", func(t *testing.T) {
+		t.Cleanup(func() {
+			defaultLSBLKGuard.mu.Lock()
+			inFlightDone := defaultLSBLKGuard.done
+			defaultLSBLKGuard.mu.Unlock()
+			if inFlightDone != nil {
+				select {
+				case <-inFlightDone:
+				case <-time.After(3 * time.Second):
+					t.Errorf("timed out waiting for canceled fake lsblk subprocess to reap")
+				}
+			}
+		})
 		binDir := t.TempDir()
 		markerPath := filepath.Join(binDir, "lsblk-started")
 		scriptPath := filepath.Join(binDir, "lsblk")

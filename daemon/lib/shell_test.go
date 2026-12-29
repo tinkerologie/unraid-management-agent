@@ -358,6 +358,11 @@ func TestExecCommandStdoutGuarded(t *testing.T) {
 		if out != "stdout_only\n" {
 			t.Errorf("stdout = %q, want %q", out, "stdout_only\n")
 		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("done channel must already be closed when ExecCommandStdoutGuarded returns normally")
+		}
 		waitDone(t, done)
 	})
 

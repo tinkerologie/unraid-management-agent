@@ -388,8 +388,11 @@ func ExecCommandStdoutGuarded(ctx context.Context, timeout time.Duration, comman
 
 	result := make(chan error, 1)
 	go func() {
-		result <- cmd.Wait()
+		err := cmd.Wait()
+		// Close done before sending the wait result so callers receiving a
+		// normal completion immediately observe <-done as closed without a race.
 		close(done)
+		result <- err
 	}()
 
 	var waitErr error
