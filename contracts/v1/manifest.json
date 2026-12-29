@@ -284,6 +284,80 @@
       "sha256": "2b834dd1c046bdbfc1b3cc348e479d2dfa8ca2a41b239e855a653760fb2b43fb"
     },
     {
+      "id": "flash-backup-conflict",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/system/flash/backup",
+      "status": 409,
+      "model": "dto.Response",
+      "case": "Concurrent flash backup rejected by single-flight lock",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "flash-backup-conflict.json",
+      "sha256": "952023403e42f93c601a5482470e89df34b76daada959ea0cdb2bbbef60dfde4",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "flash-backup-create",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/system/flash/backup",
+      "status": 200,
+      "model": "dto.FlashBackupResponse",
+      "case": "Atomically save a pure-Go ZIP backup of /boot into a validated /mnt directory and return metadata",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "flash-backup-create.json",
+      "sha256": "48a70ceb8239836f22a4d797930b6561657c90fb59cfb2972e0c9f1a60844959",
+      "normalized_fields": [
+        "/path",
+        "/sha256",
+        "/duration_ms"
+      ]
+    },
+    {
+      "id": "flash-backup-insufficient-storage",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/system/flash/backup",
+      "status": 507,
+      "model": "dto.Response",
+      "case": "Flash backup rejected when destination free space is below 1.5x included /boot size",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "flash-backup-insufficient-storage.json",
+      "sha256": "0b863a2ee87261bd9af66132a4035657f0fdd8300c227e05d4c32978a06b881a",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "flash-backup-invalid-destination",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/system/flash/backup",
+      "status": 400,
+      "model": "dto.Response",
+      "case": "Flash backup rejected when destination_dir contains traversal segments",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "flash-backup-invalid-destination.json",
+      "sha256": "25fdee108e1d684893b680de3efbf89d4f960a4eed1c943903d09fca3da6e7d0",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
       "id": "mover-active-no-progress",
       "transport": "rest",
       "method": "GET",

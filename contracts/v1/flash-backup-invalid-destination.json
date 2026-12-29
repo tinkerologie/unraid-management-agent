@@ -1,0 +1,5 @@
+{
+  "success": false,
+  "message": "invalid request: destination_dir must not contain path traversal segments",
+  "timestamp": "2000-01-01T00:00:00Z"
+}

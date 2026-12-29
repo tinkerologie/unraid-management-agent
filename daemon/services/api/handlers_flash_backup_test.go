@@ -86,7 +86,7 @@ func TestFlashBackupAuthAndReadOnlyEnforcement(t *testing.T) {
 
 	t.Run("no token configured returns 403 even with ALLOW_UNAUTHENTICATED_WRITES=true", func(t *testing.T) {
 		srv := newFlashBackupTestServer(t, domain.Config{
-			APIToken:                 "",
+			APIToken:                   "",
 			AllowUnauthenticatedWrites: true,
 		}, controllers.FlashBackupOptions{
 			BootDir:   bootDir,

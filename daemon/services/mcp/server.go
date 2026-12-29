@@ -127,6 +127,8 @@ type Server struct {
 	systemSettingsController *controllers.SystemSettingsController
 	upsConfigMu              sync.RWMutex
 	upsConfigController      *controllers.UPSConfigController
+	flashBackupMu            sync.RWMutex
+	flashBackupController    *controllers.FlashBackupController
 	assignableDisksMu        sync.RWMutex
 	assignableDisksProvider  *collectors.AssignableDisksProvider
 	toolsListLoggedSessions  sync.Map
@@ -151,6 +153,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.pluginLifecycleService = apiServer.PluginLifecycle()
 		s.systemSettingsController = apiServer.GetSystemSettingsController()
 		s.upsConfigController = apiServer.GetUPSConfigController()
+		s.flashBackupController = apiServer.GetFlashBackupController()
 		s.assignableDisksProvider = apiServer.GetAssignableDisksProvider()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
@@ -168,6 +171,13 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 			AgentPort: port,
 		})
 		s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{})
+		var sysFn func() *dto.SystemInfo
+		if cacheProvider != nil {
+			sysFn = cacheProvider.GetSystemCache
+		}
+		s.flashBackupController = controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			SystemInfoFn: sysFn,
+		})
 		s.assignableDisksProvider = collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{})
 	}
 	return s
@@ -373,6 +383,7 @@ func (s *Server) Initialize() error {
 	s.registerTuningTools()
 	s.registerSystemSettingsTools()
 	s.registerUPSConfigTools()
+	s.registerFlashBackupTools()
 	s.registerAssignableDisksTools()
 	s.registerNotificationTools()
 

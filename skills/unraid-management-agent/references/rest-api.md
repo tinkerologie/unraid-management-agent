@@ -31,6 +31,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/array/parity-check/history`, `/array/parity-check/schedule` | Parity history / schedule |
 | `/settings/system`, `/settings/docker`, `/settings/vm`, `/settings/disks`, `/settings/ups` | Settings & built-in `apcupsd` UPS configuration |
 | `/system/flash` | USB flash drive health |
+| `/system/flash/backup` | Stream a pure-Go ZIP backup of `/boot` (verified bearer `API_TOKEN` required) |
 | `/user-scripts` | User Scripts list |
 | `/healthchecks`, `/healthchecks/status`, `/healthchecks/history` | Health checks |
 
@@ -47,6 +48,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/array/slots/{slot}` (PUT / DELETE) ⚠️ | Assign / unassign stopped-array Data or Parity slot via `emhttpd` (verified bearer token required; REST-only) |
 | `/array/parity-check/start` `/stop` `/pause` `/resume` | Parity check control |
 | `/system/reboot` ⚠️, `/system/shutdown` ⚠️ | Reboot / power off |
+| `/system/flash/backup` (POST) | Atomically save a pure-Go ZIP backup of `/boot` (`0600`) under `/mnt/...` and return metadata + SHA-256 (verified bearer `API_TOKEN` required) |
 | `/user-scripts/{name}/execute` ⚠️ | Run a user script |
 | `/notifications` (POST) | Create notification (supports `if_unique`) |
 | `/notifications/{id}/archive`, `/notifications/archive/all`, `/notifications/archive/batch` | Archive one / all (optional `importance`) / batch of notifications |

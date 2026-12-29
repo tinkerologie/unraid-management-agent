@@ -1,0 +1,5 @@
+{
+  "success": false,
+  "message": "insufficient storage: destination has 4096 bytes available, need at least 12288 bytes (1.5x 8192 included boot bytes)",
+  "timestamp": "2000-01-01T00:00:00Z"
+}

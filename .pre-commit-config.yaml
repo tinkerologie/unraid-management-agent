@@ -180,7 +180,7 @@ repos:
       - id: codespell
         name: Code Spell Checker
         args:
-          - --ignore-words-list=crate,nd,sav,fo,ue,numer,unexpect,aNULL,socio,socio-economic,hax,publishErr,implementors,unparseable,ser
+          - --ignore-words-list=crate,nd,sav,fo,ue,numer,unexpect,aNULL,socio,socio-economic,hax,publishErr,implementors,unparseable,ser,flate
           - --skip="*.sum,*.lock,*.json,*.mod,coverage.html,CODE_OF_CONDUCT.md"
           - --quiet-level=2
 
