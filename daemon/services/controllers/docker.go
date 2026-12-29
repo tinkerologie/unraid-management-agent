@@ -520,12 +520,18 @@ func (dc *DockerController) GetContainerSize(containerRef string) (*dto.Containe
 		sizeRootFs = *containerInfo.SizeRootFs
 	}
 
+	var sizeLog *int64
+	if isLocalDockerDaemon(dc.client.DaemonHost()) {
+		sizeLog = containerLogSizeBytes(containerInfo.LogPath)
+	}
+
 	return &dto.ContainerSizeInfo{
 		ContainerID:   shortID(containerInfo.ID),
 		ContainerName: containerName,
 		SizeRw:        sizeRw,
 		SizeRootFs:    sizeRootFs,
 		ImageSize:     imageSize,
+		SizeLog:       sizeLog,
 		SizeDisplay:   formatBytes(sizeRootFs),
 		Timestamp:     time.Now(),
 	}, nil

@@ -10,11 +10,16 @@ import (
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
+
+// dockerDetailLANIPFn resolves the server's primary LAN IP for WebUI placeholder
+// expansion during live container detail fallback; tests may swap it.
+var dockerDetailLANIPFn = collectors.GetPrimaryLANIP
 
 // GetDockerContainer resolves the live identity before using collected data.
 // Docker can replace a container under the same name between collections.
@@ -27,6 +32,13 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	}
 	info, inspected := live.info, live.inspected
 	lib.ApplyComposeMetadata(&info, inspected.Config.Labels)
+	if live.fromInspect || info.ManagedBy == "" {
+		templatesDir := ""
+		if live.local {
+			templatesDir = s.dockerUserTemplatesDir()
+		}
+		collectors.EnrichContainerFromTemplates(ctx, &info, inspected.Config.Labels, templatesDir, dockerDetailLANIPFn)
+	}
 
 	health := controllers.ExtractContainerHealth(inspected.State)
 	detail := &dto.ContainerDetail{
@@ -40,12 +52,22 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	return detail, nil
 }
 
+func (s *Server) dockerUserTemplatesDir() string {
+	if s.communityAppsService != nil {
+		if dir := s.communityAppsService.UserTemplatesDir(); dir != "" {
+			return dir
+		}
+	}
+	return constants.DockerUserTemplatesDir
+}
+
 // liveContainer is a live Docker container with its collected or freshly
 // derived info.
 type liveContainer struct {
-	info      dto.ContainerInfo
-	inspected container.InspectResponse
-	local     bool // the Engine runs on this host
+	info        dto.ContainerInfo
+	inspected   container.InspectResponse
+	local       bool // the Engine runs on this host
+	fromInspect bool // true when info was built from live inspect rather than collector cache
 }
 
 // liveDockerContainer inspects ref, which Docker resolves as a name, ID or
@@ -84,6 +106,7 @@ func (s *Server) liveDockerContainer(ctx context.Context, ref string) (*liveCont
 		live.info = collectors.DockerContainerInfoFromInspect(inspected)
 		live.info.ResourceIcon = s.resourceIcons.Docker(name, inspected.Config.Labels)
 		collectors.ApplyDockerAutostartInfo(&live.info)
+		live.fromInspect = true
 	}
 	return live, nil
 }
