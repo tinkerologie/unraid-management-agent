@@ -149,3 +149,11 @@ _Avoid_: Plugin update check, Community Applications install attempt.
 **Protected plugin**:
 A core Unraid plugin (`unRAIDServer`, `unRAIDServer-`, `dynamix`) or the Management Agent itself (`unraid-management-agent`) that the Management Agent refuses to install over, update, or remove, directing the operator to Unraid's native Plugin Manager instead.
 _Avoid_: Built-in plugin when referring to lifecycle mutation guardrails.
+
+**Persistent service configuration**:
+Service settings applied through Unraid's management daemon (`emhttpd`) so both live runtime state and the boot config file stay synchronized across reboots.
+_Avoid_: Transient service action, boot-config-only edit.
+
+**Transient service action**:
+Starting, stopping, or restarting a running service daemon without altering its persisted boot configuration.
+_Avoid_: Persistent service configuration.

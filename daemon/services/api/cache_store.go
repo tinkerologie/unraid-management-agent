@@ -340,3 +340,14 @@ func (c *CacheStore) GetNetworkServicesCache() *dto.NetworkServicesStatus {
 	c.networkServicesCache.Store(status)
 	return status
 }
+
+// SetNetworkServicesCache replaces the cached network services status snapshot.
+func (c *CacheStore) SetNetworkServicesCache(status *dto.NetworkServicesStatus) {
+	c.networkServicesCache.Store(status)
+}
+
+// InvalidateNetworkServicesCache clears the cached network services status so
+// the next read refreshes immediately.
+func (c *CacheStore) InvalidateNetworkServicesCache() {
+	c.networkServicesCache.Store(nil)
+}

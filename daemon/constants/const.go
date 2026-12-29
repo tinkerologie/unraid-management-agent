@@ -57,6 +57,10 @@ const (
 
 	// DynamixCfg is the path to the dynamix plugin configuration (contains temp thresholds).
 	DynamixCfg = "/boot/config/plugins/dynamix/dynamix.cfg"
+	// TimezonesKeyPath is the path to Unraid's selectable timezone table (IANA|Display Label).
+	TimezonesKeyPath = "/usr/local/emhttp/plugins/dynamix/include/timezones.key"
+	// ResetTZScript is Unraid's best-effort timezone watcher reset script.
+	ResetTZScript = "/usr/local/emhttp/plugins/dynamix/include/ResetTZ.php"
 	// ParityCheckCron is the path to the parity check schedule cron file.
 	ParityCheckCron = "/boot/config/plugins/dynamix/parity-check.cron"
 	// ParityChecksLog is the path to the parity check history log.
@@ -105,6 +109,8 @@ const (
 	ZfsBin = "/usr/sbin/zfs"
 	// PluginBin is the path to the Unraid plugin management binary.
 	PluginBin = "/usr/local/sbin/plugin"
+	// PHPBin is the path to the PHP CLI binary used to run Dynamix scripts.
+	PHPBin = "/usr/bin/php"
 	// VirtCloneBin is the path to the virt-clone binary.
 	VirtCloneBin = "/usr/bin/virt-clone"
 	// RcUnassignedBin is the Unassigned Devices plugin control script used to
