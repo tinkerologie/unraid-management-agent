@@ -1,0 +1,49 @@
+{
+  "device_type": "usb",
+  "device": "sda1",
+  "filesystem": "vfat",
+  "boot_eligible": true,
+  "enable_boot_transfer": true,
+  "boot_size_default_mib": 16384,
+  "array_stopped": true,
+  "reserved_names": [
+    "flash",
+    "user",
+    "boot",
+    "disk0"
+  ],
+  "booted_from_flash_with_internal_boot_setup": true,
+  "candidate_drives": [
+    {
+      "id": "Samsung_SSD_980_PRO_2TB_S5GXNX0R999999",
+      "name": "dev1",
+      "device": "nvme1n1",
+      "model": "Samsung SSD 980 PRO 2TB",
+      "serial_number": "S5GXNX0R999999",
+      "size_bytes": 2000398934016,
+      "interface_type": "nvme",
+      "eligible": true,
+      "warnings": [
+        "Drive has 1 existing partition (nvme1n1p1); existing data will be erased if used for internal boot"
+      ]
+    },
+    {
+      "id": "Tiny_SSD_8GB_SNTINY01",
+      "name": "dev2",
+      "device": "sde",
+      "model": "Tiny SSD 8GB",
+      "serial_number": "SNTINY01",
+      "size_bytes": 8589934592,
+      "interface_type": "sata",
+      "eligible": false,
+      "warnings": [
+        "Capacity (8192 MiB) is below the default internal boot size (16384 MiB)"
+      ]
+    }
+  ],
+  "drive_warnings": [
+    "nvme1n1: Drive has 1 existing partition (nvme1n1p1); existing data will be erased if used for internal boot",
+    "sde: Capacity (8192 MiB) is below the default internal boot size (16384 MiB)"
+  ],
+  "timestamp": "2026-01-01T00:00:00Z"
+}

@@ -66,7 +66,7 @@ func restMethodContract(id, method, path, body, model, description string, statu
 }
 
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts(), flashBackupContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts(), flashBackupContracts(), hardwareCPUBootContracts())
 }
 
 func diskAndArraySlotContracts() []contractCapture {
@@ -980,5 +980,163 @@ func flashBackupContracts() []contractCapture {
 		invalidDestCase,
 		conflictCase,
 		lowSpaceCase,
+	}
+}
+
+func hardwareCPUBootContracts() []contractCapture {
+	configureHardwareInventory := func(t *testing.T, s *Server) {
+		t.Helper()
+		tmp := t.TempDir()
+		pciDir := filepath.Join(tmp, "pci")
+		usbDir := filepath.Join(tmp, "usb")
+		if err := os.MkdirAll(pciDir, 0o750); err != nil {
+			t.Fatalf("mkdir pci: %v", err)
+		}
+		if err := os.MkdirAll(usbDir, 0o750); err != nil {
+			t.Fatalf("mkdir usb: %v", err)
+		}
+
+		writeFixturePCIDevice(t, pciDir, "0000:00:00.0", "0x8086", "0x191f", "0x060000", "", "0")
+		writeFixturePCIDevice(t, pciDir, "0000:01:00.0", "0x10de", "0x1b80", "0x030000", "vfio-pci", "12")
+		writeFixturePCIDevice(t, pciDir, "0000:01:00.1", "0x10de", "0x10f0", "0x040300", "snd_hda_intel", "12")
+
+		vfioCfg := filepath.Join(tmp, "vfio-pci.cfg")
+		if err := os.WriteFile(vfioCfg, []byte("BIND=\"0000:01:00.0|10de:1b80 0000:01:00.1|10de:10f0\"\n"), 0o600); err != nil {
+			t.Fatalf("write vfio-pci.cfg: %v", err)
+		}
+
+		writeFixtureUSBDevice(t, usbDir, "usb1", map[string]string{
+			"busnum":       "1",
+			"devnum":       "1",
+			"idVendor":     "1d6b",
+			"idProduct":    "0002",
+			"manufacturer": "Linux Foundation",
+			"product":      "2.0 root hub",
+			"speed":        "480",
+			"bDeviceClass": "09",
+			"bMaxPower":    "0mA",
+			"serial":       "CONTRACT-SECRET-ROOT-SERIAL",
+		})
+		writeFixtureUSBDevice(t, usbDir, "1-2", map[string]string{
+			"busnum":       "1",
+			"devnum":       "2",
+			"idVendor":     "0781",
+			"idProduct":    "5567",
+			"manufacturer": "SanDisk",
+			"product":      "Cruzer Blade",
+			"speed":        "480",
+			"bDeviceClass": "00",
+			"bMaxPower":    "200mA",
+			"serial":       "CONTRACT-SECRET-USB-SERIAL",
+		})
+		writeFixtureUSBDevice(t, usbDir, "1-2:1.0", map[string]string{
+			"bInterfaceClass": "08",
+		})
+
+		s.SetHardwareInventoryProvider(collectors.NewHardwareInventoryProvider(collectors.HardwareInventoryOptions{
+			SysPCIDir:  pciDir,
+			SysUSBDir:  usbDir,
+			VFIOPciCfg: vfioCfg,
+			RunLspci:   func(_ context.Context) (string, error) { return sampleAPILspciOutput, nil },
+			RunLsusb:   func(_ context.Context) (string, error) { return sampleAPILsusbOutput, nil },
+			Now:        func() time.Time { return contractTime },
+		}))
+	}
+
+	configureBoot := func(varContent string, devsContent *string, runLSBLK func(context.Context) (string, error)) func(*testing.T, *Server) {
+		return func(t *testing.T, s *Server) {
+			t.Helper()
+			dir := t.TempDir()
+			varPath := filepath.Join(dir, "var.ini")
+			if err := os.WriteFile(varPath, []byte(varContent), 0o600); err != nil {
+				t.Fatalf("write var.ini: %v", err)
+			}
+			devsPath := filepath.Join(dir, "devs.ini")
+			if devsContent != nil {
+				if err := os.WriteFile(devsPath, []byte(*devsContent), 0o600); err != nil {
+					t.Fatalf("write devs.ini: %v", err)
+				}
+			}
+			s.SetBootInfoProvider(collectors.NewBootInfoProvider(collectors.BootInfoOptions{
+				VarIniPath:  varPath,
+				DevsIniPath: devsPath,
+				DetectBoot: func() *dto.BootInfo {
+					return &dto.BootInfo{DeviceType: "usb", Device: "sda1", FileSystem: "vfat"}
+				},
+				RunLSBLK: runLSBLK,
+				Now:      func() time.Time { return contractTime },
+			}))
+		}
+	}
+
+	pkg0Power := 42.5
+	pkg0Temp := 48.0
+	pkg1Power := 38.2
+	pkg1Temp := 46.5
+	totalPower := 80.7
+	dramPower := 6.4
+	mbTemp := 34.0
+	sysTelemetry := &dto.SystemInfo{
+		Hostname:        "tower",
+		Version:         "7.3.1",
+		AgentVersion:    "2026.12.01",
+		Uptime:          86400,
+		CPUUsage:        37.5,
+		CPUModel:        "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz",
+		CPUCores:        40,
+		CPUThreads:      80,
+		CPUMHz:          2500.0,
+		CPUTemp:         48.0,
+		CPUPowerWatts:   &totalPower,
+		DRAMPowerWatts:  &dramPower,
+		MotherboardTemp: &mbTemp,
+		CPUBreakdown: &dto.CPUBreakdown{
+			User:    25.4,
+			Nice:    0.2,
+			System:  8.1,
+			Idle:    62.5,
+			IOWait:  2.3,
+			IRQ:     0.1,
+			SoftIRQ: 1.2,
+			Steal:   0.2,
+			Guest:   0.0,
+		},
+		CPUPackages: []dto.CPUPackageInfo{
+			{ID: 0, Name: "package-0", PowerWatts: &pkg0Power, TempCelsius: &pkg0Temp},
+			{ID: 1, Name: "package-1", PowerWatts: &pkg1Power, TempCelsius: &pkg1Temp},
+		},
+		RAMUsage:   50.0,
+		RAMTotal:   68719476736,
+		RAMUsed:    34359738368,
+		RAMFree:    34359738368,
+		RAMUsedMB:  32768.0,
+		RAMTotalMB: 65536.0,
+		Swappiness: 60,
+		Fans:       []dto.FanInfo{},
+		Timestamp:  contractTime,
+	}
+
+	devs73 := apiSampleBootDevsIni
+	return []contractCapture{
+		restMethodContract("hardware-pci", http.MethodGet, "/hardware/pci", "", "dto.PCIDeviceList",
+			"Host PCI devices from sysfs with IOMMU group 0, active driver, VFIO flags, and lspci names", 200,
+			configureHardwareInventory, "object", "list", "zero", "omitted"),
+		restMethodContract("hardware-pci-vfio-only", http.MethodGet, "/hardware/pci?vfio_only=true", "", "dto.PCIDeviceList",
+			"Host PCI devices filtered to VFIO-bound or VFIO-configured functions", 200,
+			configureHardwareInventory, "object", "list"),
+		restMethodContract("hardware-usb", http.MethodGet, "/hardware/usb", "", "dto.USBDeviceList",
+			"Privacy-safe host USB devices from sysfs enriched with lsusb descriptions and zero serial exposure", 200,
+			configureHardwareInventory, "object", "list", "omitted"),
+		syntheticContract(restContract("system-cpu-telemetry", "/system", "dto.SystemInfo",
+			"System metrics with additive /proc/stat cpu_breakdown and multi-socket cpu_packages telemetry", 200,
+			func(s *Server) { s.systemCache.Store(sysTelemetry) }, "object", "list", "zero", "omitted")),
+		restMethodContract("system-boot-eligible", http.MethodGet, "/system/boot", "", "dto.SystemBootInfo",
+			"Unraid 7.3+ read-only internal boot eligibility flags, flash setup detection, and candidate drive warnings", 200,
+			configureBoot(apiSampleBootVarIni73, &devs73, func(context.Context) (string, error) { return apiSampleBootLSBLK, nil }),
+			"object", "list"),
+		restMethodContract("system-boot-legacy", http.MethodGet, "/system/boot", "", "dto.SystemBootInfo",
+			"Unraid 6.12/7.2 graceful fallback omitting 7.3+ internal-boot keys when absent", 200,
+			configureBoot(apiSampleBootVarIniLegacy, nil, func(context.Context) (string, error) { return "", errors.New("lsblk unavailable") }),
+			"object", "list", "omitted"),
 	}
 }

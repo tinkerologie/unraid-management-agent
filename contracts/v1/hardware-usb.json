@@ -1,0 +1,30 @@
+{
+  "devices": [
+    {
+      "bus": 1,
+      "device": 1,
+      "vendor_id": "1d6b",
+      "product_id": "0002",
+      "manufacturer": "Linux Foundation",
+      "product": "2.0 root hub",
+      "description": "Linux Foundation 2.0 root hub",
+      "speed": "480",
+      "class": "09",
+      "max_power": "0mA"
+    },
+    {
+      "bus": 1,
+      "device": 2,
+      "vendor_id": "0781",
+      "product_id": "5567",
+      "manufacturer": "SanDisk",
+      "product": "Cruzer Blade",
+      "description": "SanDisk Corp. Cruzer Blade",
+      "speed": "480",
+      "class": "00",
+      "max_power": "200mA"
+    }
+  ],
+  "count": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}

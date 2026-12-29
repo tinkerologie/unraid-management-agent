@@ -4,6 +4,11 @@ package dto
 // MCPEmptyArgs represents tool arguments for tools that require no parameters.
 type MCPEmptyArgs struct{}
 
+// MCPPCIArgs represents arguments for host PCI device inventory queries.
+type MCPPCIArgs struct {
+	VFIOOnly bool `json:"vfio_only,omitempty" jsonschema:"When true, return only VFIO-bound or VFIO-configured PCI devices"`
+}
+
 // MCPDiskArgs represents arguments for disk-related tools.
 type MCPDiskArgs struct {
 	DiskID       string `json:"disk_id,omitempty" jsonschema:"The disk identifier (e.g. disk1, cache, parity)"`

@@ -105,33 +105,37 @@ type SystemControllerInterface interface {
 
 // Server represents the MCP server that exposes Unraid capabilities to AI agents.
 type Server struct {
-	ctx                      *domain.Context
-	mcpServer                *mcp.Server
-	httpHandler              *mcp.StreamableHTTPHandler
-	statelessHTTPHandler     *mcp.StreamableHTTPHandler
-	cacheProvider            CacheProvider
-	alertEngine              *alerting.Engine
-	alertStore               *alerting.Store
-	watchdogRunner           *watchdog.Runner
-	watchdogStore            *watchdog.Store
-	systemController         SystemControllerInterface
-	fanController            *controllers.FanController
-	cpuController            *controllers.CPUController
-	tuningController         *controllers.TuningController
-	agentSvc                 *agent.Service
-	toolPolicyStore          *ToolPolicyStore
-	communityAppsCatalog     *communityapps.Catalog
-	communityAppsService     *communityapps.Service
-	pluginLifecycleService   *controllers.PluginLifecycleService
-	systemSettingsMu         sync.RWMutex
-	systemSettingsController *controllers.SystemSettingsController
-	upsConfigMu              sync.RWMutex
-	upsConfigController      *controllers.UPSConfigController
-	flashBackupMu            sync.RWMutex
-	flashBackupController    *controllers.FlashBackupController
-	assignableDisksMu        sync.RWMutex
-	assignableDisksProvider  *collectors.AssignableDisksProvider
-	toolsListLoggedSessions  sync.Map
+	ctx                       *domain.Context
+	mcpServer                 *mcp.Server
+	httpHandler               *mcp.StreamableHTTPHandler
+	statelessHTTPHandler      *mcp.StreamableHTTPHandler
+	cacheProvider             CacheProvider
+	alertEngine               *alerting.Engine
+	alertStore                *alerting.Store
+	watchdogRunner            *watchdog.Runner
+	watchdogStore             *watchdog.Store
+	systemController          SystemControllerInterface
+	fanController             *controllers.FanController
+	cpuController             *controllers.CPUController
+	tuningController          *controllers.TuningController
+	agentSvc                  *agent.Service
+	toolPolicyStore           *ToolPolicyStore
+	communityAppsCatalog      *communityapps.Catalog
+	communityAppsService      *communityapps.Service
+	pluginLifecycleService    *controllers.PluginLifecycleService
+	systemSettingsMu          sync.RWMutex
+	systemSettingsController  *controllers.SystemSettingsController
+	upsConfigMu               sync.RWMutex
+	upsConfigController       *controllers.UPSConfigController
+	flashBackupMu             sync.RWMutex
+	flashBackupController     *controllers.FlashBackupController
+	assignableDisksMu         sync.RWMutex
+	assignableDisksProvider   *collectors.AssignableDisksProvider
+	hardwareInventoryMu       sync.RWMutex
+	hardwareInventoryProvider *collectors.HardwareInventoryProvider
+	bootInfoMu                sync.RWMutex
+	bootInfoProvider          *collectors.BootInfoProvider
+	toolsListLoggedSessions   sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
 	networkWriteLock bool
@@ -155,6 +159,8 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.upsConfigController = apiServer.GetUPSConfigController()
 		s.flashBackupController = apiServer.GetFlashBackupController()
 		s.assignableDisksProvider = apiServer.GetAssignableDisksProvider()
+		s.hardwareInventoryProvider = apiServer.GetHardwareInventoryProvider()
+		s.bootInfoProvider = apiServer.GetBootInfoProvider()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
@@ -179,6 +185,8 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 			SystemInfoFn: sysFn,
 		})
 		s.assignableDisksProvider = collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{})
+		s.hardwareInventoryProvider = collectors.NewHardwareInventoryProvider(collectors.HardwareInventoryOptions{})
+		s.bootInfoProvider = collectors.NewBootInfoProvider(collectors.BootInfoOptions{})
 	}
 	return s
 }
@@ -385,6 +393,8 @@ func (s *Server) Initialize() error {
 	s.registerUPSConfigTools()
 	s.registerFlashBackupTools()
 	s.registerAssignableDisksTools()
+	s.registerHardwareInventoryTools()
+	s.registerBootInfoTools()
 	s.registerNotificationTools()
 
 	// Both HTTP transports share the same tool registry and policy middleware.
