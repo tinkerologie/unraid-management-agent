@@ -77,14 +77,14 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 		}
 
 		identCfg, _ := c.readIdentCfg()
-		current := c.sshSettingsFromMaps(varIni, identCfg)
+		currentEnabled, currentPort := sshConfigFromMaps(varIni, identCfg)
 
-		effectiveEnabled := current.Enabled
+		effectiveEnabled := currentEnabled
 		if req.Enabled != nil {
 			effectiveEnabled = *req.Enabled
 		}
 
-		effectivePort := current.Port
+		effectivePort := currentPort
 		if req.Port != nil {
 			effectivePort = *req.Port
 		}
@@ -173,21 +173,25 @@ func (c *SystemSettingsController) readSSHSettings() (*dto.SSHSettings, error) {
 	return c.sshSettingsFromMaps(varIni, identCfg), nil
 }
 
-func (c *SystemSettingsController) sshSettingsFromMaps(varIni, identCfg map[string]string) *dto.SSHSettings {
+func sshConfigFromMaps(varIni, identCfg map[string]string) (enabled bool, port int) {
 	useSSHRaw := ""
 	if v, ok := varIni["USE_SSH"]; ok {
 		useSSHRaw = v
 	} else {
 		useSSHRaw = identCfg["USE_SSH"]
 	}
-	enabled := strings.EqualFold(useSSHRaw, "yes")
+	enabled = strings.EqualFold(useSSHRaw, "yes")
 
-	port := defaultSSHPort
+	port = defaultSSHPort
 	portRaw := firstNonEmpty(varIni["PORTSSH"], identCfg["PORTSSH"])
 	if parsed, err := strconv.Atoi(portRaw); err == nil && isValidPort(parsed) {
 		port = parsed
 	}
+	return enabled, port
+}
 
+func (c *SystemSettingsController) sshSettingsFromMaps(varIni, identCfg map[string]string) *dto.SSHSettings {
+	enabled, port := sshConfigFromMaps(varIni, identCfg)
 	return &dto.SSHSettings{
 		Enabled:   enabled,
 		Running:   c.isProcessRunning("sshd"),

@@ -122,6 +122,7 @@ type Server struct {
 	communityAppsCatalog     *communityapps.Catalog
 	communityAppsService     *communityapps.Service
 	pluginLifecycleService   *controllers.PluginLifecycleService
+	systemSettingsMu         sync.RWMutex
 	systemSettingsController *controllers.SystemSettingsController
 	toolsListLoggedSessions  sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
@@ -148,11 +149,16 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
 		var hub *domain.EventBus
+		port := 0
 		if ctx != nil {
 			hub = ctx.Hub
+			port = ctx.Port
 		}
 		s.pluginLifecycleService = controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
 			Hub: hub,
+		})
+		s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			AgentPort: port,
 		})
 	}
 	return s

@@ -289,6 +289,7 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 
 		var resetCalls atomic.Int32
 		var refreshCalls atomic.Int32
+		var resetObservedTZ string
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
 			VarIniPath:        h.varIniPath,
 			IdentCfgPath:      h.identCfgPath,
@@ -299,6 +300,9 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"ntpd": {}} },
 			ResetTZ: func(_ context.Context) error {
 				resetCalls.Add(1)
+				if vals, readErr := parseKeyValueFile(h.varIniPath); readErr == nil {
+					resetObservedTZ = vals["timeZone"]
+				}
 				return errors.New("simulated ResetTZ failure")
 			},
 			OnSettingsUpdated: func() {
@@ -320,6 +324,9 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		}
 		if resetCalls.Load() != 1 {
 			t.Errorf("ResetTZ calls = %d, want 1", resetCalls.Load())
+		}
+		if resetObservedTZ != "America/New_York" {
+			t.Errorf("ResetTZ observed var.ini timeZone = %q, want America/New_York (must run after var.ini convergence)", resetObservedTZ)
 		}
 		if refreshCalls.Load() != 1 {
 			t.Errorf("OnSettingsUpdated calls = %d, want 1", refreshCalls.Load())
@@ -408,7 +415,8 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 			t.Errorf("newDateTime = %q, want %q", form.Get("newDateTime"), manualDT)
 		}
 
-		// Already in manual mode: timezone-only update omits manual_date_time and defaults to server local time
+		// Already in manual mode: timezone-only update omits manual_date_time and formats in target effectiveTZ
+		// 2026-05-01 14:22:33 UTC is 2026-05-01 15:22:33 in Europe/London (BST, UTC+1).
 		tz := "Europe/London"
 		got, err = ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
 		if err != nil {
@@ -417,8 +425,47 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		if got.TimeZone != "Europe/London" {
 			t.Errorf("TimeZone = %q, want Europe/London", got.TimeZone)
 		}
-		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 14:22:33" {
-			t.Errorf("newDateTime = %q, want 2026-05-01 14:22:33", form.Get("newDateTime"))
+		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 15:22:33" {
+			t.Errorf("newDateTime = %q, want 2026-05-01 15:22:33 (Europe/London BST)", form.Get("newDateTime"))
+		}
+
+		// Changing timezone again to America/New_York (EDT, UTC-4 on May 1) formats in America/New_York.
+		tzNY := "America/New_York"
+		got, err = ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tzNY})
+		if err != nil {
+			t.Fatalf("second timezone update in manual mode failed: %v", err)
+		}
+		if got.TimeZone != "America/New_York" {
+			t.Errorf("TimeZone = %q, want America/New_York", got.TimeZone)
+		}
+		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 10:22:33" {
+			t.Errorf("newDateTime = %q, want 2026-05-01 10:22:33 (America/New_York EDT)", form.Get("newDateTime"))
+		}
+	})
+
+	t.Run("manual mode with custom timezone falls back to c.now() timezone", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK3B\"\ntimeZone=\"custom\"\nUSE_NTP=\"no\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+
+		fixedLoc := time.FixedZone("LOCALTEST", 2*3600)
+		fixedNow := time.Date(2026, 5, 1, 16, 22, 33, 0, fixedLoc)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			Now:               func() time.Time { return fixedNow },
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ:           func(_ context.Context) error { return nil },
+		})
+
+		servers := []string{"pool.ntp.org"}
+		if _, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{NTPServers: &servers}); err != nil {
+			t.Fatalf("manual mode custom tz update failed: %v", err)
+		}
+		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 16:22:33" {
+			t.Errorf("newDateTime = %q, want 2026-05-01 16:22:33", form.Get("newDateTime"))
 		}
 	})
 
@@ -443,6 +490,10 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 			{name: "timezone not in allowlist", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("Mars/Olympus")}},
 			{name: "timezone Local rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("Local")}},
 			{name: "timezone traversal rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("../etc/passwd")}},
+			{name: "timezone single dot rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr(".")}},
+			{name: "timezone leading dot-slash rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("./UTC")}},
+			{name: "timezone interior dot segment rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("America/./New_York")}},
+			{name: "timezone hidden segment rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("America/.New_York")}},
 			{name: "timezone whitespace rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("America/New_York ")}},
 			{name: "timezone custom rejected when explicitly supplied", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("custom")}},
 			{name: "more than 4 ntp servers", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{"a.com", "b.com", "c.com", "d.com", "e.com"})}},
@@ -481,8 +532,8 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 			ResetTZ:           func(_ context.Context) error { return nil },
 		})
 
-		// Still rejects Local and traversal
-		for _, bad := range []string{"Local", "local", "../UTC", "America/New York", "Invalid/Zone"} {
+		// Still rejects Local, traversal, and dot segments
+		for _, bad := range []string{"Local", "local", "../UTC", ".", "./UTC", "America/./New_York", "America/.New_York", "America/New York", "Invalid/Zone"} {
 			tz := bad
 			if _, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz}); !errors.Is(err, ErrInvalidRequest) {
 				t.Errorf("bad tz %q: err = %v, want ErrInvalidRequest", bad, err)
@@ -641,4 +692,80 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 			t.Errorf("lost NTP server update: got %#v, want %#v", finalState.NTPServers, wantServers)
 		}
 	})
+
+	t.Run("avoids redundant process scans during UpdateSystemTime pre-apply read", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK10\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+
+		var scanCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			ListProcessNames: func() map[string]struct{} {
+				scanCalls.Add(1)
+				return map[string]struct{}{"ntpd": {}}
+			},
+			ResetTZ: func(_ context.Context) error { return nil },
+		})
+
+		// Pre-apply validation failure (disabling NTP without manual_date_time) must not scan /proc.
+		useNTPFalse := false
+		if _, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{UseNTP: &useNTPFalse}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("err = %v, want ErrInvalidRequest", err)
+		}
+		if got := scanCalls.Load(); got != 0 {
+			t.Errorf("process scan calls on pre-apply error = %d, want 0", got)
+		}
+
+		// Successful mutation scans /proc only once (when building the final returned DTO).
+		tz := "America/New_York"
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if err != nil {
+			t.Fatalf("UpdateSystemTime failed: %v", err)
+		}
+		if !got.NTPRunning {
+			t.Errorf("NTPRunning = false, want true")
+		}
+		if calls := scanCalls.Load(); calls != 1 {
+			t.Errorf("process scan calls on UpdateSystemTime = %d, want 1", calls)
+		}
+	})
+}
+
+func TestAnyProcessRunning(t *testing.T) {
+	procRoot := t.TempDir()
+	// Non-numeric entry should be ignored
+	if err := os.Mkdir(filepath.Join(procRoot, "self"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "self", "comm"), []byte("sshd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Numeric PID without comm file should be skipped cleanly
+	if err := os.Mkdir(filepath.Join(procRoot, "100"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Numeric PID with chronyd
+	if err := os.Mkdir(filepath.Join(procRoot, "200"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(procRoot, "200", "comm"), []byte("chronyd\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !anyProcessRunning(procRoot, "ntpd", "chronyd") {
+		t.Errorf("expected chronyd to be detected")
+	}
+	if anyProcessRunning(procRoot, "sshd") {
+		t.Errorf("expected non-numeric /proc/self entry to be ignored")
+	}
+	if anyProcessRunning(procRoot) {
+		t.Errorf("expected false when no target names supplied")
+	}
+	if anyProcessRunning(filepath.Join(procRoot, "missing"), "chronyd") {
+		t.Errorf("expected false for missing proc root")
+	}
 }

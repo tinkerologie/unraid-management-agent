@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -92,10 +93,6 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 	if timezonesKeyPath == "" {
 		timezonesKeyPath = constants.TimezonesKeyPath
 	}
-	listProcs := opts.ListProcessNames
-	if listProcs == nil {
-		listProcs = scanHostProcessNames
-	}
 	resetTZ := opts.ResetTZ
 	if resetTZ == nil {
 		resetTZ = defaultResetTZ
@@ -119,7 +116,7 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 		timezonesKeyPath:  timezonesKeyPath,
 		agentPort:         opts.AgentPort,
 		emhttpd:           lib.NewEmhttpdClient(opts.EmhttpdSocketPath, varIniPath),
-		listProcessNames:  listProcs,
+		listProcessNames:  opts.ListProcessNames,
 		resetTZ:           resetTZ,
 		now:               nowFn,
 		pollInterval:      pollInterval,
@@ -199,17 +196,17 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			c.mu.Unlock()
 		}()
 
-		current, err := c.readSystemTime()
+		current, err := c.readSystemTimeConfig()
 		if err != nil {
 			return nil, err
 		}
 
-		effectiveTZ := current.TimeZone
+		effectiveTZ := current.timeZone
 		if req.TimeZone != nil {
 			effectiveTZ = *req.TimeZone
 		}
 
-		effectiveUseNTP := current.UseNTP
+		effectiveUseNTP := current.useNTP
 		if req.UseNTP != nil {
 			effectiveUseNTP = *req.UseNTP
 		}
@@ -218,8 +215,8 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 		if req.NTPServers != nil {
 			effectiveServers = parsedServers
 		} else {
-			for i := 0; i < ntpServerSlots && i < len(current.NTPServers); i++ {
-				effectiveServers[i] = current.NTPServers[i]
+			for i := 0; i < ntpServerSlots && i < len(current.ntpServers); i++ {
+				effectiveServers[i] = current.ntpServers[i]
 			}
 		}
 
@@ -239,10 +236,16 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 					return nil, err
 				}
 				effectiveManualDT = *req.ManualDateTime
-			case current.UseNTP:
+			case current.useNTP:
 				return nil, fmt.Errorf("%w: manual_date_time is required when disabling NTP", ErrInvalidRequest)
 			default:
-				effectiveManualDT = c.now().Format(manualDateTimeLayout)
+				now := c.now()
+				if effectiveTZ != "" && !strings.EqualFold(effectiveTZ, "custom") {
+					if loc, loadErr := time.LoadLocation(effectiveTZ); loadErr == nil {
+						now = now.In(loc)
+					}
+				}
+				effectiveManualDT = now.Format(manualDateTimeLayout)
 			}
 		}
 
@@ -267,12 +270,6 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
 		}
 
-		if effectiveTZ != current.TimeZone {
-			if tzErr := c.resetTZ(ctx); tzErr != nil {
-				logger.Warning("SystemSettings: ResetTZ.php failed (best-effort): %v", tzErr)
-			}
-		}
-
 		confirmed, pollErr := c.pollVarIni(ctx, func(varIni map[string]string) bool {
 			return varIniMatchesTimeSettings(varIni, effectiveTZ, effectiveUseNTP, effectiveServers)
 		})
@@ -281,6 +278,12 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 		}
 		if !confirmed {
 			logger.Warning("SystemSettings: timed out waiting for var.ini to reflect updated time settings")
+		}
+
+		if effectiveTZ != current.timeZone {
+			if tzErr := c.resetTZ(ctx); tzErr != nil {
+				logger.Warning("SystemSettings: ResetTZ.php failed (best-effort): %v", tzErr)
+			}
 		}
 
 		return c.readSystemTime()
@@ -295,7 +298,13 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 	return updated, nil
 }
 
-func (c *SystemSettingsController) readSystemTime() (*dto.SystemTime, error) {
+type systemTimeConfig struct {
+	timeZone   string
+	useNTP     bool
+	ntpServers []string
+}
+
+func (c *SystemSettingsController) readSystemTimeConfig() (*systemTimeConfig, error) {
 	varIni, varErr := c.readVarIni()
 	identCfg, identErr := c.readIdentCfg()
 	if varErr != nil && identErr != nil {
@@ -326,13 +335,26 @@ func (c *SystemSettingsController) readSystemTime() (*dto.SystemTime, error) {
 		serverSource["NTP_SERVER4"],
 	}
 
+	return &systemTimeConfig{
+		timeZone:   tz,
+		useNTP:     useNTP,
+		ntpServers: servers,
+	}, nil
+}
+
+func (c *SystemSettingsController) readSystemTime() (*dto.SystemTime, error) {
+	cfg, err := c.readSystemTimeConfig()
+	if err != nil {
+		return nil, err
+	}
+
 	nowUTC := c.now().UTC()
 	return &dto.SystemTime{
 		CurrentTime: nowUTC.Format(time.RFC3339),
-		TimeZone:    tz,
-		UseNTP:      useNTP,
+		TimeZone:    cfg.timeZone,
+		UseNTP:      cfg.useNTP,
 		NTPRunning:  c.isProcessRunning("ntpd", "chronyd"),
-		NTPServers:  servers,
+		NTPServers:  cfg.ntpServers,
 		Timestamp:   nowUTC,
 	}, nil
 }
@@ -404,6 +426,14 @@ func validateTimezoneSyntax(tz string) error {
 	}
 	if strings.HasPrefix(tz, "/") || strings.HasSuffix(tz, "/") || strings.Contains(tz, "..") || strings.Contains(tz, "//") {
 		return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
+	}
+	if tz == "." || path.Clean(tz) != tz {
+		return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
+	}
+	for seg := range strings.SplitSeq(tz, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
+		}
 	}
 	for _, r := range tz {
 		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
@@ -592,13 +622,16 @@ func parseKeyValueFile(path string) (map[string]string, error) {
 }
 
 func (c *SystemSettingsController) isProcessRunning(names ...string) bool {
-	processes := c.listProcessNames()
-	for _, name := range names {
-		if _, ok := processes[name]; ok {
-			return true
+	if c.listProcessNames != nil {
+		processes := c.listProcessNames()
+		for _, name := range names {
+			if _, ok := processes[name]; ok {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	return anyProcessRunning("/proc", names...)
 }
 
 func (c *SystemSettingsController) pollVarIni(ctx context.Context, match func(map[string]string) bool) (bool, error) {
@@ -629,33 +662,41 @@ func (c *SystemSettingsController) pollVarIni(ctx context.Context, match func(ma
 	}
 }
 
-func scanHostProcessNames() map[string]struct{} {
-	names := make(map[string]struct{})
-	procDir, err := os.Open("/proc")
+func anyProcessRunning(root string, names ...string) bool {
+	if len(names) == 0 {
+		return false
+	}
+	targets := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		targets[name] = struct{}{}
+	}
+
+	// #nosec G304 -- root is /proc in production or a test temp directory
+	procDir, err := os.Open(root)
 	if err != nil {
-		return names
+		return false
 	}
 	defer func() { _ = procDir.Close() }()
 
 	entries, err := procDir.Readdirnames(-1)
 	if err != nil {
-		return names
+		return false
 	}
 
 	for _, entry := range entries {
 		if _, err := strconv.Atoi(entry); err != nil {
 			continue
 		}
-		// #nosec G304 -- path built from /proc and numeric PID directory entry
-		commBytes, err := os.ReadFile(filepath.Join("/proc", entry, "comm"))
+		// #nosec G304 -- path built from controlled proc root and numeric PID directory entry
+		commBytes, err := os.ReadFile(filepath.Join(root, entry, "comm"))
 		if err != nil {
 			continue
 		}
-		if comm := strings.TrimSpace(string(commBytes)); comm != "" {
-			names[comm] = struct{}{}
+		if _, ok := targets[strings.TrimSpace(string(commBytes))]; ok {
+			return true
 		}
 	}
-	return names
+	return false
 }
 
 func defaultResetTZ(ctx context.Context) error {

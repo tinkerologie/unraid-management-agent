@@ -87,6 +87,9 @@ func NewEmhttpdClient(socketPath, varIniPath string) *EmhttpdClient {
 		httpClient: &http.Client{
 			Transport: transport,
 			Timeout:   30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 }

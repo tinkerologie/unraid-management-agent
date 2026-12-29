@@ -140,17 +140,7 @@ func (s *Server) handleUpdateSSHSettings(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) getOrDefaultSystemSettingsController() *controllers.SystemSettingsController {
-	if s.systemSettingsController != nil {
-		return s.systemSettingsController
-	}
-	port := 0
-	if s.ctx != nil {
-		port = s.ctx.Port
-	}
-	return controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
-		AgentPort:         port,
-		OnSettingsUpdated: s.refreshNetworkServicesCache,
-	})
+	return s.GetSystemSettingsController()
 }
 
 func respondSystemSettingsError(w http.ResponseWriter, err error) {
