@@ -721,6 +721,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	scrapeRegistry.MustRegister(
 		psuMetricsCollector{cache: s.CacheStore},
 		systemHealthMetricsCollector{cache: s.CacheStore},
+		cpuBreakdownMetricsCollector{cache: s.CacheStore},
 	)
 	promhttp.HandlerFor(prometheus.Gatherers{metricsRegistry, scrapeRegistry}, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,

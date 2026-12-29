@@ -20,10 +20,16 @@ type SystemInfo struct {
 	CPUMHz     float64 `json:"cpu_mhz" example:"4900.0"`
 	// CPUPerCore uses the same snapshot as CPUUsage; first readings and new cores use the average since boot.
 	// Zero deltas retain the previous reading and baseline.
-	CPUPerCore     map[string]float64 `json:"cpu_per_core_usage,omitempty"`
-	CPUTemp        float64            `json:"cpu_temp_celsius" example:"45.0"`
-	CPUPowerWatts  *float64           `json:"cpu_power_watts,omitempty" example:"65.5"` // CPU package power in watts (only present when Intel RAPL is available)
-	DRAMPowerWatts *float64           `json:"dram_power_watts,omitempty" example:"5.2"` // DRAM power in watts (only present when Intel RAPL is available)
+	CPUPerCore map[string]float64 `json:"cpu_per_core_usage,omitempty"`
+	// CPUBreakdown is the /proc/stat CPU time state breakdown over the same
+	// collection window as CPUUsage (omitted when unavailable).
+	CPUBreakdown *CPUBreakdown `json:"cpu_breakdown,omitempty"`
+	// CPUPackages holds per-socket CPU package power and temperature readings
+	// merged from Intel RAPL and hwmon/sensors (omitted when unavailable).
+	CPUPackages    []CPUPackageInfo `json:"cpu_packages,omitempty"`
+	CPUTemp        float64          `json:"cpu_temp_celsius" example:"45.0"`
+	CPUPowerWatts  *float64         `json:"cpu_power_watts,omitempty" example:"65.5"` // CPU package power in watts (only present when Intel RAPL is available)
+	DRAMPowerWatts *float64         `json:"dram_power_watts,omitempty" example:"5.2"` // DRAM power in watts (only present when Intel RAPL is available)
 
 	// Memory Information
 	RAMUsage   float64 `json:"ram_usage_percent" example:"65.5"`
@@ -120,6 +126,27 @@ type CPUPowerState struct {
 	MinFreqMHz         int      `json:"min_freq_mhz,omitempty" example:"800"`
 	MaxFreqMHz         int      `json:"max_freq_mhz,omitempty" example:"4900"`
 	CurrentFreqMHz     int      `json:"current_freq_mhz,omitempty" example:"3600"`
+}
+
+// CPUBreakdown represents per-state CPU utilization percentages from /proc/stat.
+type CPUBreakdown struct {
+	User    float64 `json:"user" example:"25.4"`
+	Nice    float64 `json:"nice" example:"0.2"`
+	System  float64 `json:"system" example:"8.1"`
+	Idle    float64 `json:"idle" example:"62.5"`
+	IOWait  float64 `json:"iowait" example:"2.3"`
+	IRQ     float64 `json:"irq" example:"0.1"`
+	SoftIRQ float64 `json:"softirq" example:"1.2"`
+	Steal   float64 `json:"steal" example:"0.2"`
+	Guest   float64 `json:"guest" example:"0.0"`
+}
+
+// CPUPackageInfo represents per-socket CPU package power and temperature telemetry.
+type CPUPackageInfo struct {
+	ID          int      `json:"id" example:"0"`
+	Name        string   `json:"name" example:"package-0"`
+	PowerWatts  *float64 `json:"power_watts,omitempty" example:"32.5"`
+	TempCelsius *float64 `json:"temp_celsius,omitempty" example:"48.0"`
 }
 
 // CPUGovernorRequest is the JSON body for setting the CPU scaling governor.

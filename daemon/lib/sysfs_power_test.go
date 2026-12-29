@@ -356,3 +356,129 @@ func TestCalculateRAPLPowerMultiSocket(t *testing.T) {
 		t.Errorf("Expected total DRAM power ~%.1f W, got %.2f W", expectedDRAM, power.DRAMWatts)
 	}
 }
+
+func TestCalculateRAPLPowerPerPackage(t *testing.T) {
+	now := time.Now()
+
+	t.Run("multi-socket matched by zone name regardless of slice order", func(t *testing.T) {
+		prev := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-1", EnergyUJ: 200_000_000, MaxRange: 262143328850},
+				{Name: "package-0", EnergyUJ: 100_000_000, MaxRange: 262143328850},
+			},
+			Time: now,
+		}
+		curr := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-0", EnergyUJ: 115_000_000, MaxRange: 262143328850},
+				{Name: "package-1", EnergyUJ: 225_000_000, MaxRange: 262143328850},
+			},
+			Time: now.Add(1 * time.Second),
+		}
+
+		power := CalculateRAPLPower(prev, curr)
+		if power == nil {
+			t.Fatal("CalculateRAPLPower returned nil")
+		}
+		if len(power.Packages) != 2 {
+			t.Fatalf("len(Packages) = %d, want 2", len(power.Packages))
+		}
+		if power.Packages[0].ID != 0 || power.Packages[0].Name != "package-0" || power.Packages[0].Watts < 14.99 || power.Packages[0].Watts > 15.01 {
+			t.Errorf("Packages[0] = %+v, want ID=0 Name=package-0 Watts=15", power.Packages[0])
+		}
+		if power.Packages[1].ID != 1 || power.Packages[1].Name != "package-1" || power.Packages[1].Watts < 24.99 || power.Packages[1].Watts > 25.01 {
+			t.Errorf("Packages[1] = %+v, want ID=1 Name=package-1 Watts=25", power.Packages[1])
+		}
+		if power.PackageWatts < 39.99 || power.PackageWatts > 40.01 {
+			t.Errorf("PackageWatts = %v, want 40", power.PackageWatts)
+		}
+	})
+
+	t.Run("per-package counter wrap-around", func(t *testing.T) {
+		prev := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-0", EnergyUJ: 10_000_000, MaxRange: 100_000_000},
+				{Name: "package-1", EnergyUJ: 90_000_000, MaxRange: 100_000_000},
+			},
+			Time: now,
+		}
+		curr := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-0", EnergyUJ: 20_000_000, MaxRange: 100_000_000},
+				{Name: "package-1", EnergyUJ: 10_000_000, MaxRange: 100_000_000}, // wrapped: (100M - 90M) + 10M = 20M µJ
+			},
+			Time: now.Add(2 * time.Second),
+		}
+
+		power := CalculateRAPLPower(prev, curr)
+		if power == nil {
+			t.Fatal("CalculateRAPLPower returned nil")
+		}
+		if len(power.Packages) != 2 {
+			t.Fatalf("len(Packages) = %d, want 2", len(power.Packages))
+		}
+		// package-0: 10M µJ / 2s = 5W; package-1: 20M µJ / 2s = 10W; total = 15W
+		if power.Packages[0].Watts < 4.99 || power.Packages[0].Watts > 5.01 {
+			t.Errorf("package-0 Watts = %v, want 5", power.Packages[0].Watts)
+		}
+		if power.Packages[1].Watts < 9.99 || power.Packages[1].Watts > 10.01 {
+			t.Errorf("package-1 Watts = %v, want 10", power.Packages[1].Watts)
+		}
+		if power.PackageWatts < 14.99 || power.PackageWatts > 15.01 {
+			t.Errorf("PackageWatts = %v, want 15", power.PackageWatts)
+		}
+	})
+
+	t.Run("unmatched new zone in curr is skipped", func(t *testing.T) {
+		prev := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-0", EnergyUJ: 10_000_000, MaxRange: 100_000_000},
+			},
+			Time: now,
+		}
+		curr := &RAPLReading{
+			Packages: []RAPLZone{
+				{Name: "package-0", EnergyUJ: 20_000_000, MaxRange: 100_000_000},
+				{Name: "package-1", EnergyUJ: 50_000_000, MaxRange: 100_000_000},
+			},
+			Time: now.Add(1 * time.Second),
+		}
+
+		power := CalculateRAPLPower(prev, curr)
+		if power == nil {
+			t.Fatal("CalculateRAPLPower returned nil")
+		}
+		if len(power.Packages) != 1 || power.Packages[0].Name != "package-0" {
+			t.Fatalf("Packages = %+v, want only package-0", power.Packages)
+		}
+		if power.PackageWatts < 9.99 || power.PackageWatts > 10.01 {
+			t.Errorf("PackageWatts = %v, want 10", power.PackageWatts)
+		}
+	})
+}
+
+func TestReadRAPLEnergyAt(t *testing.T) {
+	t.Run("missing dir returns nil", func(t *testing.T) {
+		if r := ReadRAPLEnergyAt(filepath.Join(t.TempDir(), "missing")); r != nil {
+			t.Fatalf("expected nil, got %+v", r)
+		}
+	})
+
+	t.Run("reads multi-socket without mutating SysPowercapPath", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		createRAPLZone(t, tmpDir, "intel-rapl:0", 10_000_000, 100_000_000)
+		createRAPLZone(t, tmpDir, "intel-rapl:1", 20_000_000, 100_000_000)
+		createRAPLZone(t, tmpDir, "intel-rapl:0:2", 5_000_000, 100_000_000)
+
+		reading := ReadRAPLEnergyAt(tmpDir)
+		if reading == nil {
+			t.Fatal("ReadRAPLEnergyAt returned nil")
+		}
+		if len(reading.Packages) != 2 {
+			t.Fatalf("len(Packages) = %d, want 2", len(reading.Packages))
+		}
+		if len(reading.DRAM) != 1 {
+			t.Fatalf("len(DRAM) = %d, want 1", len(reading.DRAM))
+		}
+	})
+}
