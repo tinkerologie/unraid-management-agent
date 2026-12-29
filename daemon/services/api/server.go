@@ -149,6 +149,14 @@ type Server struct {
 	// notification snapshots out of order.
 	notificationsPublishMu sync.Mutex
 
+	// Shared SSE log-streaming concurrency limiter and test-injectable defaults.
+	sseLimiterMu            sync.Mutex
+	sseLimiter              *sseStreamLimiter
+	sseMaxLineBytes         int
+	sseHeartbeatInterval    time.Duration
+	sseWriteTimeout         time.Duration
+	sseRotationPollInterval time.Duration
+
 	// Embedded cache store for lock-free atomic access to collector data
 	*CacheStore
 }
@@ -178,6 +186,7 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 		pluginLifecycleService: controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
 			Hub: ctx.Hub,
 		}),
+		sseLimiter: newSSEStreamLimiter(defaultSSEMaxStreams),
 	}
 
 	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
@@ -416,6 +425,7 @@ func (s *Server) setupRoutes() {
 
 	// Log file endpoints
 	api.HandleFunc("/logs", s.handleLogs).Methods("GET")
+	api.HandleFunc("/logs/{filename}/stream", s.handleLogStream).Methods("GET")
 	api.HandleFunc("/logs/{filename}", s.handleLogFile).Methods("GET")
 
 	// Notification endpoints (monitoring)
