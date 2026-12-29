@@ -5,16 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -24,10 +21,7 @@ import (
 
 const (
 	defaultNTPServer            = "pool.ntp.org"
-	maxNTPServerLength          = 40
 	ntpServerSlots              = 4
-	maxTimezoneLength           = 128
-	manualDateTimeLayout        = "2006-01-02 15:04:05"
 	defaultSettingsPollInterval = 100 * time.Millisecond
 	defaultSettingsPollTimeout  = 2500 * time.Millisecond
 	resetTZTimeout              = 10 * time.Second
@@ -182,8 +176,8 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 	}
 
 	if req.ManualDateTime != nil && *req.ManualDateTime != "" {
-		if err := validateManualDateTime(*req.ManualDateTime); err != nil {
-			return nil, err
+		if _, err := lib.ValidateManualDateTime(*req.ManualDateTime); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 	}
 
@@ -195,6 +189,10 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			onUpdated = c.onSettingsUpdated
 			c.mu.Unlock()
 		}()
+		if c.identCfgPath != "" {
+			unlockIdent := lib.LockConfigFilePath(c.identCfgPath)
+			defer unlockIdent()
+		}
 
 		current, err := c.readSystemTimeConfig()
 		if err != nil {
@@ -232,8 +230,8 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 		} else {
 			switch {
 			case req.ManualDateTime != nil:
-				if err := validateManualDateTime(*req.ManualDateTime); err != nil {
-					return nil, err
+				if _, err := lib.ValidateManualDateTime(*req.ManualDateTime); err != nil {
+					return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 				}
 				effectiveManualDT = *req.ManualDateTime
 			case current.useNTP:
@@ -245,7 +243,7 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 						now = now.In(loc)
 					}
 				}
-				effectiveManualDT = now.Format(manualDateTimeLayout)
+				effectiveManualDT = now.Format(lib.ManualDateTimeLayout)
 			}
 		}
 
@@ -277,7 +275,7 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			return nil, fmt.Errorf("%w: %v", ErrUpstream, pollErr)
 		}
 		if !confirmed {
-			logger.Warning("SystemSettings: timed out waiting for var.ini to reflect updated time settings")
+			return nil, fmt.Errorf("%w: emhttpd did not confirm system time update in var.ini", ErrUpstream)
 		}
 
 		if effectiveTZ != current.timeZone {
@@ -393,8 +391,8 @@ func (c *SystemSettingsController) loadTimezoneTable() ([]dto.TimezoneOption, er
 }
 
 func (c *SystemSettingsController) validateTimezone(tz string) error {
-	if err := validateTimezoneSyntax(tz); err != nil {
-		return err
+	if err := lib.ValidateTimezone(tz); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
 
 	options, err := c.loadTimezoneTable()
@@ -417,129 +415,22 @@ func (c *SystemSettingsController) validateTimezone(tz string) error {
 	return nil
 }
 
-func validateTimezoneSyntax(tz string) error {
-	if tz == "" || len(tz) > maxTimezoneLength {
-		return fmt.Errorf("%w: time_zone must be between 1 and %d characters", ErrInvalidRequest, maxTimezoneLength)
-	}
-	if strings.EqualFold(tz, "local") || strings.EqualFold(tz, "custom") {
-		return fmt.Errorf("%w: time_zone %q is not allowed", ErrInvalidRequest, tz)
-	}
-	if strings.HasPrefix(tz, "/") || strings.HasSuffix(tz, "/") || strings.Contains(tz, "..") || strings.Contains(tz, "//") {
-		return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
-	}
-	if tz == "." || path.Clean(tz) != tz {
-		return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
-	}
-	for seg := range strings.SplitSeq(tz, "/") {
-		if seg == "" || strings.HasPrefix(seg, ".") {
-			return fmt.Errorf("%w: invalid time_zone %q", ErrInvalidRequest, tz)
-		}
-	}
-	for _, r := range tz {
-		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%w: time_zone contains invalid whitespace or control characters", ErrInvalidRequest)
-		}
-		if !isTimezoneChar(r) {
-			return fmt.Errorf("%w: time_zone contains disallowed character", ErrInvalidRequest)
-		}
-	}
-	return nil
-}
-
-func isTimezoneChar(r rune) bool {
-	return (r >= 'A' && r <= 'Z') ||
-		(r >= 'a' && r <= 'z') ||
-		(r >= '0' && r <= '9') ||
-		r == '/' || r == '_' || r == '-' || r == '+' || r == '.'
-}
-
 func validateNTPServers(servers []string) ([ntpServerSlots]string, error) {
 	var out [ntpServerSlots]string
 	if len(servers) > ntpServerSlots {
 		return out, fmt.Errorf("%w: ntp_servers accepts at most %d entries", ErrInvalidRequest, ntpServerSlots)
 	}
 	for i, raw := range servers {
-		cleaned, err := validateNTPServer(raw)
-		if err != nil {
+		cleaned := strings.Trim(raw, " ")
+		if cleaned == "" {
+			continue
+		}
+		if err := lib.ValidateNTPServer(cleaned); err != nil {
 			return out, fmt.Errorf("%w: ntp_servers[%d]: %v", ErrInvalidRequest, i, err)
 		}
 		out[i] = cleaned
 	}
 	return out, nil
-}
-
-func validateNTPServer(raw string) (string, error) {
-	for _, r := range raw {
-		if r < 0x20 || r >= 0x7f || r == '"' || r == '\'' || r == '\\' {
-			return "", errors.New("contains disallowed control, quote, or non-ASCII character")
-		}
-	}
-	s := strings.Trim(raw, " ")
-	if s == "" {
-		return "", nil
-	}
-	if len(s) > maxNTPServerLength {
-		return "", fmt.Errorf("exceeds maximum length of %d characters", maxNTPServerLength)
-	}
-	if strings.ContainsRune(s, ' ') {
-		return "", errors.New("must not contain whitespace")
-	}
-
-	if addr, err := netip.ParseAddr(s); err == nil {
-		if addr.Zone() != "" {
-			return "", errors.New("IPv6 zone identifiers are not allowed")
-		}
-		return s, nil
-	}
-
-	if !isValidHostname(s) {
-		return "", fmt.Errorf("invalid hostname or IP address %q", s)
-	}
-	return s, nil
-}
-
-func isValidHostname(host string) bool {
-	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
-		return false
-	}
-	labels := strings.Split(host, ".")
-	for _, label := range labels {
-		if len(label) == 0 || len(label) > 63 {
-			return false
-		}
-		for i := 0; i < len(label); i++ {
-			ch := label[i]
-			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
-			if i == 0 || i == len(label)-1 {
-				if !isAlphaNum {
-					return false
-				}
-			} else if !isAlphaNum && ch != '-' {
-				return false
-			}
-		}
-	}
-	// Reject all-numeric final labels (e.g., "12345" or malformed IPv4 "999.999.999.999").
-	lastLabel := labels[len(labels)-1]
-	allDigits := true
-	for i := 0; i < len(lastLabel); i++ {
-		if lastLabel[i] < '0' || lastLabel[i] > '9' {
-			allDigits = false
-			break
-		}
-	}
-	return !allDigits
-}
-
-func validateManualDateTime(s string) error {
-	if len(s) != len(manualDateTimeLayout) {
-		return fmt.Errorf("%w: manual_date_time must match YYYY-MM-DD HH:mm:ss", ErrInvalidRequest)
-	}
-	parsed, err := time.Parse(manualDateTimeLayout, s)
-	if err != nil || parsed.Format(manualDateTimeLayout) != s {
-		return fmt.Errorf("%w: manual_date_time must be a valid calendar timestamp (YYYY-MM-DD HH:mm:ss)", ErrInvalidRequest)
-	}
-	return nil
 }
 
 func varIniMatchesTimeSettings(varIni map[string]string, tz string, useNTP bool, servers [ntpServerSlots]string) bool {

@@ -669,6 +669,29 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 		}
 	})
 
+	t.Run("unconfirmed var.ini after empty 200 OK returns ErrUpstream without cache refresh", func(t *testing.T) {
+		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
+		h.skipVarWrite = true
+
+		var refreshCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			EmhttpdSocketPath: h.sockPath,
+			AgentPort:         8043,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       50 * time.Millisecond,
+			OnSettingsUpdated: func() { refreshCalls.Add(1) },
+		})
+
+		_, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)})
+		if !errors.Is(err, ErrUpstream) {
+			t.Fatalf("unconfirmed poll err = %v, want ErrUpstream", err)
+		}
+		if refreshCalls.Load() != 0 {
+			t.Errorf("OnSettingsUpdated calls = %d, want 0 when var.ini did not confirm update", refreshCalls.Load())
+		}
+	})
+
 	t.Run("missing socket or CSRF token returns ErrUnavailable", func(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{

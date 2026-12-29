@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -996,4 +997,140 @@ func IsProtectedPluginName(name string) bool {
 	default:
 		return false
 	}
+}
+
+const (
+	// MaxTimezoneLength caps IANA timezone identifiers.
+	MaxTimezoneLength = 128
+	// MaxNTPServerLength caps individual NTP server entries to match Unraid's limit.
+	MaxNTPServerLength = 40
+	// ManualDateTimeLayout is the strict YYYY-MM-DD HH:mm:ss timestamp layout
+	// accepted by Unraid's emhttpd setDateTime form.
+	ManualDateTimeLayout = "2006-01-02 15:04:05"
+	minValidPort         = 1
+	maxValidPort         = 65535
+)
+
+// ValidateTimezone validates the syntax of a requested IANA timezone identifier.
+// It rejects empty or overly long values, "Local"/"custom", whitespace, control
+// characters, quotes/backslashes, leading/trailing slashes, traversal or dot
+// segments, and non-canonical paths.
+func ValidateTimezone(tz string) error {
+	if tz == "" || len(tz) > MaxTimezoneLength {
+		return fmt.Errorf("time_zone must be between 1 and %d characters", MaxTimezoneLength)
+	}
+	if strings.EqualFold(tz, "local") || strings.EqualFold(tz, "custom") {
+		return fmt.Errorf("time_zone %q is not allowed", tz)
+	}
+	if strings.HasPrefix(tz, "/") || strings.HasSuffix(tz, "/") || strings.Contains(tz, "..") || strings.Contains(tz, "//") {
+		return fmt.Errorf("invalid time_zone %q", tz)
+	}
+	if tz == "." || path.Clean(tz) != tz {
+		return fmt.Errorf("invalid time_zone %q", tz)
+	}
+	for seg := range strings.SplitSeq(tz, "/") {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("invalid time_zone %q", tz)
+		}
+	}
+	for _, r := range tz {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return errors.New("time_zone contains invalid whitespace or control characters")
+		}
+		if !isTimezoneChar(r) {
+			return errors.New("time_zone contains disallowed character")
+		}
+	}
+	return nil
+}
+
+func isTimezoneChar(r rune) bool {
+	return (r >= 'A' && r <= 'Z') ||
+		(r >= 'a' && r <= 'z') ||
+		(r >= '0' && r <= '9') ||
+		r == '/' || r == '_' || r == '-' || r == '+' || r == '.'
+}
+
+// ValidateNTPServer validates a single non-empty NTP server address.
+// It rejects empty values, values exceeding 40 characters, whitespace, quotes,
+// backslashes, control or non-ASCII characters, and requires either a valid
+// IP address (without IPv6 zone identifier) or an RFC-compliant hostname.
+func ValidateNTPServer(server string) error {
+	if server == "" {
+		return errors.New("NTP server cannot be empty")
+	}
+	for _, r := range server {
+		if r < 0x20 || r >= 0x7f || unicode.IsSpace(r) || r == '"' || r == '\'' || r == '\\' {
+			return errors.New("contains disallowed whitespace, control, quote, or non-ASCII character")
+		}
+	}
+	if len(server) > MaxNTPServerLength {
+		return fmt.Errorf("exceeds maximum length of %d characters", MaxNTPServerLength)
+	}
+
+	if addr, err := netip.ParseAddr(server); err == nil {
+		if addr.Zone() != "" {
+			return errors.New("IPv6 zone identifiers are not allowed")
+		}
+		return nil
+	}
+
+	if !isValidStrictHostname(server) {
+		return fmt.Errorf("invalid hostname or IP address %q", server)
+	}
+	return nil
+}
+
+func isValidStrictHostname(host string) bool {
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if i == 0 || i == len(label)-1 {
+				if !isAlphaNum {
+					return false
+				}
+			} else if !isAlphaNum && ch != '-' {
+				return false
+			}
+		}
+	}
+	// Reject all-numeric final labels (e.g., "12345" or malformed IPv4 "999.999.999.999").
+	lastLabel := labels[len(labels)-1]
+	allDigits := true
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+// ValidateManualDateTime validates a manual date/time string in strict
+// YYYY-MM-DD HH:mm:ss format representing a real calendar timestamp.
+func ValidateManualDateTime(ts string) (time.Time, error) {
+	if len(ts) != len(ManualDateTimeLayout) {
+		return time.Time{}, errors.New("manual_date_time must match YYYY-MM-DD HH:mm:ss")
+	}
+	parsed, err := time.Parse(ManualDateTimeLayout, ts)
+	if err != nil || parsed.Format(ManualDateTimeLayout) != ts {
+		return time.Time{}, errors.New("manual_date_time must be a valid calendar timestamp (YYYY-MM-DD HH:mm:ss)")
+	}
+	return parsed, nil
+}
+
+// ValidatePort validates that port is within the valid TCP/UDP range (1..65535).
+func ValidatePort(port int) error {
+	if port < minValidPort || port > maxValidPort {
+		return fmt.Errorf("port must be between %d and %d, got %d", minValidPort, maxValidPort, port)
+	}
+	return nil
 }

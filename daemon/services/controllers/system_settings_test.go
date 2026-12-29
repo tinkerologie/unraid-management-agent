@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 )
 
 type fakeEmhttpdHarness struct {
@@ -693,6 +694,35 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		}
 	})
 
+	t.Run("unconfirmed var.ini after empty 200 OK returns ErrUpstream without ResetTZ or cache refresh", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK_UNCONFIRMED\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		h.skipVarWrite = true
+
+		var resetCalls, refreshCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       50 * time.Millisecond,
+			ResetTZ:           func(_ context.Context) error { resetCalls.Add(1); return nil },
+			OnSettingsUpdated: func() { refreshCalls.Add(1) },
+		})
+
+		tz := "America/New_York"
+		_, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if !errors.Is(err, ErrUpstream) {
+			t.Fatalf("unconfirmed poll err = %v, want ErrUpstream", err)
+		}
+		if resetCalls.Load() != 0 {
+			t.Errorf("ResetTZ calls = %d, want 0 when var.ini did not confirm update", resetCalls.Load())
+		}
+		if refreshCalls.Load() != 0 {
+			t.Errorf("OnSettingsUpdated calls = %d, want 0 when var.ini did not confirm update", refreshCalls.Load())
+		}
+	})
+
 	t.Run("avoids redundant process scans during UpdateSystemTime pre-apply read", func(t *testing.T) {
 		varIni := "csrf_token=\"TOK10\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
 		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
@@ -768,4 +798,272 @@ func TestAnyProcessRunning(t *testing.T) {
 	if anyProcessRunning(filepath.Join(procRoot, "missing"), "chronyd") {
 		t.Errorf("expected false for missing proc root")
 	}
+}
+
+func TestSystemSettingsController_IdentCfgSharedLockWithConfigCollector(t *testing.T) {
+	t.Run("UpdateSystemTime and ConfigCollector.UpdateSystemSettings serialize cleanly on ident.cfg", func(t *testing.T) {
+		dir := t.TempDir()
+		varIniPath := filepath.Join(dir, "var.ini")
+		identCfgPath := filepath.Join(dir, "ident.cfg")
+		tzKeyPath := filepath.Join(dir, "timezones.key")
+
+		initialVarIni := "csrf_token=\"LOCK_TOK_1\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		initialIdentCfg := "NAME=\"InitialHost\"\nCOMMENT=\"InitialComment\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		tzTable := "UTC|(UTC+00:00) UTC\nAmerica/New_York|(UTC-05:00) Eastern\n"
+
+		if err := os.WriteFile(varIniPath, []byte(initialVarIni), 0o600); err != nil {
+			t.Fatalf("write var.ini: %v", err)
+		}
+		if err := os.WriteFile(identCfgPath, []byte(initialIdentCfg), 0o600); err != nil {
+			t.Fatalf("write ident.cfg: %v", err)
+		}
+		if err := os.WriteFile(tzKeyPath, []byte(tzTable), 0o600); err != nil {
+			t.Fatalf("write timezones.key: %v", err)
+		}
+
+		emhttpdEntered := make(chan struct{})
+		releaseEmhttpd := make(chan struct{})
+
+		sockDir, err := os.MkdirTemp("/tmp", "uma-ident-lock-time-*")
+		if err != nil {
+			t.Fatalf("create sock dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "emhttpd.socket")
+
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix: %v", err)
+		}
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if parseErr := r.ParseForm(); parseErr != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				close(emhttpdEntered)
+				<-releaseEmhttpd
+
+				// Simulate emhttpd read-modify-write of ident.cfg and var.ini.
+				existingIdent, _ := parseKeyValueFile(identCfgPath)
+				if existingIdent == nil {
+					existingIdent = make(map[string]string)
+				}
+				existingIdent["timeZone"] = r.PostForm.Get("timeZone")
+				existingIdent["USE_NTP"] = r.PostForm.Get("USE_NTP")
+				existingIdent["NTP_SERVER1"] = r.PostForm.Get("NTP_SERVER1")
+				var identBuf strings.Builder
+				for k, v := range existingIdent {
+					fmt.Fprintf(&identBuf, "%s=%q\n", k, v)
+				}
+				_ = os.WriteFile(identCfgPath, []byte(identBuf.String()), 0o600)
+
+				varContent := fmt.Sprintf(
+					"csrf_token=%q\ntimeZone=%q\nUSE_NTP=%q\nNTP_SERVER1=%q\nNTP_SERVER2=%q\nNTP_SERVER3=%q\nNTP_SERVER4=%q\n",
+					r.PostForm.Get("csrf_token"),
+					r.PostForm.Get("timeZone"),
+					r.PostForm.Get("USE_NTP"),
+					r.PostForm.Get("NTP_SERVER1"),
+					r.PostForm.Get("NTP_SERVER2"),
+					r.PostForm.Get("NTP_SERVER3"),
+					r.PostForm.Get("NTP_SERVER4"),
+				)
+				_ = os.WriteFile(varIniPath, []byte(varContent), 0o600)
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			_ = ln.Close()
+		})
+
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        varIniPath,
+			IdentCfgPath:      identCfgPath,
+			TimezonesKeyPath:  tzKeyPath,
+			EmhttpdSocketPath: sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ:           func(_ context.Context) error { return nil },
+		})
+		cfgCollector := collectors.NewConfigCollectorWithDir(dir)
+
+		timeErrCh := make(chan error, 1)
+		go func() {
+			tz := "America/New_York"
+			_, updateErr := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+			timeErrCh <- updateErr
+		}()
+
+		// Wait until UpdateSystemTime is inside emhttpd holding the shared ident.cfg lock.
+		<-emhttpdEntered
+
+		collectorDone := make(chan error, 1)
+		go func() {
+			collectorDone <- cfgCollector.UpdateSystemSettings(&dto.SystemSettings{
+				ServerName:  "CoordinatedHost",
+				Description: "CoordinatedComment",
+			})
+		}()
+
+		// ConfigCollector must remain blocked while UpdateSystemTime holds the ident.cfg lock.
+		select {
+		case colErr := <-collectorDone:
+			t.Fatalf("ConfigCollector.UpdateSystemSettings did not wait for shared ident.cfg lock (err=%v)", colErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		// Release emhttpd so UpdateSystemTime finishes and unlocks ident.cfg.
+		close(releaseEmhttpd)
+
+		if updateErr := <-timeErrCh; updateErr != nil {
+			t.Fatalf("UpdateSystemTime failed: %v", updateErr)
+		}
+		if colErr := <-collectorDone; colErr != nil {
+			t.Fatalf("ConfigCollector.UpdateSystemSettings failed: %v", colErr)
+		}
+
+		finalIdent, readErr := parseKeyValueFile(identCfgPath)
+		if readErr != nil {
+			t.Fatalf("read final ident.cfg: %v", readErr)
+		}
+		if finalIdent["timeZone"] != "America/New_York" {
+			t.Errorf("final ident.cfg timeZone = %q, want America/New_York", finalIdent["timeZone"])
+		}
+		if finalIdent["NAME"] != "CoordinatedHost" {
+			t.Errorf("final ident.cfg NAME = %q, want CoordinatedHost", finalIdent["NAME"])
+		}
+		if finalIdent["COMMENT"] != "CoordinatedComment" {
+			t.Errorf("final ident.cfg COMMENT = %q, want CoordinatedComment", finalIdent["COMMENT"])
+		}
+	})
+
+	t.Run("UpdateSSHSettings and ConfigCollector.UpdateSystemSettings serialize cleanly on ident.cfg", func(t *testing.T) {
+		dir := t.TempDir()
+		varIniPath := filepath.Join(dir, "var.ini")
+		identCfgPath := filepath.Join(dir, "ident.cfg")
+
+		initialIdentCfg := "NAME=\"InitialHost\"\nUSE_SSH=\"yes\"\nPORTSSH=\"22\"\n"
+		if err := os.WriteFile(varIniPath, []byte(fullManagementAccessVarIni), 0o600); err != nil {
+			t.Fatalf("write var.ini: %v", err)
+		}
+		if err := os.WriteFile(identCfgPath, []byte(initialIdentCfg), 0o600); err != nil {
+			t.Fatalf("write ident.cfg: %v", err)
+		}
+
+		emhttpdEntered := make(chan struct{})
+		releaseEmhttpd := make(chan struct{})
+
+		sockDir, err := os.MkdirTemp("/tmp", "uma-ident-lock-ssh-*")
+		if err != nil {
+			t.Fatalf("create sock dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "emhttpd.socket")
+
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen unix: %v", err)
+		}
+		srv := &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if parseErr := r.ParseForm(); parseErr != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				close(emhttpdEntered)
+				<-releaseEmhttpd
+
+				existingIdent, _ := parseKeyValueFile(identCfgPath)
+				if existingIdent == nil {
+					existingIdent = make(map[string]string)
+				}
+				existingIdent["USE_SSH"] = r.PostForm.Get("USE_SSH")
+				existingIdent["PORTSSH"] = r.PostForm.Get("PORTSSH")
+				var identBuf strings.Builder
+				for k, v := range existingIdent {
+					fmt.Fprintf(&identBuf, "%s=%q\n", k, v)
+				}
+				_ = os.WriteFile(identCfgPath, []byte(identBuf.String()), 0o600)
+
+				existingVar, _ := parseKeyValueFile(varIniPath)
+				if existingVar == nil {
+					existingVar = make(map[string]string)
+				}
+				existingVar["USE_SSH"] = r.PostForm.Get("USE_SSH")
+				existingVar["PORTSSH"] = r.PostForm.Get("PORTSSH")
+				var varBuf strings.Builder
+				for k, v := range existingVar {
+					fmt.Fprintf(&varBuf, "%s=%q\n", k, v)
+				}
+				_ = os.WriteFile(varIniPath, []byte(varBuf.String()), 0o600)
+				w.WriteHeader(http.StatusOK)
+			}),
+		}
+		go func() { _ = srv.Serve(ln) }()
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			_ = ln.Close()
+		})
+
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        varIniPath,
+			IdentCfgPath:      identCfgPath,
+			EmhttpdSocketPath: sockPath,
+			AgentPort:         8043,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"sshd": {}} },
+		})
+		cfgCollector := collectors.NewConfigCollectorWithDir(dir)
+
+		sshErrCh := make(chan error, 1)
+		go func() {
+			_, updateErr := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)})
+			sshErrCh <- updateErr
+		}()
+
+		<-emhttpdEntered
+
+		collectorDone := make(chan error, 1)
+		go func() {
+			collectorDone <- cfgCollector.UpdateSystemSettings(&dto.SystemSettings{
+				ServerName: "SSHCoordinatedHost",
+			})
+		}()
+
+		select {
+		case colErr := <-collectorDone:
+			t.Fatalf("ConfigCollector.UpdateSystemSettings did not wait for shared ident.cfg lock during SSH update (err=%v)", colErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		close(releaseEmhttpd)
+
+		if updateErr := <-sshErrCh; updateErr != nil {
+			t.Fatalf("UpdateSSHSettings failed: %v", updateErr)
+		}
+		if colErr := <-collectorDone; colErr != nil {
+			t.Fatalf("ConfigCollector.UpdateSystemSettings failed: %v", colErr)
+		}
+
+		finalIdent, readErr := parseKeyValueFile(identCfgPath)
+		if readErr != nil {
+			t.Fatalf("read final ident.cfg: %v", readErr)
+		}
+		if finalIdent["PORTSSH"] != "2222" {
+			t.Errorf("final ident.cfg PORTSSH = %q, want 2222", finalIdent["PORTSSH"])
+		}
+		if finalIdent["NAME"] != "SSHCoordinatedHost" {
+			t.Errorf("final ident.cfg NAME = %q, want SSHCoordinatedHost", finalIdent["NAME"])
+		}
+	})
 }

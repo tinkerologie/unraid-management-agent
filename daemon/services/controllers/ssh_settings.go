@@ -18,8 +18,6 @@ const (
 	defaultHTTPPort   = 80
 	defaultHTTPSPort  = 443
 	defaultTelnetPort = 23
-	minValidPort      = 1
-	maxValidPort      = 65535
 )
 
 type managementAccessBaseline struct {
@@ -53,8 +51,10 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 	if req == nil || (req.Enabled == nil && req.Port == nil) {
 		return nil, fmt.Errorf("%w: at least one field (enabled or port) must be provided", ErrInvalidRequest)
 	}
-	if req.Port != nil && !isValidPort(*req.Port) {
-		return nil, fmt.Errorf("%w: port must be between %d and %d", ErrInvalidRequest, minValidPort, maxValidPort)
+	if req.Port != nil {
+		if err := lib.ValidatePort(*req.Port); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		}
 	}
 
 	c.mu.Lock()
@@ -65,6 +65,10 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 			onUpdated = c.onSettingsUpdated
 			c.mu.Unlock()
 		}()
+		if c.identCfgPath != "" {
+			unlockIdent := lib.LockConfigFilePath(c.identCfgPath)
+			defer unlockIdent()
+		}
 
 		varIni, err := c.readVarIni()
 		if err != nil {
@@ -88,8 +92,8 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 		if req.Port != nil {
 			effectivePort = *req.Port
 		}
-		if !isValidPort(effectivePort) {
-			return nil, fmt.Errorf("%w: port must be between %d and %d", ErrInvalidRequest, minValidPort, maxValidPort)
+		if err := lib.ValidatePort(effectivePort); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 		}
 
 		if effectiveEnabled {
@@ -147,7 +151,7 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 				return nil, fmt.Errorf("%w: %v", ErrUpstream, pollErr)
 			}
 			if !confirmed {
-				logger.Warning("SystemSettings: timed out waiting for var.ini to reflect updated SSH settings")
+				return nil, fmt.Errorf("%w: emhttpd did not confirm SSH settings update in var.ini", ErrUpstream)
 			}
 		}
 
@@ -184,7 +188,7 @@ func sshConfigFromMaps(varIni, identCfg map[string]string) (enabled bool, port i
 
 	port = defaultSSHPort
 	portRaw := firstNonEmpty(varIni["PORTSSH"], identCfg["PORTSSH"])
-	if parsed, err := strconv.Atoi(portRaw); err == nil && isValidPort(parsed) {
+	if parsed, err := strconv.Atoi(portRaw); err == nil && lib.ValidatePort(parsed) == nil {
 		port = parsed
 	}
 	return enabled, port
@@ -215,7 +219,7 @@ func extractManagementAccessBaseline(varIni map[string]string) (*managementAcces
 			return "", 0, err
 		}
 		parsed, convErr := strconv.Atoi(raw)
-		if convErr != nil || !isValidPort(parsed) {
+		if convErr != nil || lib.ValidatePort(parsed) != nil {
 			return "", 0, fmt.Errorf("%w: required Management Access baseline key %s has invalid port %q in var.ini", ErrUnavailable, key, raw)
 		}
 		return raw, parsed, nil
@@ -319,8 +323,4 @@ func varIniMatchesSSHSettings(varIni map[string]string, enabled bool, port int) 
 	}
 	parsedPort, err := strconv.Atoi(portRaw)
 	return err == nil && parsedPort == port
-}
-
-func isValidPort(port int) bool {
-	return port >= minValidPort && port <= maxValidPort
 }

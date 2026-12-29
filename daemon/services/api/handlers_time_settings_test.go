@@ -34,6 +34,7 @@ type apiFakeEmhttpd struct {
 	applyDelay   time.Duration
 	responseCode int
 	responseBody string
+	skipVarWrite bool
 }
 
 func newAPIFakeEmhttpd(t *testing.T, varIni, identCfg, tzTable string) *apiFakeEmhttpd {
@@ -102,9 +103,10 @@ func (h *apiFakeEmhttpd) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	delay := h.applyDelay
 	code := h.responseCode
 	body := h.responseBody
+	skipWrite := h.skipVarWrite
 	h.mu.Unlock()
 
-	if code == http.StatusOK && body == "" && cloned.Get("setDateTime") == "apply" {
+	if code == http.StatusOK && body == "" && !skipWrite && cloned.Get("setDateTime") == "apply" {
 		apply := func() {
 			content := fmt.Sprintf(
 				"csrf_token=\"%s\"\ntimeZone=\"%s\"\nUSE_NTP=\"%s\"\nNTP_SERVER1=\"%s\"\nNTP_SERVER2=\"%s\"\nNTP_SERVER3=\"%s\"\nNTP_SERVER4=\"%s\"\n",
@@ -376,6 +378,34 @@ func TestTimeSettingsHTTP_UpdateAndCacheRefreshAndMiddleware(t *testing.T) {
 		}
 		if strings.Contains(rr502.Body.String(), "SECRET_CSRF_XYZ") {
 			t.Errorf("502 response leaked csrf_token: %s", rr502.Body.String())
+		}
+
+		// empty 200 OK from emhttpd when var.ini never confirms -> 502 without ResetTZ or cache refresh
+		hUnconfirmed := newAPIFakeEmhttpd(t, varIni, "", tzTable)
+		hUnconfirmed.skipVarWrite = true
+		var unconfirmedResetCalls, unconfirmedRefreshCalls atomic.Int32
+		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			VarIniPath:        hUnconfirmed.varIniPath,
+			TimezonesKeyPath:  hUnconfirmed.timezonesKeyPath,
+			EmhttpdSocketPath: hUnconfirmed.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       50 * time.Millisecond,
+			ResetTZ:           func(_ context.Context) error { unconfirmedResetCalls.Add(1); return nil },
+		}))
+		server.networkServicesStatus = func() (*dto.NetworkServicesStatus, error) {
+			unconfirmedRefreshCalls.Add(1)
+			return &dto.NetworkServicesStatus{Timestamp: time.Now()}, nil
+		}
+		rrUnconfirmed := httptest.NewRecorder()
+		server.router.ServeHTTP(rrUnconfirmed, httptest.NewRequest(http.MethodPut, "/api/v1/settings/time", strings.NewReader(`{"time_zone":"America/New_York"}`)))
+		if rrUnconfirmed.Code != http.StatusBadGateway {
+			t.Errorf("unconfirmed var.ini status = %d, want 502; resp: %s", rrUnconfirmed.Code, rrUnconfirmed.Body.String())
+		}
+		if unconfirmedResetCalls.Load() != 0 {
+			t.Errorf("ResetTZ calls on unconfirmed update = %d, want 0", unconfirmedResetCalls.Load())
+		}
+		if unconfirmedRefreshCalls.Load() != 0 {
+			t.Errorf("cache refresh calls on unconfirmed update = %d, want 0", unconfirmedRefreshCalls.Load())
 		}
 
 		// missing emhttpd socket -> 503

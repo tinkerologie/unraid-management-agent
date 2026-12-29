@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 func TestUpdateSystemSettingsPreservesFormattingAndUnrelatedKeys(t *testing.T) {
@@ -719,8 +720,8 @@ func TestPatchBootConfigFileSafetyEdgeCases(t *testing.T) {
 		upper := filepath.Join(dir, "shares", "Media.cfg")
 		lower := filepath.Join(dir, "shares", "media.cfg")
 
-		if bootConfigLockKey(upper) != bootConfigLockKey(lower) {
-			t.Fatalf("case-equivalent lock keys differ: %q vs %q", bootConfigLockKey(upper), bootConfigLockKey(lower))
+		if lib.ConfigFileLockKey(upper) != lib.ConfigFileLockKey(lower) {
+			t.Fatalf("case-equivalent lock keys differ: %q vs %q", lib.ConfigFileLockKey(upper), lib.ConfigFileLockKey(lower))
 		}
 
 		unlockUpper := lockBootConfigPath(upper)

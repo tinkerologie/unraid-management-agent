@@ -1010,19 +1010,7 @@ func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsContro
 }
 
 func (s *Server) refreshNetworkServicesCache() {
-	s.InvalidateNetworkServicesCache()
-	provider := s.networkServicesStatus
-	if provider == nil {
-		provider = collectors.NewSettingsCollector().GetNetworkServicesStatus
-	}
-	status, err := provider()
-	if err != nil {
-		logger.Warning("API: Failed to refresh network services cache after settings update: %v", err)
-		return
-	}
-	if status != nil {
-		s.SetNetworkServicesCache(status)
-	}
+	s.RefreshNetworkServicesCache(s.networkServicesStatus)
 }
 
 // SetAgent wires the agent service into the API server.

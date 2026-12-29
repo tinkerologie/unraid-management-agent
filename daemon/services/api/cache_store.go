@@ -65,6 +65,13 @@ type CacheStore struct {
 	// installs records each topic's last cache install, for refresh on read.
 	installMu sync.Mutex
 	installs  map[string]*cacheInstall
+
+	// networkServicesMu guards networkServicesGen and coordinates concurrent
+	// lazy reads with explicit refreshes/invalidations so a stale read cannot
+	// overwrite a newer snapshot.
+	networkServicesMu        sync.Mutex
+	networkServicesGen       uint64
+	networkServicesCollector func() (*dto.NetworkServicesStatus, error)
 }
 
 // DegradedSubsystemCount reports how many data sources are not healthy. It
@@ -325,29 +332,90 @@ func (c *CacheStore) GetParityHistoryCache() *dto.ParityCheckHistory {
 
 // GetNetworkServicesCache returns cached network services status,
 // refreshing from disk if the cache is stale (older than networkServicesCacheTTL).
+// Generation tracking prevents an in-flight stale read from overwriting a newer
+// invalidation or refresh.
 func (c *CacheStore) GetNetworkServicesCache() *dto.NetworkServicesStatus {
 	if cached := c.networkServicesCache.Load(); cached != nil {
 		if time.Since(cached.Timestamp) < networkServicesCacheTTL {
 			return cached
 		}
 	}
-	sc := collectors.NewSettingsCollector()
-	status, err := sc.GetNetworkServicesStatus()
+
+	c.networkServicesMu.Lock()
+	gen := c.networkServicesGen
+	collector := c.networkServicesCollector
+	c.networkServicesMu.Unlock()
+
+	if collector == nil {
+		collector = collectors.NewSettingsCollector().GetNetworkServicesStatus
+	}
+
+	status, err := collector()
 	if err != nil {
 		logger.Warning("CacheStore: failed to refresh network services: %v", err)
 		return c.networkServicesCache.Load() // return stale data if available
 	}
-	c.networkServicesCache.Store(status)
+
+	c.networkServicesMu.Lock()
+	defer c.networkServicesMu.Unlock()
+	if c.networkServicesGen != gen {
+		if newer := c.networkServicesCache.Load(); newer != nil {
+			return newer
+		}
+		return status
+	}
+	if status != nil {
+		c.networkServicesCache.Store(status)
+	}
 	return status
 }
 
 // SetNetworkServicesCache replaces the cached network services status snapshot.
 func (c *CacheStore) SetNetworkServicesCache(status *dto.NetworkServicesStatus) {
+	c.networkServicesMu.Lock()
+	c.networkServicesGen++
 	c.networkServicesCache.Store(status)
+	c.networkServicesMu.Unlock()
 }
 
 // InvalidateNetworkServicesCache clears the cached network services status so
 // the next read refreshes immediately.
 func (c *CacheStore) InvalidateNetworkServicesCache() {
+	c.networkServicesMu.Lock()
+	c.networkServicesGen++
 	c.networkServicesCache.Store(nil)
+	c.networkServicesMu.Unlock()
+}
+
+// RefreshNetworkServicesCache invalidates any cached snapshot, runs fetch
+// outside the lock, and stores the fresh snapshot only if no newer invalidation
+// or update occurred concurrently.
+func (c *CacheStore) RefreshNetworkServicesCache(fetch func() (*dto.NetworkServicesStatus, error)) {
+	c.networkServicesMu.Lock()
+	c.networkServicesGen++
+	c.networkServicesCache.Store(nil)
+	gen := c.networkServicesGen
+	if fetch == nil {
+		fetch = c.networkServicesCollector
+	}
+	c.networkServicesMu.Unlock()
+
+	if fetch == nil {
+		fetch = collectors.NewSettingsCollector().GetNetworkServicesStatus
+	}
+
+	status, err := fetch()
+	if err != nil {
+		logger.Warning("CacheStore: failed to refresh network services: %v", err)
+		return
+	}
+	if status == nil {
+		return
+	}
+
+	c.networkServicesMu.Lock()
+	if c.networkServicesGen == gen {
+		c.networkServicesCache.Store(status)
+	}
+	c.networkServicesMu.Unlock()
 }

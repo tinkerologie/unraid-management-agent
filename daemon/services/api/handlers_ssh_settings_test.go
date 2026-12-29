@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ type apiFakeSSHEmhttpd struct {
 	responseBody string
 	dropConn     bool
 	writeOnDrop  bool
+	skipVarWrite bool
 }
 
 func newAPIFakeSSHEmhttpd(t *testing.T, varIni, identCfg string) *apiFakeSSHEmhttpd {
@@ -109,6 +111,7 @@ func (h *apiFakeSSHEmhttpd) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	delay := h.applyDelay
 	code := h.responseCode
 	body := h.responseBody
+	skipWrite := h.skipVarWrite
 	h.mu.Unlock()
 
 	apply := func() {
@@ -151,7 +154,7 @@ func (h *apiFakeSSHEmhttpd) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if code == http.StatusOK && body == "" {
+	if code == http.StatusOK && body == "" && !skipWrite {
 		if delay > 0 {
 			go func() {
 				time.Sleep(delay)
@@ -361,6 +364,30 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 		}
 		if strings.Contains(rr502.Body.String(), "API_SSH_CSRF_SECRET_999") {
 			t.Errorf("502 response leaked csrf_token: %s", rr502.Body.String())
+		}
+
+		// 502 Bad Gateway when emhttpd returns empty 200 OK but var.ini never updates
+		hUnconfirmed := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
+		hUnconfirmed.skipVarWrite = true
+		var unconfirmedRefreshCalls atomic.Int32
+		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			VarIniPath:        hUnconfirmed.varIniPath,
+			EmhttpdSocketPath: hUnconfirmed.sockPath,
+			AgentPort:         8080,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       50 * time.Millisecond,
+		}))
+		server.networkServicesStatus = func() (*dto.NetworkServicesStatus, error) {
+			unconfirmedRefreshCalls.Add(1)
+			return &dto.NetworkServicesStatus{Timestamp: time.Now()}, nil
+		}
+		rrUnconfirmed := httptest.NewRecorder()
+		server.router.ServeHTTP(rrUnconfirmed, httptest.NewRequest(http.MethodPut, "/api/v1/settings/ssh", strings.NewReader(`{"port":2222}`)))
+		if rrUnconfirmed.Code != http.StatusBadGateway {
+			t.Errorf("unconfirmed var.ini status = %d, want 502; resp: %s", rrUnconfirmed.Code, rrUnconfirmed.Body.String())
+		}
+		if unconfirmedRefreshCalls.Load() != 0 {
+			t.Errorf("cache refresh calls on unconfirmed SSH update = %d, want 0", unconfirmedRefreshCalls.Load())
 		}
 
 		// 503 Service Unavailable on missing baseline key

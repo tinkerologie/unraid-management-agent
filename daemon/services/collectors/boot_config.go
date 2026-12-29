@@ -8,9 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -46,53 +46,9 @@ type bootConfigPatchOptions struct {
 	allowCreate bool
 }
 
-type pathLockEntry struct {
-	mu   sync.Mutex
-	refs int
-}
-
-var (
-	bootConfigLocksMu sync.Mutex
-	bootConfigLocks   = make(map[string]*pathLockEntry)
-)
-
-// bootConfigLockKey normalizes a boot config path into a lock key.
-// Unraid's /boot flash device is typically FAT32 (case-insensitive), so
-// case-equivalent paths such as shares/Media.cfg and shares/media.cfg alias
-// the same file and must share one lock.
-func bootConfigLockKey(path string) string {
-	key := filepath.Clean(path)
-	if abs, err := filepath.Abs(key); err == nil {
-		key = abs
-	}
-	return strings.ToLower(key)
-}
-
-// lockBootConfigPath acquires a per-path mutex and returns an unlock function.
-// Reference counting removes idle entries so temporary test paths do not leak.
+// lockBootConfigPath acquires the shared per-path config file mutex.
 func lockBootConfigPath(path string) func() {
-	key := bootConfigLockKey(path)
-
-	bootConfigLocksMu.Lock()
-	entry, ok := bootConfigLocks[key]
-	if !ok {
-		entry = &pathLockEntry{}
-		bootConfigLocks[key] = entry
-	}
-	entry.refs++
-	bootConfigLocksMu.Unlock()
-
-	entry.mu.Lock()
-
-	return func() {
-		entry.mu.Unlock()
-		bootConfigLocksMu.Lock()
-		entry.refs--
-		if entry.refs == 0 {
-			delete(bootConfigLocks, key)
-		}
-		bootConfigLocksMu.Unlock()
-	}
+	return lib.LockConfigFilePath(path)
 }
 
 // validateBootConfigValue rejects invalid UTF-8 and characters that could

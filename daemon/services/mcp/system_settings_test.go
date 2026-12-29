@@ -572,7 +572,7 @@ func TestMCPSystemSettings_SetSystemSettingsControllerWithMockCache(t *testing.T
 	h := newMCPFakeEmhttpd(t, mcpTestVarIni, "", mcpTestTimezonesKey)
 	fixedNow := time.Date(2026, 4, 12, 16, 0, 0, 0, time.UTC)
 
-	server := NewServer(&domain.Context{Version: "test", Port: 8043}, newMockCacheProvider())
+	server := NewServer(&domain.Context{Config: domain.Config{Version: "test", Port: 8043}}, newMockCacheProvider())
 	server.SetSystemSettingsController(newTestSystemSettingsController(h, fixedNow, nil))
 	if err := server.Initialize(); err != nil {
 		t.Fatalf("Initialize failed: %v", err)
@@ -592,7 +592,7 @@ func TestMCPSystemSettings_SetSystemSettingsControllerWithMockCache(t *testing.T
 
 func TestMCPSystemSettings_ControllerSingletonAndRaceSafe(t *testing.T) {
 	t.Run("non-api cache provider initializes a single shared controller", func(t *testing.T) {
-		server := NewServer(&domain.Context{Version: "test", Port: 8043}, newMockCacheProvider())
+		server := NewServer(&domain.Context{Config: domain.Config{Version: "test", Port: 8043}}, newMockCacheProvider())
 
 		first := server.GetSystemSettingsController()
 		second := server.GetSystemSettingsController()
