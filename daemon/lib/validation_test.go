@@ -1169,3 +1169,24 @@ func TestIsProtectedPluginName(t *testing.T) {
 		})
 	}
 }
+
+func TestIsLocalDockerHost(t *testing.T) {
+	tests := []struct {
+		host string
+		want bool
+	}{
+		{"", true},
+		{"   ", true},
+		{"unix:///var/run/docker.sock", true},
+		{"UNIX:///tmp/docker.sock", true},
+		{"tcp://192.168.1.10:2375", false},
+		{"http://127.0.0.1:2375", false},
+		{"https://192.168.1.10:2376", false},
+		{"ssh://root@unraid.local", false},
+	}
+	for _, tt := range tests {
+		if got := IsLocalDockerHost(tt.host); got != tt.want {
+			t.Errorf("IsLocalDockerHost(%q) = %v, want %v", tt.host, got, tt.want)
+		}
+	}
+}

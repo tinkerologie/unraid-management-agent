@@ -440,3 +440,129 @@ func TestSetAutostartOrder_BatchAtomic(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestDockerAutostartErrorBranches(t *testing.T) {
+	t.Run("SetAutostartWithWait rejects invalid ref and nil ctx works", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := ctrl.SetAutostartWithWait(t.Context(), "../bad", true, nil); err == nil || HTTPStatusCode(err) != http.StatusBadRequest {
+			t.Fatalf("invalid ref: err=%v status=%d, want 400", err, HTTPStatusCode(err))
+		}
+		//nolint:staticcheck // intentionally testing nil context fallback
+		if err := ctrl.SetAutostartWithWait(nil, "plex", true, nil); err != nil {
+			t.Fatalf("nil ctx failed: %v", err)
+		}
+		// Disabling a container not in the list is a no-op.
+		if err := ctrl.SetAutostartWithWait(t.Context(), "sonarr", false, nil); err != nil {
+			t.Fatalf("disable absent container failed: %v", err)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != "plex\n" {
+			t.Fatalf("unexpected file after no-op disable: %q", string(got))
+		}
+	})
+
+	t.Run("SetAutostartOrder rejects >1000 entries", func(t *testing.T) {
+		_, ctrl := useFakeAutostartEnv(t)
+		tooMany := make([]dto.DockerAutostartEntry, maxAutostartBatchEntries+1)
+		for i := range tooMany {
+			tooMany[i] = dto.DockerAutostartEntry{ID: "plex", AutoStart: true}
+		}
+		if _, err := ctrl.SetAutostartOrder(t.Context(), tooMany); err == nil || HTTPStatusCode(err) != http.StatusBadRequest {
+			t.Fatalf("too many entries: err=%v status=%d, want 400", err, HTTPStatusCode(err))
+		}
+	})
+
+	t.Run("resolveContainerIdentity handles init failure, 500, and invalid Docker name", func(t *testing.T) {
+		t.Setenv("DOCKER_HOST", "invalid")
+		badCtrl := NewDockerController()
+		t.Cleanup(func() { _ = badCtrl.Close() })
+		if err := badCtrl.SetAutostartWithWait(t.Context(), "plex", true, nil); err == nil || HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("init failure: err=%v status=%d, want 500", err, HTTPStatusCode(err))
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.48")
+			case strings.Contains(r.URL.Path, "/containers/badname/json"):
+				_, _ = w.Write([]byte(`{"Id":"111111111111","Name":"/has space"}`))
+			case strings.Contains(r.URL.Path, "/containers/dup1/json"):
+				_, _ = w.Write([]byte(`{"Id":"sameid111111","Name":"/alpha"}`))
+			case strings.Contains(r.URL.Path, "/containers/dup2/json"):
+				_, _ = w.Write([]byte(`{"Id":"sameid111111","Name":"/beta"}`))
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"message":"daemon boom"}`))
+			}
+		}))
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		ctrl := NewDockerController()
+		t.Cleanup(func() { _ = ctrl.Close() })
+
+		if err := ctrl.SetAutostartWithWait(t.Context(), "badname", true, nil); err == nil || HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("bad docker name: err=%v status=%d, want 500", err, HTTPStatusCode(err))
+		}
+		if err := ctrl.SetAutostartWithWait(t.Context(), "boom", true, nil); err == nil || HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("500 inspect: err=%v status=%d, want 500", err, HTTPStatusCode(err))
+		}
+		if _, err := ctrl.SetAutostartOrder(t.Context(), []dto.DockerAutostartEntry{
+			{ID: "dup1", AutoStart: true},
+			{ID: "dup2", AutoStart: true},
+		}); err == nil || HTTPStatusCode(err) != http.StatusBadRequest {
+			t.Fatalf("duplicate resolved ID: err=%v status=%d, want 400", err, HTTPStatusCode(err))
+		}
+	})
+
+	t.Run("modifyAutostartFileWithWait validation and write failures", func(t *testing.T) {
+		badWait := -1
+		if err := modifyAutostartFileWithWait(filepath.Join(t.TempDir(), "a"), "plex", true, &badWait); err == nil {
+			t.Fatal("expected error for invalid wait")
+		}
+		if err := modifyAutostartFileWithWait(filepath.Join(t.TempDir(), "a"), "bad name", true, nil); err == nil {
+			t.Fatal("expected error for whitespace container name")
+		}
+		// Write failure in non-existent parent directory.
+		missingDirPath := filepath.Join(t.TempDir(), "no-such-dir", "unraid-autostart")
+		if err := modifyAutostartFileWithWait(missingDirPath, "plex", true, nil); err == nil || HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("missing parent dir write: err=%v status=%d, want 500", err, HTTPStatusCode(err))
+		}
+		// SetAutostartOrder write failure in non-existent parent directory.
+		_, ctrl := useFakeAutostartEnv(t)
+		restore := SetDockerAutostartFile(missingDirPath)
+		t.Cleanup(restore)
+		if _, err := ctrl.SetAutostartOrder(t.Context(), []dto.DockerAutostartEntry{
+			{ID: "plex", AutoStart: true},
+		}); err == nil || HTTPStatusCode(err) != http.StatusInternalServerError {
+			t.Fatalf("SetAutostartOrder write failure: err=%v status=%d, want 500", err, HTTPStatusCode(err))
+		}
+
+		// Lstat failure (ENOTDIR) when parent component is a regular file.
+		regularFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(regularFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeAutostartFileLocked(filepath.Join(regularFile, "autostart"), nil); err == nil {
+			t.Fatal("expected Lstat ENOTDIR error, got nil")
+		}
+
+		// Remove failure when clearing autostart file inside a read-only directory.
+		roDir := filepath.Join(t.TempDir(), "ro-dir")
+		if err := os.Mkdir(roDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		roFile := filepath.Join(roDir, "unraid-autostart")
+		if err := os.WriteFile(roFile, []byte("plex\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		if _, err := writeAutostartFileLocked(roFile, nil); err == nil {
+			t.Fatal("expected remove failure in read-only directory, got nil")
+		}
+	})
+}

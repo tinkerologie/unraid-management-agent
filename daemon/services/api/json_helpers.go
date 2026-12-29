@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,11 +11,12 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
-const maxStrictJSONBodyBytes = 1 << 20 // 1 MiB
+const maxStrictJSONBodyBytes int64 = 1 << 20 // 1 MiB
 
 // decodeStrictJSON decodes a single bounded JSON value from r.Body into dst,
 // disallowing unknown fields and trailing data. On failure it writes a 400
-// Bad Request JSON response and returns false.
+// Bad Request (or 413 Request Entity Too Large when the body exceeds the size
+// cap) JSON response and returns false.
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	if r == nil || r.Body == nil {
 		respondJSON(w, http.StatusBadRequest, dto.Response{
@@ -25,9 +27,19 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxStrictJSONBodyBytes))
+	limited := http.MaxBytesReader(w, r.Body, maxStrictJSONBodyBytes)
+	dec := json.NewDecoder(limited)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit),
+				Timestamp: time.Now(),
+			})
+			return false
+		}
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   fmt.Sprintf("Invalid request body: %v", err),
@@ -38,6 +50,15 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 
 	var extra any
 	if err := dec.Decode(&extra); err != io.EOF {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			respondJSON(w, http.StatusRequestEntityTooLarge, dto.Response{
+				Success:   false,
+				Message:   fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit),
+				Timestamp: time.Now(),
+			})
+			return false
+		}
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   "Invalid request body: unexpected trailing data",

@@ -3,14 +3,15 @@ package collectors
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -49,7 +50,7 @@ func TestDockerCollectorPopulatesAutostartMetadata(t *testing.T) {
 	sub := hub.Sub(constants.TopicContainerListUpdate.Name)
 	t.Cleanup(func() { hub.Unsub(sub) })
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	dockerHost := startUnixDockerCollectorServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/_ping"):
@@ -62,8 +63,7 @@ func TestDockerCollectorPopulatesAutostartMetadata(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	t.Cleanup(srv.Close)
-	t.Setenv("DOCKER_HOST", srv.URL)
+	t.Setenv("DOCKER_HOST", dockerHost)
 
 	collector := NewDockerCollector(&domain.Context{Hub: hub}, nil)
 	t.Cleanup(collector.Close)
@@ -219,4 +219,52 @@ func TestApplyDockerAutostartInfo(t *testing.T) {
 	if other.AutoStart || other.AutoStartOrder != 0 || other.AutoStartWait != 0 {
 		t.Fatalf("expected zero autostart info for gamma, got %+v", other)
 	}
+
+	// Nil and empty name are no-ops.
+	ApplyDockerAutostartInfo(nil)
+	empty := dto.ContainerInfo{}
+	ApplyDockerAutostartInfo(&empty)
+	if empty.AutoStart {
+		t.Fatalf("expected AutoStart=false for empty name")
+	}
+
+	// LockAutostartFile acquires and releases exclusive lock cleanly.
+	unlock := LockAutostartFile()
+	entries, err := ReadAutostartEntriesLocked(autostartPath)
+	unlock()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("ReadAutostartEntriesLocked under LockAutostartFile = (%+v, %v)", entries, err)
+	}
+
+	// ParseAutostartEntries propagates reader errors.
+	if _, err := ParseAutostartEntries(iotest.ErrReader(errors.New("disk read error"))); err == nil {
+		t.Fatal("expected error from failing reader, got nil")
+	}
+
+	// Unreadable (oversized or symlink) autostart file logs warning and leaves info untouched.
+	dir := t.TempDir()
+	oversizedPath := filepath.Join(dir, "oversized-autostart")
+	if err := os.WriteFile(oversizedPath, bytes.Repeat([]byte("a"), MaxAutostartFileBytes+5), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadAutostartEntries(oversizedPath); err == nil {
+		t.Fatal("expected error reading oversized autostart file")
+	}
+	restoreErrPath := SetDockerAutostartFile(oversizedPath)
+	t.Cleanup(restoreErrPath)
+
+	untouched := dto.ContainerInfo{Name: "beta", AutoStart: true, AutoStartOrder: 9}
+	ApplyDockerAutostartInfo(&untouched)
+	if !untouched.AutoStart || untouched.AutoStartOrder != 9 {
+		t.Fatalf("expected untouched info on read error, got %+v", untouched)
+	}
+
+	c := NewDockerCollector(&domain.Context{}, nil)
+	c.applyAutostartMetadata(nil)
+	c.applyAutostartMetadata([]*dto.ContainerInfo{&untouched})
+
+	// Missing autostart file (0 entries) returns early cleanly.
+	restoreMissing := SetDockerAutostartFile(filepath.Join(dir, "missing-autostart"))
+	t.Cleanup(restoreMissing)
+	c.applyAutostartMetadata([]*dto.ContainerInfo{{Name: "beta"}})
 }

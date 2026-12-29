@@ -13,8 +13,10 @@ import (
 	"unicode"
 
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/usertemplate"
 )
 
@@ -85,23 +87,80 @@ func (c *dockerTemplateCache) read(path string, entry fs.DirEntry) (usertemplate
 	return tpl, nil
 }
 
+// listNetworkDrivers fetches Docker network drivers once per collect cycle so
+// WebUI URL resolution can distinguish directly addressed LAN networks
+// (macvlan/ipvlan) from bridged networks. Non-fatal errors return nil and fall
+// back to Unraid custom LAN network name detection.
+func (c *DockerCollector) listNetworkDrivers(ctx context.Context) map[string]string {
+	if c.dockerClient == nil {
+		return nil
+	}
+	netCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	res, err := c.dockerClient.NetworkList(netCtx, client.NetworkListOptions{})
+	if err != nil {
+		logger.Debug("Docker SDK: NetworkList failed during template enrichment (falling back to network names): %v", err)
+		return nil
+	}
+	if len(res.Items) == 0 {
+		return nil
+	}
+	drivers := make(map[string]string, len(res.Items)*2)
+	for _, netInfo := range res.Items {
+		if netInfo.Driver == "" {
+			continue
+		}
+		if netInfo.Name != "" {
+			drivers[netInfo.Name] = netInfo.Driver
+		}
+		if netInfo.ID != "" {
+			drivers[netInfo.ID] = netInfo.Driver
+		}
+	}
+	return drivers
+}
+
 // enrichDockerTemplates scans the native DockerMan templates directory once per
-// collection cycle and applies management origin, orphan status, and validated
-// template metadata to every container.
+// collection cycle (for local Docker daemons) and applies management origin,
+// orphan status, and validated template metadata to every container. For remote
+// Docker daemons (isLocal == false), local template files and the agent host's
+// LAN IP are never consulted; only safe label-only metadata is applied.
 func (c *DockerCollector) enrichDockerTemplates(
 	ctx context.Context,
 	containers []*dto.ContainerInfo,
 	apiContainers []container.Summary,
+	isLocal bool,
 ) {
 	if len(containers) == 0 {
 		return
 	}
 
-	var readFn usertemplate.ReadFunc
-	if c.templateCache != nil {
-		readFn = c.templateCache.read
+	var (
+		templates      map[string]usertemplate.Entry
+		networkDrivers map[string]string
+		getLANIP       func() string
+	)
+	if isLocal {
+		var readFn usertemplate.ReadFunc
+		if c.templateCache != nil {
+			readFn = c.templateCache.read
+		}
+		templates = usertemplate.Index(ctx, c.templatesDir, readFn)
+		networkDrivers = c.listNetworkDrivers(ctx)
+
+		lanIPResolved := false
+		lanIP := ""
+		getLANIP = func() string {
+			if !lanIPResolved {
+				lanIPResolved = true
+				if c.lanIPFn != nil {
+					lanIP = strings.TrimSpace(c.lanIPFn())
+				}
+			}
+			return lanIP
+		}
 	}
-	templates := usertemplate.Index(ctx, c.templatesDir, readFn)
 
 	labelsByID := make(map[string]map[string]string, len(apiContainers))
 	netModeByID := make(map[string]string, len(apiContainers))
@@ -110,25 +169,19 @@ func (c *DockerCollector) enrichDockerTemplates(
 		netModeByID[ac.ID] = ac.HostConfig.NetworkMode
 	}
 
-	lanIPResolved := false
-	lanIP := ""
-	getLANIP := func() string {
-		if !lanIPResolved {
-			lanIPResolved = true
-			if c.lanIPFn != nil {
-				lanIP = strings.TrimSpace(c.lanIPFn())
-			}
-		}
-		return lanIP
-	}
-
 	for _, cont := range containers {
 		networkMode := cont.NetworkMode
 		if networkMode == "" {
 			networkMode = netModeByID[cont.FullID]
 		}
-		entry, hasTemplate := templates[cont.Name]
-		applyDockerTemplateMetadata(cont, labelsByID[cont.FullID], networkMode, entry, hasTemplate, getLANIP)
+		var (
+			entry       usertemplate.Entry
+			hasTemplate bool
+		)
+		if isLocal {
+			entry, hasTemplate = templates[cont.Name]
+		}
+		applyDockerTemplateMetadata(cont, labelsByID[cont.FullID], networkMode, entry, hasTemplate, getLANIP, networkDrivers, isLocal)
 	}
 }
 
@@ -165,16 +218,40 @@ func EnrichContainerFromTemplateEntry(
 	hasTemplate bool,
 	lanIPFn func() string,
 ) {
+	EnrichContainerFromTemplateEntryWithNetworks(info, labels, entry, hasTemplate, lanIPFn, nil, true)
+}
+
+// EnrichContainerFromTemplateEntryWithNetworks populates management origin,
+// orphan status, and validated template metadata using optional Docker network
+// driver metadata for direct-LAN ([IP]/[PORT:N]) WebUI resolution. When isLocal
+// is false, [IP] placeholder expansion is disabled so remote containers never
+// inherit the agent host's LAN IP.
+func EnrichContainerFromTemplateEntryWithNetworks(
+	info *dto.ContainerInfo,
+	labels map[string]string,
+	entry usertemplate.Entry,
+	hasTemplate bool,
+	lanIPFn func() string,
+	networkDrivers map[string]string,
+	isLocal bool,
+) {
 	if info == nil {
 		return
 	}
-	getLANIP := func() string {
-		if lanIPFn == nil {
-			return ""
+	var getLANIP func() string
+	if isLocal {
+		getLANIP = func() string {
+			if lanIPFn == nil {
+				return ""
+			}
+			return strings.TrimSpace(lanIPFn())
 		}
-		return strings.TrimSpace(lanIPFn())
 	}
-	applyDockerTemplateMetadata(info, labels, info.NetworkMode, entry, hasTemplate, getLANIP)
+	if !isLocal {
+		entry = usertemplate.Entry{}
+		hasTemplate = false
+	}
+	applyDockerTemplateMetadata(info, labels, info.NetworkMode, entry, hasTemplate, getLANIP, networkDrivers, isLocal)
 }
 
 func applyDockerTemplateMetadata(
@@ -184,6 +261,8 @@ func applyDockerTemplateMetadata(
 	entry usertemplate.Entry,
 	hasTemplate bool,
 	getLANIP func() string,
+	networkDrivers map[string]string,
+	allowIPPlaceholder bool,
 ) {
 	if info == nil {
 		return
@@ -202,7 +281,7 @@ func applyDockerTemplateMetadata(
 		info.ManagedBy = dto.ContainerManagedByCompose
 		info.IsOrphaned = false
 		if raw := strings.TrimSpace(labels[dockerWebUILabel]); raw != "" {
-			info.WebUIURL = resolveWebUIURL(raw, info, networkMode, getLANIP)
+			info.WebUIURL = resolveWebUIURL(raw, info, networkMode, getLANIP, networkDrivers, allowIPPlaceholder)
 		}
 	case hasTemplate:
 		info.ManagedBy = dto.ContainerManagedByDockerMan
@@ -213,10 +292,10 @@ func applyDockerTemplateMetadata(
 		rawWebUI := singleTemplateElement(tpl.WebUIs)
 		switch {
 		case rawWebUI != "":
-			info.WebUIURL = resolveWebUIURL(rawWebUI, info, networkMode, getLANIP)
+			info.WebUIURL = resolveWebUIURL(rawWebUI, info, networkMode, getLANIP, networkDrivers, allowIPPlaceholder)
 		case len(tpl.WebUIs) == 0:
 			if labelWebUI := strings.TrimSpace(labels[dockerWebUILabel]); labelWebUI != "" {
-				info.WebUIURL = resolveWebUIURL(labelWebUI, info, networkMode, getLANIP)
+				info.WebUIURL = resolveWebUIURL(labelWebUI, info, networkMode, getLANIP, networkDrivers, allowIPPlaceholder)
 			}
 		}
 
@@ -228,7 +307,7 @@ func applyDockerTemplateMetadata(
 		info.ManagedBy = dto.ContainerManagedByOther
 		info.IsOrphaned = true
 		if raw := strings.TrimSpace(labels[dockerWebUILabel]); raw != "" {
-			info.WebUIURL = resolveWebUIURL(raw, info, networkMode, getLANIP)
+			info.WebUIURL = resolveWebUIURL(raw, info, networkMode, getLANIP, networkDrivers, allowIPPlaceholder)
 		}
 	}
 }
@@ -240,24 +319,136 @@ func singleTemplateElement(values []string) string {
 	return strings.TrimSpace(values[0])
 }
 
-func resolveWebUIURL(raw string, info *dto.ContainerInfo, networkMode string, getLANIP func() string) string {
+// isCustomLANNetworkName detects Unraid custom LAN network names (e.g. br0,
+// br0.10, eth0, eth0.20, bond0, bond0.30) when Docker network driver metadata
+// is unavailable. It excludes Docker's default "bridge" network and auto-named
+// user bridge interfaces ("br-<hex>").
+func isCustomLANNetworkName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{"br", "eth", "bond"} {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		rest := lower[len(prefix):]
+		if len(rest) == 0 || rest[0] < '0' || rest[0] > '9' {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func lookupNetworkDriver(networkName, networkID string, networkDrivers map[string]string) (string, bool) {
+	if networkName != "" {
+		if driver, ok := networkDrivers[networkName]; ok && driver != "" {
+			return driver, true
+		}
+	}
+	if networkID != "" {
+		if driver, ok := networkDrivers[networkID]; ok && driver != "" {
+			return driver, true
+		}
+	}
+	return "", false
+}
+
+func isDirectLANNetwork(networkName, networkID string, networkDrivers map[string]string) bool {
+	if len(networkDrivers) > 0 {
+		if driver, ok := lookupNetworkDriver(networkName, networkID, networkDrivers); ok {
+			return strings.EqualFold(driver, "macvlan") || strings.EqualFold(driver, "ipvlan")
+		}
+	}
+	return isCustomLANNetworkName(networkName)
+}
+
+func preferredAttachmentIP(att dto.ContainerNetworkAttachment) string {
+	if ip := strings.TrimSpace(att.IPAddress); ip != "" {
+		return ip
+	}
+	return strings.TrimSpace(att.IPv6Address)
+}
+
+// resolveDirectLANAddress reports whether the container's active network is a
+// directly addressed LAN network (macvlan/ipvlan driver or Unraid custom LAN
+// interface such as br0/eth0/bond0) and returns the container's own IP on that
+// network (preferring IPv4 and falling back to IPv6).
+func resolveDirectLANAddress(
+	info *dto.ContainerInfo,
+	networkMode string,
+	networkDrivers map[string]string,
+) (string, bool) {
+	if info == nil {
+		return "", false
+	}
+	mode := strings.TrimSpace(networkMode)
+	if mode == "" {
+		mode = strings.TrimSpace(info.NetworkMode)
+	}
+	if mode == "default" {
+		mode = "bridge"
+	}
+
+	if mode != "" {
+		for _, att := range info.Networks {
+			if att.Network == mode || (att.NetworkID != "" && att.NetworkID == mode) {
+				if !isDirectLANNetwork(att.Network, att.NetworkID, networkDrivers) {
+					return "", false
+				}
+				if ip := preferredAttachmentIP(att); ip != "" {
+					return ip, true
+				}
+				return strings.TrimSpace(info.IPAddress), true
+			}
+		}
+		if isDirectLANNetwork(mode, mode, networkDrivers) {
+			return strings.TrimSpace(info.IPAddress), true
+		}
+		return "", false
+	}
+
+	for _, att := range info.Networks {
+		if isDirectLANNetwork(att.Network, att.NetworkID, networkDrivers) {
+			if ip := preferredAttachmentIP(att); ip != "" {
+				return ip, true
+			}
+			return strings.TrimSpace(info.IPAddress), true
+		}
+	}
+	return "", false
+}
+
+func resolveWebUIURL(
+	raw string,
+	info *dto.ContainerInfo,
+	networkMode string,
+	getLANIP func() string,
+	networkDrivers map[string]string,
+	allowIPPlaceholder bool,
+) string {
 	resolved := strings.TrimSpace(raw)
 	if resolved == "" || len(resolved) > maxContainerURLLen {
 		return ""
 	}
 
+	directIP, directLAN := resolveDirectLANAddress(info, networkMode, networkDrivers)
+
 	if strings.Contains(resolved, "[IP]") {
-		lanIP := ""
-		if getLANIP != nil {
-			lanIP = strings.TrimSpace(getLANIP())
-		}
-		if lanIP == "" {
+		if !allowIPPlaceholder {
 			return ""
 		}
-		if strings.Contains(lanIP, ":") && !strings.HasPrefix(lanIP, "[") {
-			lanIP = "[" + lanIP + "]"
+		targetIP := ""
+		if directLAN {
+			targetIP = directIP
+		} else if getLANIP != nil {
+			targetIP = strings.TrimSpace(getLANIP())
 		}
-		resolved = strings.ReplaceAll(resolved, "[IP]", lanIP)
+		if targetIP == "" {
+			return ""
+		}
+		if strings.Contains(targetIP, ":") && !strings.HasPrefix(targetIP, "[") {
+			targetIP = "[" + targetIP + "]"
+		}
+		resolved = strings.ReplaceAll(resolved, "[IP]", targetIP)
 	}
 
 	if strings.Contains(resolved, "[PORT:") {
@@ -273,7 +464,7 @@ func resolveWebUIURL(raw string, info *dto.ContainerInfo, networkMode string, ge
 				portFailed = true
 				return match
 			}
-			hostPort, ok := resolveContainerHostPort(info, networkMode, containerPort)
+			hostPort, ok := resolveContainerHostPort(info, networkMode, containerPort, directLAN)
 			if !ok {
 				portFailed = true
 				return match
@@ -288,7 +479,13 @@ func resolveWebUIURL(raw string, info *dto.ContainerInfo, networkMode string, ge
 	return validateContainerHTTPURL(resolved)
 }
 
-func resolveContainerHostPort(info *dto.ContainerInfo, networkMode string, containerPort int) (int, bool) {
+func resolveContainerHostPort(info *dto.ContainerInfo, networkMode string, containerPort int, directLAN bool) (int, bool) {
+	// On directly addressed LAN networks (macvlan/ipvlan/br0), the container owns
+	// its own LAN IP and exposes containerPort directly without host NAT.
+	if directLAN && containerPort >= 1 && containerPort <= 65535 {
+		return containerPort, true
+	}
+
 	if info != nil {
 		// 1. Check structured Ports (prefer tcp when multiple protocols map the same container port).
 		udpMatch := 0

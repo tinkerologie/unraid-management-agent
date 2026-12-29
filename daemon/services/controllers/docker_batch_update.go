@@ -2,11 +2,13 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/moby/moby/client"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -18,10 +20,16 @@ import (
 // in a single selective batch update request.
 const MaxBatchUpdateContainers = 100
 
+// batchUpdateInspectTimeout bounds each pre-update ContainerInspect call in
+// UpdateContainers so a stalled inspect cannot hang the entire batch; tests may
+// shorten it.
+var batchUpdateInspectTimeout = 10 * time.Second
+
 // ValidateBatchUpdateContainerRefs validates a selective batch container update list.
 // It requires between 1 and MaxBatchUpdateContainers references, validates each entry
-// with lib.ValidateContainerRef, and returns a deduplicated slice preserving first-seen order
-// (deduplicating 12/64-char hex container IDs case-insensitively).
+// with lib.ValidateContainerRef, and returns a deduplicated slice preserving exact
+// string casing and first-seen order. Alias deduplication across case-variant hex IDs
+// and ID/name pairs is performed in UpdateContainers after Docker resolves each ref.
 func ValidateBatchUpdateContainerRefs(refs []string) ([]string, error) {
 	if len(refs) == 0 {
 		return nil, &DockerUpdateError{
@@ -51,15 +59,11 @@ func ValidateBatchUpdateContainerRefs(refs []string) ([]string, error) {
 				Err:           fmt.Errorf("invalid container reference at index %d: %w", i, err),
 			}
 		}
-		canonical := ref
-		if lib.ValidateContainerID(ref) == nil {
-			canonical = strings.ToLower(ref)
-		}
-		if _, exists := seen[canonical]; exists {
+		if _, exists := seen[ref]; exists {
 			continue
 		}
-		seen[canonical] = struct{}{}
-		unique = append(unique, canonical)
+		seen[ref] = struct{}{}
+		unique = append(unique, ref)
 	}
 
 	return unique, nil
@@ -68,8 +72,9 @@ func ValidateBatchUpdateContainerRefs(refs []string) ([]string, error) {
 // UpdateContainers sequentially updates a validated, deduplicated subset of containers
 // using the existing single-container update orchestration. Per-container failures are
 // recorded in the returned ContainerBulkUpdateResult without aborting remaining containers,
-// while context cancellation/deadline expiration aborts the loop cleanly and canonical
-// ID/name aliases for already-processed containers are skipped without double-updating.
+// while context cancellation/deadline expiration aborts the loop cleanly (returning any
+// partial results recorded so callers can refresh Docker state) and canonical ID/name
+// aliases for already-processed containers are skipped without double-updating.
 func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string, force bool) (*dto.ContainerBulkUpdateResult, error) {
 	uniqueRefs, err := ValidateBatchUpdateContainerRefs(refs)
 	if err != nil {
@@ -85,6 +90,13 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 	result := &dto.ContainerBulkUpdateResult{
 		Results:   make([]dto.ContainerUpdateResult, 0, len(uniqueRefs)),
 		Timestamp: time.Now(),
+	}
+
+	partialResultOrNil := func() *dto.ContainerBulkUpdateResult {
+		if len(result.Results) > 0 {
+			return result
+		}
+		return nil
 	}
 
 	processedNames := make(map[string]struct{}, len(uniqueRefs))
@@ -123,19 +135,20 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 
 	for _, ref := range uniqueRefs {
 		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if isRefProcessed(ref) {
-			logger.Debug("Docker: Skipping duplicate container alias %q already processed in batch", ref)
-			continue
+			return partialResultOrNil(), err
 		}
 
 		// Pre-resolve canonical container ID and name before recreation so later
-		// aliases in the same batch (e.g. ["plex", "<old-id>"] or ["<id>", "plex"])
-		// do not update or 404 on the same container a second time.
+		// aliases in the same batch (e.g. ["plex", "<old-id>"], ["<id>", "plex"],
+		// or case-variant hex IDs resolving to the same container) do not update
+		// or 404 on the same container a second time, while distinct containers
+		// with hex-shaped case-sensitive names are preserved verbatim.
 		var origFullID, origName string
 		if initErr := dc.initClient(); initErr == nil {
-			if inspectRes, inspectErr := dc.client.ContainerInspect(ctx, ref, client.ContainerInspectOptions{}); inspectErr == nil {
+			inspectCtx, cancelInspect := context.WithTimeout(ctx, batchUpdateInspectTimeout)
+			inspectRes, inspectErr := dc.client.ContainerInspect(inspectCtx, ref, client.ContainerInspectOptions{})
+			cancelInspect()
+			if inspectErr == nil {
 				origFullID = inspectRes.Container.ID
 				origName = strings.TrimPrefix(inspectRes.Container.Name, "/")
 				if origName != "" {
@@ -152,7 +165,27 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 				}
 				recordIdentity(origFullID, origName)
 			} else if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return partialResultOrNil(), ctxErr
+			} else if errors.Is(inspectErr, context.DeadlineExceeded) {
+				logger.Error("Docker: Timed out inspecting container %s before update: %v", ref, inspectErr)
+				failure := dto.ContainerUpdateResult{
+					Updated:   false,
+					Recreated: false,
+					Decision:  "failed",
+					Message:   "Timed out inspecting container",
+					Timestamp: time.Now(),
+				}
+				if lib.ValidateContainerID(ref) == nil {
+					failure.ContainerID = shortID(ref)
+				} else {
+					failure.ContainerName = ref
+				}
+				result.Results = append(result.Results, failure)
+				result.Failed++
+				continue
+			} else if errdefs.IsNotFound(inspectErr) && isRefProcessed(ref) {
+				logger.Debug("Docker: Skipping duplicate container alias %q already processed in batch", ref)
+				continue
 			}
 		}
 
@@ -162,7 +195,7 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 		})
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
+				return partialResultOrNil(), ctxErr
 			}
 			msg := PublicUpdateErrorMessage(err, "Failed to update container")
 			logger.Error("Docker: Failed to update container %s: %v", ref, err)
@@ -173,10 +206,17 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 				Message:   msg,
 				Timestamp: time.Now(),
 			}
-			if lib.ValidateContainerID(ref) == nil {
-				failure.ContainerID = shortID(ref)
-			} else {
-				failure.ContainerName = ref
+			if origName != "" {
+				failure.ContainerName = origName
+			}
+			if origFullID != "" {
+				failure.ContainerID = shortID(origFullID)
+			} else if failure.ContainerName == "" {
+				if lib.ValidateContainerID(ref) == nil {
+					failure.ContainerID = shortID(ref)
+				} else {
+					failure.ContainerName = ref
+				}
 			}
 			result.Results = append(result.Results, failure)
 			result.Failed++

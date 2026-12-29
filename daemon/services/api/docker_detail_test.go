@@ -2,12 +2,15 @@ package api
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
@@ -461,5 +464,92 @@ func TestDockerDetailCacheMissPopulatesTemplateAndCatalogLinkTogether(t *testing
 	}
 	if unlabeled.ManagedBy != dto.ContainerManagedByDockerMan || unlabeled.SupportURL != "https://forums.unraid.net/topic/unlabeled/" {
 		t.Fatalf("unexpected unlabeled template enrichment: %+v", unlabeled.ContainerInfo)
+	}
+}
+
+func TestDockerDetailResolvesDirectLANWebUIViaNetworkInspect(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	var netInspectCalls atomic.Int32
+	socketDir, err := os.MkdirTemp("", "uma-detail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "docker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.56")
+			case strings.Contains(r.URL.Path, "/containers/pihole/json"):
+				_, _ = w.Write([]byte(`{
+					"Id":"8888888888881111111111111111111111111111111111111111111111111111",
+					"Name":"/pihole",
+					"State":{"Status":"running","Running":true},
+					"Config":{"Image":"pihole/pihole:latest","Labels":{"net.unraid.docker.managed":"dockerman"}},
+					"HostConfig":{"NetworkMode":"vlan20"},
+					"NetworkSettings":{"Networks":{"vlan20":{"NetworkID":"net-vlan20","IPAddress":"10.0.20.99"}}}
+				}`))
+			case strings.Contains(r.URL.Path, "/networks/vlan20"):
+				netInspectCalls.Add(1)
+				_, _ = w.Write([]byte(`{"Id":"net-vlan20","Name":"vlan20","Driver":"macvlan"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	t.Setenv("DOCKER_HOST", "unix://"+socket)
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-pihole.xml", `<Container version="2">
+		<Name>pihole</Name>
+		<WebUI>http://[IP]:[PORT:80]/admin</WebUI>
+	</Container>`)
+
+	// 1. Cache-miss resolves macvlan driver via NetworkInspect -> uses container IP 10.0.20.99 and port 80.
+	resp := dockerDetailRequest(server, "pihole")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("pihole detail status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.WebUIURL != "http://10.0.20.99:80/admin" {
+		t.Fatalf("pihole WebUIURL = %q, want http://10.0.20.99:80/admin", detail.WebUIURL)
+	}
+	if netInspectCalls.Load() != 1 {
+		t.Fatalf("NetworkInspect calls = %d, want 1 on network cache miss", netInspectCalls.Load())
+	}
+
+	// 2. When dockerNetworksCache already contains vlan20, NetworkInspect is skipped.
+	server.dockerNetworksCache.Store(&dto.DockerNetworkList{
+		Networks: []dto.DockerNetworkInfo{{ID: "net-vlan20", Name: "vlan20", Driver: "macvlan"}},
+	})
+	resp = dockerDetailRequest(server, "pihole")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("pihole cached-net status = %d: %s", resp.Code, resp.Body.String())
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.WebUIURL != "http://10.0.20.99:80/admin" {
+		t.Fatalf("pihole cached-net WebUIURL = %q, want http://10.0.20.99:80/admin", detail.WebUIURL)
+	}
+	if netInspectCalls.Load() != 1 {
+		t.Fatalf("NetworkInspect calls = %d, want 1 (should reuse cached network driver)", netInspectCalls.Load())
 	}
 }

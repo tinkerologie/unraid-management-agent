@@ -155,4 +155,51 @@ func TestIndexAndFindWithPathRespectSecurityAndAmbiguity(t *testing.T) {
 	if got := usertemplate.Index(cancelled, dir, nil); len(got) != 0 {
 		t.Errorf("Index(cancelled) = %+v, want empty", got)
 	}
+
+	// Empty dir returns nil cleanly.
+	if got := usertemplate.Index(context.Background(), "", nil); got != nil {
+		t.Errorf("Index(empty) = %+v, want nil", got)
+	}
+
+	// Find returns template on exact match and false on miss or ambiguous duplicate.
+	if tpl, ok := usertemplate.Find(context.Background(), dir, "plex", nil); !ok || !tpl.Named("plex") {
+		t.Errorf("Find(plex) = (%+v, %v), want match", tpl, ok)
+	}
+	if _, ok := usertemplate.Find(context.Background(), dir, "does-not-exist", nil); ok {
+		t.Errorf("Find(does-not-exist) unexpectedly matched")
+	}
+	if _, ok := usertemplate.Find(context.Background(), dir, "sonarr", nil); ok {
+		t.Errorf("Find(sonarr) unexpectedly matched duplicate")
+	}
+}
+
+func TestDecodeAndSingleNameEdgeCases(t *testing.T) {
+	// SingleName returns false on missing, empty, multiple, or namespaced Name elements.
+	for name, raw := range map[string]string{
+		"no name":         `<Container></Container>`,
+		"empty name":      `<Container><Name></Name></Container>`,
+		"duplicate names": `<Container><Name>a</Name><Name>b</Name></Container>`,
+		"namespaced name": `<Container xmlns:x="urn:x"><x:Name>a</x:Name></Container>`,
+	} {
+		tpl, err := usertemplate.Decode(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("Decode(%s) unexpected error: %v", name, err)
+		}
+		if got, ok := tpl.SingleName(); ok || got != "" {
+			t.Errorf("SingleName(%s) = (%q, %v), want empty, false", name, got, ok)
+		}
+	}
+
+	// Decode rejects malformed XML, directives, namespaced roots, multiple roots, and stray text.
+	for name, raw := range map[string]string{
+		"syntax error":    `<Container><Name>x`,
+		"directive":       `<!DOCTYPE Container><Container><Name>x</Name></Container>`,
+		"namespaced root": `<x:Container xmlns:x="urn:x"><Name>x</Name></x:Container>`,
+		"multiple roots":  `<Container><Name>a</Name></Container><Container><Name>b</Name></Container>`,
+		"text outside":    `junk<Container><Name>a</Name></Container>`,
+	} {
+		if _, err := usertemplate.Decode(strings.NewReader(raw)); err == nil {
+			t.Errorf("Decode(%s) succeeded, want error", name)
+		}
+	}
 }

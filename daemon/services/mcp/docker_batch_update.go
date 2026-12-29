@@ -39,18 +39,18 @@ func (s *Server) registerDockerBatchUpdateTools() {
 		defer dockerCtrl.Close() //nolint:errcheck
 
 		result, err := dockerCtrl.UpdateContainers(ctx, args.Containers, args.Force)
-		if err != nil {
-			msg := controllers.PublicUpdateErrorMessage(err, err.Error())
-			return textResult(fmt.Sprintf("Failed to update containers: %s", msg)), nil, nil
-		}
-
-		if result != nil && (result.Succeeded > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool {
+		if result != nil && (result.Succeeded > 0 || result.Failed > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool {
 			return r.Pulled || r.Recreated || r.Updated
 		})) {
 			if apiServer, ok := s.cacheProvider.(*api.Server); ok {
 				apiServer.TriggerDockerRefresh()
 				apiServer.TriggerDockerUpdatesRefresh()
 			}
+		}
+
+		if err != nil {
+			msg := controllers.PublicUpdateErrorMessage(err, err.Error())
+			return textResult(fmt.Sprintf("Failed to update containers: %s", msg)), nil, nil
 		}
 
 		return jsonResult(result)

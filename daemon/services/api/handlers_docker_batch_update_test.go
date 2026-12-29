@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,6 +18,13 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
+
+type customErrContext struct {
+	context.Context
+	err error
+}
+
+func (c customErrContext) Err() error { return c.err }
 
 func newBatchUpdateFakeDockerEngine(t *testing.T, pullDelay time.Duration) *httptest.Server {
 	t.Helper()
@@ -389,6 +397,156 @@ func TestHandleDockerBatchUpdate_CanceledContextAndNilBody(t *testing.T) {
 		s.router.ServeHTTP(rr, req)
 		if rr.Code != http.StatusRequestTimeout {
 			t.Fatalf("canceled request status = %d, want 408 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("deadline exceeded context returns 504 cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(`{"containers":["app1","app2"]}`)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		s.router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusGatewayTimeout {
+			t.Fatalf("deadline exceeded status = %d, want 504 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("non-context controller error maps to HTTP status cleanly", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(`{"containers":["app1"]}`)).
+			WithContext(customErrContext{Context: context.Background(), err: errors.New("unexpected controller error")})
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		s.router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusInternalServerError {
+			t.Fatalf("unexpected error status = %d, want 500 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+}
+
+func TestHandleDockerBatchUpdate_CanceledAfterPartialWorkTriggersRefresh(t *testing.T) {
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/app1/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0001","Name":"/app1","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/containers/app2/json":
+			// Cancel client request after container 1 has already been recreated.
+			cancelReq()
+			w.WriteHeader(http.StatusRequestTimeout)
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb9999"}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dockerSrv.Close()
+	t.Setenv("DOCKER_HOST", dockerSrv.URL)
+
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	s := NewServer(ctx)
+	defer s.Stop()
+
+	var mu sync.Mutex
+	var dockerRefreshes []string
+	s.dynamic = &pr2FakeDynamic{onRefresh: func(name string) {
+		mu.Lock()
+		dockerRefreshes = append(dockerRefreshes, name)
+		mu.Unlock()
+	}}
+
+	var updateRefreshCalls atomic.Int32
+	s.dockerUpdatesRefreshFn = func(context.Context) (*dto.ContainerUpdatesResult, error) {
+		updateRefreshCalls.Add(1)
+		return &dto.ContainerUpdatesResult{TotalCount: 2, Timestamp: time.Now()}, nil
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(`{"containers":["app1","app2"],"force":true}`)).WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	s.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusRequestTimeout {
+		t.Fatalf("status = %d, want 408 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	mu.Lock()
+	gotDockerRefreshes := slices.Clone(dockerRefreshes)
+	mu.Unlock()
+	if !slices.Equal(gotDockerRefreshes, []string{"docker", "docker_networks"}) {
+		t.Fatalf("partial cancel must still trigger docker refreshes, got %v", gotDockerRefreshes)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && updateRefreshCalls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if calls := updateRefreshCalls.Load(); calls != 1 {
+		t.Fatalf("dockerUpdatesRefreshCalls = %d, want 1 after partial cancel", calls)
+	}
+}
+
+func TestDecodeStrictJSON_MaxBytesBoundaryAndTrailingData(t *testing.T) {
+	t.Run("valid JSON padded with spaces to 1 MiB plus trailing JSON is rejected with 413", func(t *testing.T) {
+		prefix := `{"containers":["app1"]}`
+		padLen := int(maxStrictJSONBodyBytes) - len(prefix)
+		body := prefix + strings.Repeat(" ", padLen) + `{"trailing":true}`
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		var dst dto.ContainerBatchUpdateRequest
+		if ok := decodeStrictJSON(rr, req, &dst); ok {
+			t.Fatal("decodeStrictJSON unexpectedly accepted payload with trailing JSON past 1 MiB boundary")
+		}
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("oversized single JSON object exceeding 1 MiB is rejected with 413", func(t *testing.T) {
+		body := `{"containers":["` + strings.Repeat("a", int(maxStrictJSONBodyBytes)+32) + `"]}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		var dst dto.ContainerBatchUpdateRequest
+		if ok := decodeStrictJSON(rr, req, &dst); ok {
+			t.Fatal("decodeStrictJSON unexpectedly accepted oversized JSON object")
+		}
+		if rr.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("valid JSON padded to exact 1 MiB limit without trailing data succeeds", func(t *testing.T) {
+		prefix := `{"containers":["app1"]}`
+		padLen := int(maxStrictJSONBodyBytes) - len(prefix)
+		body := prefix + strings.Repeat(" ", padLen)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(body))
+		rr := httptest.NewRecorder()
+		var dst dto.ContainerBatchUpdateRequest
+		if ok := decodeStrictJSON(rr, req, &dst); !ok {
+			t.Fatalf("decodeStrictJSON rejected exact 1 MiB body: status=%d body=%s", rr.Code, rr.Body.String())
+		}
+		if !slices.Equal(dst.Containers, []string{"app1"}) {
+			t.Fatalf("decoded containers = %v, want [app1]", dst.Containers)
 		}
 	})
 }

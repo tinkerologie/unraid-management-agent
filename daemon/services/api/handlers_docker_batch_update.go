@@ -53,6 +53,13 @@ func (s *Server) handleDockerBatchUpdate(w http.ResponseWriter, r *http.Request)
 	defer controller.Close() //nolint:errcheck
 
 	result, err := controller.UpdateContainers(r.Context(), req.Containers, req.Force)
+	if result != nil && (result.Succeeded > 0 || result.Failed > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool {
+		return r.Pulled || r.Recreated || r.Updated
+	})) {
+		s.TriggerDockerRefresh()
+		s.TriggerDockerUpdatesRefresh()
+	}
+
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			logger.Info("API: POST /docker/update canceled by client")
@@ -81,13 +88,6 @@ func (s *Server) handleDockerBatchUpdate(w http.ResponseWriter, r *http.Request)
 			Timestamp: time.Now(),
 		})
 		return
-	}
-
-	if result != nil && (result.Succeeded > 0 || slices.ContainsFunc(result.Results, func(r dto.ContainerUpdateResult) bool {
-		return r.Pulled || r.Recreated || r.Updated
-	})) {
-		s.TriggerDockerRefresh()
-		s.TriggerDockerUpdatesRefresh()
 	}
 
 	respondJSON(w, http.StatusOK, result)

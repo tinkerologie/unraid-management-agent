@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestValidateBatchUpdateContainerRefs(t *testing.T) {
@@ -80,16 +81,16 @@ func TestValidateBatchUpdateContainerRefs(t *testing.T) {
 		}
 	})
 
-	t.Run("deduplicates repeated refs while preserving order including hex ID case", func(t *testing.T) {
+	t.Run("deduplicates exact repeated refs while preserving casing and order", func(t *testing.T) {
 		fullUpper := strings.Repeat("ABCDEF01", 8)
 		fullLower := strings.ToLower(fullUpper)
 		got, err := ValidateBatchUpdateContainerRefs([]string{
-			"sonarr", "plex", "sonarr", "ABC123DEF456", "radarr", "plex", "abc123def456", fullUpper, fullLower, // pragma: allowlist secret
+			"sonarr", "plex", "sonarr", "ABC123DEF456", "radarr", "plex", "abc123def456", "ABC123DEF456", fullUpper, fullLower, fullUpper, // pragma: allowlist secret
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"sonarr", "plex", "abc123def456", "radarr", fullLower} // pragma: allowlist secret
+		want := []string{"sonarr", "plex", "ABC123DEF456", "radarr", "abc123def456", fullUpper, fullLower} // pragma: allowlist secret
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
@@ -310,6 +311,7 @@ func TestUpdateContainersDeduplicatesIDAndNameAliases(t *testing.T) {
 		{name: "short ID then name", refs: []string{plexShortID, "plex"}},
 		{name: "name then short ID", refs: []string{"plex", plexShortID}},
 		{name: "uppercase short ID then name", refs: []string{strings.ToUpper(plexShortID), "plex"}},
+		{name: "case-variant short IDs", refs: []string{strings.ToUpper(plexShortID), plexShortID}},
 		{name: "name then full ID", refs: []string{"plex", plexFullID}},
 		{name: "full ID then short ID then name", refs: []string{plexFullID, plexShortID, "plex"}},
 	} {
@@ -330,7 +332,7 @@ func TestUpdateContainersDeduplicatesIDAndNameAliases(t *testing.T) {
 						id = "999999abcdef999999abcdef999999abcdef999999abcdef999999abcdef9999" // pragma: allowlist secret
 					}
 					_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/plex","Image":"sha256:same","Config":{"Image":"plex:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, id)
-				case path == "/containers/"+plexShortID+"/json" || path == "/containers/"+plexFullID+"/json":
+				case strings.EqualFold(path, "/containers/"+plexShortID+"/json") || strings.EqualFold(path, "/containers/"+plexFullID+"/json"):
 					if recreated.Load() {
 						w.WriteHeader(http.StatusNotFound)
 						_, _ = fmt.Fprint(w, `{"message":"No such container"}`)
@@ -425,5 +427,208 @@ func TestUpdateContainersCancelsMidBatch(t *testing.T) {
 	mu.Unlock()
 	if !slices.Equal(gotInspected, []string{"app1"}) {
 		t.Fatalf("inspected containers = %v, want only [app1]", gotInspected)
+	}
+}
+
+func TestUpdateContainersInspectTimeoutContinuesToNext(t *testing.T) {
+	origTimeout := batchUpdateInspectTimeout
+	batchUpdateInspectTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { batchUpdateInspectTimeout = origTimeout })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/stalled/json":
+			// Block until the bounded pre-update inspect context expires.
+			<-r.Context().Done()
+		case path == "/containers/app2/json":
+			_, _ = fmt.Fprint(w, `{"Id":"2222222222220002","Name":"/app2","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"3333333333330003"}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	defer dc.Close() //nolint:errcheck
+
+	start := time.Now()
+	res, err := dc.UpdateContainers(context.Background(), []string{"stalled", "app2"}, true)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("UpdateContainers() unexpected error = %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("UpdateContainers() took %v, expected bounded inspect timeout", elapsed)
+	}
+	if res.Failed != 1 || res.Succeeded != 1 || len(res.Results) != 2 {
+		t.Fatalf("counts = (succeeded=%d, failed=%d, skipped=%d, len=%d), want (1, 1, 0, 2); results=%+v",
+			res.Succeeded, res.Failed, res.Skipped, len(res.Results), res.Results)
+	}
+	if res.Results[0].ContainerName != "stalled" || res.Results[0].Decision != "failed" {
+		t.Fatalf("unexpected stalled result: %+v", res.Results[0])
+	}
+	if res.Results[1].ContainerName != "app2" || !res.Results[1].Recreated {
+		t.Fatalf("expected app2 to be recreated after stalled timeout, got: %+v", res.Results[1])
+	}
+}
+
+func TestUpdateContainersPreservesCaseSensitiveHexNamedContainer(t *testing.T) {
+	var seenRefs []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
+			ref := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
+			mu.Lock()
+			seenRefs = append(seenRefs, ref)
+			mu.Unlock()
+			switch ref {
+			case "app1":
+				// app1 has lowercase short ID "abcdef123456" // pragma: allowlist secret
+				_, _ = fmt.Fprint(w, `{"Id":"abcdef1234560000000000000000000000000000000000000000000000000001","Name":"/app1","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`) // pragma: allowlist secret
+			case "ABCDEF123456": // pragma: allowlist secret
+				// Distinct container literally named "ABCDEF123456" — case-sensitive! // pragma: allowlist secret
+				_, _ = fmt.Fprint(w, `{"Id":"9999998888880000000000000000000000000000000000000000000000000002","Name":"/ABCDEF123456","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`) // pragma: allowlist secret
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = fmt.Fprintf(w, `{"message":"No such container: %s"}`, ref)
+			}
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"7777777777770000000000000000000000000000000000000000000000000009"}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	defer dc.Close() //nolint:errcheck
+
+	res, err := dc.UpdateContainers(context.Background(), []string{"app1", "ABCDEF123456"}, true) // pragma: allowlist secret
+	if err != nil {
+		t.Fatalf("UpdateContainers() error = %v", err)
+	}
+	if res.Succeeded != 2 || res.Failed != 0 || len(res.Results) != 2 {
+		t.Fatalf("counts = (succeeded=%d, failed=%d, len=%d), want (2, 0, 2); results=%+v",
+			res.Succeeded, res.Failed, len(res.Results), res.Results)
+	}
+	mu.Lock()
+	gotRefs := slices.Clone(seenRefs)
+	mu.Unlock()
+	if !slices.Contains(gotRefs, "ABCDEF123456") { // pragma: allowlist secret
+		t.Fatalf("expected verbatim 'ABCDEF123456' to be sent to Docker, saw %v", gotRefs) // pragma: allowlist secret
+	}
+	if slices.Contains(gotRefs, "abcdef123456") { // pragma: allowlist secret
+		t.Fatalf("must not lowercase 'ABCDEF123456' to 'abcdef123456', saw %v", gotRefs) // pragma: allowlist secret
+	}
+}
+
+func TestUpdateContainersReturnsPartialResultOnCancelAfterFirstContainer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/app1/json":
+			_, _ = fmt.Fprint(w, `{"Id":"1111111111110001","Name":"/app1","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/containers/app2/json":
+			// Cancel context when the second container starts inspecting.
+			cancel()
+			w.WriteHeader(http.StatusRequestTimeout)
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"2222222222220002"}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	defer dc.Close() //nolint:errcheck
+
+	res, err := dc.UpdateContainers(ctx, []string{"app1", "app2", "app3"}, true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("UpdateContainers() err = %v, want context.Canceled", err)
+	}
+	if res == nil || res.Succeeded != 1 || len(res.Results) != 1 || res.Results[0].ContainerName != "app1" {
+		t.Fatalf("expected partial result with app1 succeeded, got %+v", res)
+	}
+}
+
+func TestUpdateContainersEdgeCases(t *testing.T) {
+	dc := NewDockerController()
+	defer dc.Close() //nolint:errcheck
+
+	// Invalid refs rejected before touching Docker.
+	if _, err := dc.UpdateContainers(context.Background(), nil, false); err == nil {
+		t.Fatal("expected validation error for nil refs")
+	}
+
+	// Missing hex ID records ContainerID on failure, and nil context defaults cleanly.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		if path == "/_ping" {
+			w.Header().Set("API-Version", "1.56")
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = fmt.Fprint(w, `{"message":"No such container"}`)
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	//nolint:staticcheck // intentionally testing nil context handling
+	res, err := dc.UpdateContainers(nil, []string{"deadbeef1234"}, false) // pragma: allowlist secret
+	if err != nil {
+		t.Fatalf("UpdateContainers(nil ctx) error = %v", err)
+	}
+	if res.Failed != 1 || len(res.Results) != 1 || res.Results[0].ContainerID != "deadbeef1234" { // pragma: allowlist secret
+		t.Fatalf("unexpected failed hex ID result: %+v", res)
 	}
 }

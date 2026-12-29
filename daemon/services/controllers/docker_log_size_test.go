@@ -213,3 +213,46 @@ func TestIsLocalDockerDaemon(t *testing.T) {
 		}
 	}
 }
+
+func TestContainerLogSizeBytesEdgeCases(t *testing.T) {
+	// Root path, empty, null byte, and relative paths all return nil.
+	for _, bad := range []string{"", "/", "/tmp/bad\x00.log", "relative.log"} {
+		if got := containerLogSizeBytes(bad); got != nil {
+			t.Errorf("containerLogSizeBytes(%q) = %d, want nil", bad, *got)
+		}
+	}
+
+	// Zero-byte rotated sibling is skipped cleanly while primary size is preserved.
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "cid-json.log")
+	if err := os.WriteFile(primary, make([]byte, 64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".1", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := containerLogSizeBytes(primary)
+	if got == nil || *got != 64 {
+		t.Fatalf("containerLogSizeBytes with empty sibling = %v, want 64", got)
+	}
+
+	// Execute-only parent dir allows Lstat on primary while ReadDir fails -> returns primary size.
+	unreadableDir := filepath.Join(dir, "exec-only")
+	if err := os.Mkdir(unreadableDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	primaryOnly := filepath.Join(unreadableDir, "app-json.log")
+	if err := os.WriteFile(primaryOnly, make([]byte, 128), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadableDir, 0o100); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableDir, 0o700) })
+
+	// When running as non-root, ReadDir returns EACCES and containerLogSizeBytes still returns 128.
+	gotPrimary := containerLogSizeBytes(primaryOnly)
+	if gotPrimary == nil || *gotPrimary != 128 {
+		t.Fatalf("containerLogSizeBytes in exec-only dir = %v, want 128", gotPrimary)
+	}
+}

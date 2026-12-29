@@ -51,7 +51,7 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 		}
 	}
 	if needTemplateEnrich {
-		collectors.EnrichContainerFromTemplateEntry(&info, inspected.Config.Labels, tplEntry, hasTemplate, dockerDetailLANIPFn)
+		collectors.EnrichContainerFromTemplateEntryWithNetworks(&info, inspected.Config.Labels, tplEntry, hasTemplate, dockerDetailLANIPFn, live.networkDrivers, live.local)
 	}
 
 	health := controllers.ExtractContainerHealth(inspected.State)
@@ -82,10 +82,11 @@ func (s *Server) dockerUserTemplatesDir() string {
 // liveContainer is a live Docker container with its collected or freshly
 // derived info.
 type liveContainer struct {
-	info        dto.ContainerInfo
-	inspected   container.InspectResponse
-	local       bool // the Engine runs on this host
-	fromInspect bool // true when info was built from live inspect rather than collector cache
+	info           dto.ContainerInfo
+	inspected      container.InspectResponse
+	local          bool              // the Engine runs on this host
+	fromInspect    bool              // true when info was built from live inspect rather than collector cache
+	networkDrivers map[string]string // network name/ID -> driver for direct LAN WebUI resolution
 }
 
 // liveDockerContainer inspects ref, which Docker resolves as a name, ID or
@@ -128,5 +129,71 @@ func (s *Server) liveDockerContainer(ctx context.Context, ref string) (*liveCont
 		}
 		live.fromInspect = true
 	}
+	if live.local && (live.fromInspect || live.info.ManagedBy == "") {
+		live.networkDrivers = s.resolveDockerNetworkDrivers(ctx, engine, live.info)
+	}
 	return live, nil
+}
+
+// resolveDockerNetworkDrivers resolves Docker network drivers for info's active
+// networks, checking the cached Docker network list first and falling back to
+// live NetworkInspect on cache-miss.
+func (s *Server) resolveDockerNetworkDrivers(ctx context.Context, engine *client.Client, info dto.ContainerInfo) map[string]string {
+	drivers := make(map[string]string)
+	if cached := s.GetDockerNetworksCache(); cached != nil {
+		for _, netInfo := range cached.Networks {
+			if netInfo.Driver == "" {
+				continue
+			}
+			if netInfo.Name != "" {
+				drivers[netInfo.Name] = netInfo.Driver
+			}
+			if netInfo.ID != "" {
+				drivers[netInfo.ID] = netInfo.Driver
+			}
+		}
+	}
+
+	targets := make([]string, 0, len(info.Networks)+1)
+	addTarget := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || ref == "bridge" || ref == "default" || ref == "host" || ref == "none" {
+			return
+		}
+		if _, ok := drivers[ref]; ok {
+			return
+		}
+		targets = append(targets, ref)
+	}
+	if info.NetworkMode != "" {
+		addTarget(info.NetworkMode)
+	}
+	for _, att := range info.Networks {
+		if att.Network != "" {
+			addTarget(att.Network)
+		} else if att.NetworkID != "" {
+			addTarget(att.NetworkID)
+		}
+	}
+
+	for _, ref := range targets {
+		if _, ok := drivers[ref]; ok {
+			continue
+		}
+		res, err := engine.NetworkInspect(ctx, ref, client.NetworkInspectOptions{})
+		if err != nil || res.Network.Driver == "" {
+			continue
+		}
+		drivers[ref] = res.Network.Driver
+		if res.Network.Name != "" {
+			drivers[res.Network.Name] = res.Network.Driver
+		}
+		if res.Network.ID != "" {
+			drivers[res.Network.ID] = res.Network.Driver
+		}
+	}
+	if len(drivers) == 0 {
+		return nil
+	}
+	return drivers
 }

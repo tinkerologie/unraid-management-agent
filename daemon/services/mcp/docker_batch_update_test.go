@@ -350,3 +350,73 @@ func TestDocker7xParityMCPToolsRegistered(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPUpdateContainers_CanceledAfterPartialWorkTriggersRefresh(t *testing.T) {
+	callCtx, cancelCall := context.WithCancel(context.Background())
+	defer cancelCall()
+
+	var listCalls atomic.Int32
+	dockerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case path == "/containers/json":
+			listCalls.Add(1)
+			_, _ = fmt.Fprint(w, `[]`)
+		case path == "/containers/app1/json":
+			_, _ = fmt.Fprint(w, `{"Id":"aaaaaaaaaaaa0001","Name":"/app1","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`)
+		case path == "/containers/app2/json":
+			// Cancel context once container 1 has updated and container 2 begins.
+			cancelCall()
+			<-r.Context().Done()
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+			_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+		case path == "/containers/create":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprint(w, `{"Id":"bbbbbbbbbbbb9999"}`)
+		case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(dockerSrv.Close)
+	t.Setenv("DOCKER_HOST", dockerSrv.URL)
+
+	ctx := &domain.Context{Version: "test", Hub: domain.NewEventBus(16)}
+	apiSrv := api.NewServer(ctx)
+	t.Cleanup(apiSrv.Stop)
+
+	server := NewServer(ctx, apiSrv)
+	if err := server.Initialize(); err != nil {
+		t.Fatalf("failed to initialize MCP server: %v", err)
+	}
+	cs, cleanup := connectClientToServer(t, server)
+	t.Cleanup(cleanup)
+
+	// Invoke update_containers with a context canceled during container 2.
+	_, _ = cs.CallTool(callCtx, &mcp.CallToolParams{
+		Name: "update_containers",
+		Arguments: map[string]any{
+			"containers": []string{"app1", "app2"},
+			"force":      true,
+			"confirm":    true,
+		},
+	})
+
+	// Even though the call was canceled mid-batch after app1 succeeded,
+	// the coalesced background Docker updates refresh must still trigger.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && listCalls.Load() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("background update refresh list calls after partial cancel = %d, want 1", got)
+	}
+}
