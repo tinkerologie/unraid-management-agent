@@ -204,3 +204,154 @@ func writeSymlinkedTemplate(t *testing.T, root, name, content string) {
 		t.Fatal(err)
 	}
 }
+
+func TestDockerDetailPopulatesTemplateMetadataAndManagementOrigin(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-heimdall.xml", `<Container version="2">
+		<Name>heimdall</Name>
+		<WebUI>http://[IP]:[PORT:80]/</WebUI>
+		<Support>https://forums.unraid.net/topic/heimdall/</Support>
+		<Project>https://heimdall.site/</Project>
+		<Registry>https://ghcr.io/linuxserver/heimdall</Registry>
+		<Shell>bash</Shell>
+	</Container>`)
+
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"heimdall": `{
+			"Id":"2222222222221111111111111111111111111111111111111111111111111111",
+			"Name":"/heimdall",
+			"State":{"Status":"running","Running":true},
+			"Config":{"Image":"lscr.io/linuxserver/heimdall","Labels":{"net.unraid.docker.managed":"dockerman"}},
+			"HostConfig":{"NetworkMode":"bridge","PortBindings":{"80/tcp":[{"HostPort":"18081"}]}},
+			"NetworkSettings":{"Ports":{"80/tcp":[{"HostPort":"18081"}]}}
+		}`,
+		"composeweb": `{
+			"Id":"3333333333331111111111111111111111111111111111111111111111111111",
+			"Name":"/composeweb",
+			"State":{"Status":"running","Running":true},
+			"Config":{"Image":"nginx:latest","Labels":{"com.docker.compose.project":"webstack","com.docker.compose.service":"web"}}
+		}`,
+		"orphan": `{
+			"Id":"4444444444441111111111111111111111111111111111111111111111111111",
+			"Name":"/orphan",
+			"State":{"Status":"exited"},
+			"Config":{"Image":"alpine:latest"}
+		}`,
+	})
+
+	// DockerMan container
+	resp := dockerDetailRequest(server, "heimdall")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("heimdall status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(server.communityAppsService.UserTemplatesDir(), "my-heimdall.xml")
+	if detail.ManagedBy != dto.ContainerManagedByDockerMan || detail.IsOrphaned ||
+		detail.TemplatePath != wantPath ||
+		detail.WebUIURL != "http://192.168.1.50:18081/" ||
+		detail.SupportURL != "https://forums.unraid.net/topic/heimdall/" ||
+		detail.ProjectURL != "https://heimdall.site/" ||
+		detail.RegistryURL != "https://ghcr.io/linuxserver/heimdall" ||
+		detail.Shell != "bash" {
+		t.Fatalf("unexpected heimdall detail: %+v", detail.ContainerInfo)
+	}
+
+	// Compose container without template
+	resp = dockerDetailRequest(server, "composeweb")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("composeweb status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var composeDetail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &composeDetail); err != nil {
+		t.Fatal(err)
+	}
+	if composeDetail.ManagedBy != dto.ContainerManagedByCompose || composeDetail.IsOrphaned {
+		t.Fatalf("composeweb origin = (%q, orphaned=%v), want (compose, false)", composeDetail.ManagedBy, composeDetail.IsOrphaned)
+	}
+	if !strings.Contains(resp.Body.String(), `"is_orphaned":false`) {
+		t.Errorf("composeweb JSON missing explicit is_orphaned:false: %s", resp.Body.String())
+	}
+
+	// Truly unmanaged container
+	resp = dockerDetailRequest(server, "orphan")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("orphan status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var orphanDetail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &orphanDetail); err != nil {
+		t.Fatal(err)
+	}
+	if orphanDetail.ManagedBy != dto.ContainerManagedByOther || !orphanDetail.IsOrphaned {
+		t.Fatalf("orphan origin = (%q, orphaned=%v), want (other, true)", orphanDetail.ManagedBy, orphanDetail.IsOrphaned)
+	}
+}
+
+func TestDockerSizeEndpointReportsLogBytes(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "abc-json.log")
+	if err := os.WriteFile(primary, make([]byte, 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".1", make([]byte, 150), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(dir, "empty-json.log")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	withLogs, _ := json.Marshal(map[string]any{
+		"Id": "abcdef1234567890", "Name": "/plex", "Image": "sha256:img",
+		"LogPath": primary, "SizeRw": 100, "SizeRootFs": 5000,
+	})
+	withEmpty, _ := json.Marshal(map[string]any{
+		"Id": "123456abcdef7890", "Name": "/empty", "Image": "sha256:img",
+		"LogPath": empty, "SizeRw": 10, "SizeRootFs": 500,
+	})
+	withoutLogs, _ := json.Marshal(map[string]any{
+		"Id": "999999abcdef7890", "Name": "/nolog", "Image": "sha256:img",
+		"LogPath": "", "SizeRw": 10, "SizeRootFs": 500,
+	})
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"plex":  string(withLogs),
+		"empty": string(withEmpty),
+		"nolog": string(withoutLogs),
+	})
+
+	server, _ := setupTestServer()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex/size", nil)
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /docker/plex/size status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var plexSize dto.ContainerSizeInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &plexSize); err != nil {
+		t.Fatal(err)
+	}
+	if plexSize.SizeLog == nil || *plexSize.SizeLog != 450 {
+		t.Fatalf("plex size_log_bytes = %v, want 450 (body: %s)", plexSize.SizeLog, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/docker/empty/size", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"size_log_bytes":0`) {
+		t.Fatalf("empty log size response = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/docker/nolog/size", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "size_log_bytes") {
+		t.Fatalf("missing log size response unexpectedly included size_log_bytes: %d %s", rec.Code, rec.Body.String())
+	}
+}

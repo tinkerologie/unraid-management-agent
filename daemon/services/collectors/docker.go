@@ -39,28 +39,34 @@ type netSnapshot struct {
 // DockerCollector collects Docker container information using the Docker SDK.
 // This is significantly faster than CLI commands as it avoids process spawning.
 type DockerCollector struct {
-	appCtx       *domain.Context
-	dockerClient *client.Client
-	initialized  bool
-	mu           sync.Mutex             // protects prevCPU, prevNet and memoryCaps
-	prevCPU      map[string]cpuSnapshot // keyed by full container ID
-	prevNet      map[string]netSnapshot // keyed by full container ID
-	memoryCaps   map[string]dockerMemoryCap
-	icons        *resourceicon.Resolver
-	tailscale    *tailscaleProber
+	appCtx        *domain.Context
+	dockerClient  *client.Client
+	initialized   bool
+	mu            sync.Mutex             // protects prevCPU, prevNet and memoryCaps
+	prevCPU       map[string]cpuSnapshot // keyed by full container ID
+	prevNet       map[string]netSnapshot // keyed by full container ID
+	memoryCaps    map[string]dockerMemoryCap
+	icons         *resourceicon.Resolver
+	tailscale     *tailscaleProber
+	templatesDir  string
+	lanIPFn       func() string
+	templateCache *dockerTemplateCache
 }
 
 // NewDockerCollector creates a new Docker SDK-based collector that resolves
 // container icons with icons; a nil resolver reports none.
 func NewDockerCollector(ctx *domain.Context, icons *resourceicon.Resolver) *DockerCollector {
 	return &DockerCollector{
-		appCtx:      ctx,
-		initialized: false,
-		prevCPU:     make(map[string]cpuSnapshot),
-		prevNet:     make(map[string]netSnapshot),
-		memoryCaps:  make(map[string]dockerMemoryCap),
-		icons:       icons,
-		tailscale:   newTailscaleProber(),
+		appCtx:        ctx,
+		initialized:   false,
+		prevCPU:       make(map[string]cpuSnapshot),
+		prevNet:       make(map[string]netSnapshot),
+		memoryCaps:    make(map[string]dockerMemoryCap),
+		icons:         icons,
+		tailscale:     newTailscaleProber(),
+		templatesDir:  constants.DockerUserTemplatesDir,
+		lanIPFn:       GetPrimaryLANIP,
+		templateCache: newDockerTemplateCache(),
 	}
 }
 
@@ -236,6 +242,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 	// Prune stale CPU snapshots for containers that no longer exist
 	c.pruneStaleSnapshots(runningContainers)
 	c.publishConfiguredMemoryCaps(containerMap)
+	c.enrichDockerTemplates(ctx, containers, apiContainers)
 
 	// Source healthy (zero containers is normal, not degraded). Attach the
 	// inline status flag only when not healthy.

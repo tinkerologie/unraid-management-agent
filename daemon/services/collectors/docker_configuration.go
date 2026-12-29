@@ -44,6 +44,13 @@ func DockerContainerInfoFromInspect(inspected container.InspectResponse) dto.Con
 			}
 		}
 	}
+	if info.ComposeProject != "" {
+		info.ManagedBy = dto.ContainerManagedByCompose
+		info.IsOrphaned = false
+	} else {
+		info.ManagedBy = dto.ContainerManagedByOther
+		info.IsOrphaned = true
+	}
 	return info
 }
 
