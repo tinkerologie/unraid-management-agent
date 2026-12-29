@@ -405,14 +405,14 @@ func isStrictSubpath(parent, child string) bool {
 	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (c *FlashBackupController) measureIncludedBootBytes(ctx context.Context, root *os.Root) (uint64, error) {
-	var total uint64
-	err := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
+func walkIncludedBootFiles(ctx context.Context, root *os.Root, visit func(relSlash string) error) error {
+	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
+				logger.Warning("FlashBackup: skipping vanished boot entry %q: %v", rel, err)
 				return nil
 			}
 			return fmt.Errorf("walk boot entry %q: %w", rel, err)
@@ -421,6 +421,7 @@ func (c *FlashBackupController) measureIncludedBootBytes(ctx context.Context, ro
 			return nil
 		}
 
+		// Normalize to forward slashes (fs.WalkDir already uses forward slashes).
 		relSlash := path.Clean(rel)
 		if isExcludedBootTopLevel(relSlash, d.IsDir()) {
 			if d.IsDir() {
@@ -429,11 +430,20 @@ func (c *FlashBackupController) measureIncludedBootBytes(ctx context.Context, ro
 			return nil
 		}
 
+		// Skip symlinks (even symlinks to directories), directories, and
+		// non-regular special files (FIFOs, sockets, device nodes).
 		entryType := d.Type()
 		if entryType&fs.ModeSymlink != 0 || d.IsDir() || !entryType.IsRegular() {
 			return nil
 		}
 
+		return visit(relSlash)
+	})
+}
+
+func (c *FlashBackupController) measureIncludedBootBytes(ctx context.Context, root *os.Root) (uint64, error) {
+	var total uint64
+	err := walkIncludedBootFiles(ctx, root, func(relSlash string) error {
 		linfo, err := root.Lstat(relSlash)
 		if err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
@@ -525,7 +535,7 @@ func (cw *countingWriter) Write(p []byte) (int, error) {
 func (c *FlashBackupController) openAndPreflightBoot() (*os.Root, error) {
 	info, err := os.Stat(c.bootDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: boot directory %q is not accessible: %v", ErrUnavailable, c.bootDir, err)
+		return nil, fmt.Errorf("%w: boot directory %q is not accessible: %w", ErrUnavailable, c.bootDir, err)
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%w: boot path %q is not a directory", ErrUnavailable, c.bootDir)
@@ -533,19 +543,19 @@ func (c *FlashBackupController) openAndPreflightBoot() (*os.Root, error) {
 
 	root, err := os.OpenRoot(c.bootDir)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to open boot directory %q: %v", ErrUnavailable, c.bootDir, err)
+		return nil, fmt.Errorf("%w: failed to open boot directory %q: %w", ErrUnavailable, c.bootDir, err)
 	}
 
 	dir, err := root.Open(".")
 	if err != nil {
 		_ = root.Close()
-		return nil, fmt.Errorf("%w: boot directory %q is not readable: %v", ErrUnavailable, c.bootDir, err)
+		return nil, fmt.Errorf("%w: boot directory %q is not readable: %w", ErrUnavailable, c.bootDir, err)
 	}
 	_, readErr := dir.ReadDir(1)
 	_ = dir.Close()
 	if readErr != nil && !errors.Is(readErr, io.EOF) {
 		_ = root.Close()
-		return nil, fmt.Errorf("%w: failed to read boot directory %q: %v", ErrUnavailable, c.bootDir, readErr)
+		return nil, fmt.Errorf("%w: failed to read boot directory %q: %w", ErrUnavailable, c.bootDir, readErr)
 	}
 
 	return root, nil
@@ -559,8 +569,18 @@ func (c *FlashBackupController) writeZipFromRoot(ctx context.Context, root *os.R
 	if level == 0 {
 		method = zip.Store
 	} else {
+		var fw *flate.Writer
 		zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-			return flate.NewWriter(out, level)
+			if fw == nil {
+				var err error
+				fw, err = flate.NewWriter(out, level)
+				if err != nil {
+					return nil, err
+				}
+				return fw, nil
+			}
+			fw.Reset(out)
+			return fw, nil
 		})
 	}
 
@@ -572,54 +592,15 @@ func (c *FlashBackupController) writeZipFromRoot(ctx context.Context, root *os.R
 	defer flashBackupBufPool.Put(bufPtr)
 	copyBuf := *bufPtr
 
-	walkErr := fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				logger.Warning("FlashBackup: skipping vanished boot entry %q: %v", rel, err)
-				return nil
-			}
-			return fmt.Errorf("walk boot entry %q: %w", rel, err)
-		}
-		if rel == "." {
-			return nil
-		}
-
-		// Normalize to forward slashes (fs.WalkDir already uses forward slashes).
-		relSlash := path.Clean(rel)
-		if isExcludedBootTopLevel(relSlash, d.IsDir()) {
-			if d.IsDir() {
-				return fs.SkipDir
-			}
-			return nil
-		}
-
-		// Skip symlinks (even symlinks to directories) without following them.
-		entryType := d.Type()
-		if entryType&fs.ModeSymlink != 0 {
-			return nil
-		}
-
-		if d.IsDir() {
-			return nil
-		}
-
-		// Skip all non-regular special files (FIFOs, sockets, device nodes).
-		if !entryType.IsRegular() {
-			return nil
-		}
-
+	walkErr := walkIncludedBootFiles(ctx, root, func(relSlash string) error {
 		return addRegularFileToZip(ctx, root, zw, relSlash, method, copyBuf)
 	})
 
-	closeErr := zw.Close()
 	if walkErr != nil {
 		return walkErr
 	}
-	if closeErr != nil {
-		return fmt.Errorf("finalize flash backup archive: %w", closeErr)
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("finalize flash backup archive: %w", err)
 	}
 	return nil
 }

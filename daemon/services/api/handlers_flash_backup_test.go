@@ -465,13 +465,14 @@ func TestFlashBackupWriteDeadlineAndGETCancellation(t *testing.T) {
 			t.Fatalf("400 GET: code=%d deadlineCalls=%d, want 400 and 0", rec400.Code, rec400.writeDeadlineCalls)
 		}
 
-		// 2. Valid GET (default level 6): deadline cleared via ResponseController through middleware.
+		// 2. Valid GET (default level 6): sets a finite rolling write deadline (never zero).
+		beforeGet := time.Now()
 		recGetOK := &deadlineTrackingRecorder{ResponseRecorder: httptest.NewRecorder()}
 		reqGetOK := httptest.NewRequest(http.MethodGet, "/api/v1/system/flash/backup", nil)
 		reqGetOK.Header.Set("Authorization", "Bearer "+apiTestFlashBackupToken)
 		srv.router.ServeHTTP(recGetOK, reqGetOK)
-		if recGetOK.Code != http.StatusOK || recGetOK.writeDeadlineCalls != 1 || !recGetOK.lastWriteDeadline.IsZero() {
-			t.Fatalf("200 GET: code=%d deadlineCalls=%d last=%v", recGetOK.Code, recGetOK.writeDeadlineCalls, recGetOK.lastWriteDeadline)
+		if recGetOK.Code != http.StatusOK || recGetOK.writeDeadlineCalls < 1 || recGetOK.lastWriteDeadline.IsZero() || !recGetOK.lastWriteDeadline.After(beforeGet) {
+			t.Fatalf("200 GET: code=%d deadlineCalls=%d last=%v (before=%v)", recGetOK.Code, recGetOK.writeDeadlineCalls, recGetOK.lastWriteDeadline, beforeGet)
 		}
 		zr, err := zip.NewReader(bytes.NewReader(recGetOK.Body.Bytes()), int64(recGetOK.Body.Len()))
 		if err != nil || len(zr.File) == 0 || zr.File[0].Method != zip.Deflate {
@@ -527,9 +528,139 @@ func TestFlashBackupWriteDeadlineAndGETCancellation(t *testing.T) {
 			t.Fatalf("follow-up GET after cancel status = %d, want 200", recNext.Code)
 		}
 	})
+
+	t.Run("mid-stream error after headers panics with http.ErrAbortHandler and leaves archive invalid", func(t *testing.T) {
+		midBoot := t.TempDir()
+		for name, content := range map[string][]byte{
+			"a_first.bin":  bytes.Repeat([]byte("A"), 64*1024),
+			"z_second.bin": bytes.Repeat([]byte("Z"), 64*1024),
+		} {
+			if err := os.WriteFile(filepath.Join(midBoot, name), content, 0o600); err != nil {
+				t.Fatalf("write %s: %v", name, err)
+			}
+		}
+
+		srv := newFlashBackupTestServer(t, domain.Config{
+			APIToken: apiTestFlashBackupToken,
+		}, controllers.FlashBackupOptions{
+			BootDir:   midBoot,
+			MountRoot: mntRoot,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		rec := &cancelOnFirstWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			cancel:           cancel,
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/system/flash/backup?level=0", nil).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+apiTestFlashBackupToken)
+
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			srv.router.ServeHTTP(rec, req)
+		}()
+
+		if recovered != http.ErrAbortHandler {
+			t.Fatalf("recovered = %v, want http.ErrAbortHandler", recovered)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (headers already sent)", rec.Code)
+		}
+		if _, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len())); err == nil {
+			t.Fatal("aborted HTTP stream must not contain a finalized valid ZIP")
+		}
+
+		// Lock must still be released after abort so a subsequent backup succeeds.
+		reqNext := httptest.NewRequest(http.MethodGet, "/api/v1/system/flash/backup?level=0", nil)
+		reqNext.Header.Set("Authorization", "Bearer "+apiTestFlashBackupToken)
+		recNext := httptest.NewRecorder()
+		srv.router.ServeHTTP(recNext, reqNext)
+		if recNext.Code != http.StatusOK {
+			t.Fatalf("follow-up GET after abort status = %d, want 200", recNext.Code)
+		}
+	})
+}
+
+type cancelOnFirstWriteRecorder struct {
+	*httptest.ResponseRecorder
+	cancel   context.CancelFunc
+	canceled bool
+}
+
+func (c *cancelOnFirstWriteRecorder) Write(p []byte) (int, error) {
+	n, err := c.ResponseRecorder.Write(p)
+	if !c.canceled && len(p) > 0 {
+		c.canceled = true
+		c.cancel()
+	}
+	return n, err
 }
 
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestRollingDeadlineWriter(t *testing.T) {
+	base := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	now := base
+	var deadlines []time.Time
+	var buf bytes.Buffer
+
+	rw := &rollingDeadlineWriter{
+		w: &buf,
+		setDeadline: func(dl time.Time) error {
+			deadlines = append(deadlines, dl)
+			return nil
+		},
+		now:         func() time.Time { return now },
+		timeout:     flashBackupChunkWriteTimeout,
+		minInterval: flashBackupDeadlineRefreshInterval,
+	}
+
+	// First write sets an initial finite deadline.
+	if n, err := rw.Write([]byte("chunk-1-")); err != nil || n != 8 {
+		t.Fatalf("Write 1 = (%d, %v), want (8, nil)", n, err)
+	}
+	if len(deadlines) != 1 || !deadlines[0].Equal(base.Add(flashBackupChunkWriteTimeout)) {
+		t.Fatalf("deadlines after write 1 = %v, want [%v]", deadlines, base.Add(flashBackupChunkWriteTimeout))
+	}
+
+	// Second write within minInterval is throttled (no extra SetWriteDeadline syscall).
+	now = base.Add(500 * time.Millisecond)
+	if _, err := rw.Write([]byte("chunk-2-")); err != nil {
+		t.Fatalf("Write 2 failed: %v", err)
+	}
+	if len(deadlines) != 1 {
+		t.Fatalf("expected throttled write to skip SetWriteDeadline, got %d calls", len(deadlines))
+	}
+
+	// Third write after minInterval extends the deadline forward.
+	now = base.Add(2 * time.Second)
+	if _, err := rw.Write([]byte("chunk-3")); err != nil {
+		t.Fatalf("Write 3 failed: %v", err)
+	}
+	if len(deadlines) != 2 {
+		t.Fatalf("expected 2 SetWriteDeadline calls, got %d", len(deadlines))
+	}
+	if !deadlines[1].Equal(now.Add(flashBackupChunkWriteTimeout)) {
+		t.Fatalf("second deadline = %v, want %v", deadlines[1], now.Add(flashBackupChunkWriteTimeout))
+	}
+	if !deadlines[1].After(deadlines[0]) {
+		t.Fatalf("expected deadline to advance: %v <= %v", deadlines[1], deadlines[0])
+	}
+
+	for i, dl := range deadlines {
+		if dl.IsZero() {
+			t.Fatalf("deadline[%d] is zero; rollingDeadlineWriter must never remove write deadline permanently", i)
+		}
+	}
+	if buf.String() != "chunk-1-chunk-2-chunk-3" {
+		t.Fatalf("written bytes = %q, want chunk-1-chunk-2-chunk-3", buf.String())
+	}
 }

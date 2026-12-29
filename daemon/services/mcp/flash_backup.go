@@ -77,7 +77,14 @@ func (s *Server) registerFlashBackupTools() {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: new(false),
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args backupFlashDriveArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, callReq *mcp.CallToolRequest, args backupFlashDriveArgs) (*mcp.CallToolResult, any, error) {
+		if callReq != nil && callReq.Extra != nil && callReq.Extra.Header != nil && !api.HasMCPRequestCredential(callReq.Extra.TokenInfo) {
+			logger.Warning("MCP: rejected unauthenticated HTTP backup_flash_drive call")
+			res := textResult("Flash backup creation over HTTP MCP requires a verified bearer API token")
+			res.IsError = true
+			return res, nil, nil
+		}
+
 		if !args.Confirm {
 			return textResult("Flash drive backup requires confirm=true. This writes an unredacted ZIP backup of /boot (containing host configuration and keys) to the specified directory under /mnt/ with 0600 permissions."), nil, nil
 		}

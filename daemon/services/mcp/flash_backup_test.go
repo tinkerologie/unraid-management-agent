@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,7 +45,7 @@ func newMCPFlashBackupFixture(t *testing.T, createBoot bool, availBlocks uint64)
 		t.Fatalf("mkdir destDir: %v", err)
 	}
 
-	secretMarker := "FLASH_BOOT_SECRET_SHADOW_VALUE_DO_NOT_LEAK"
+	secretMarker := "FLASH_BOOT_SECRET_SHADOW_VALUE_DO_NOT_LEAK" // pragma: allowlist secret
 	fixedNow := time.Date(2026, 4, 20, 10, 30, 0, 0, time.UTC)
 
 	if createBoot {
@@ -600,6 +601,98 @@ func TestMCPFlashBackup_ReadOnlyNetworkLockAndPolicies(t *testing.T) {
 		})
 		if !strings.Contains(text, "confirm=true") {
 			t.Errorf("expected PolicyDefault confirm prompt, got: %q", text)
+		}
+	})
+}
+
+func mountMCPTestServerWithFlashBackup(
+	t *testing.T,
+	config domain.Config,
+	ctrl *controllers.FlashBackupController,
+) (*httptest.Server, *api.Server) {
+	t.Helper()
+	config.Version = "test-1.0.0"
+	config.Port = 8043
+	ctx := &domain.Context{Config: config, Hub: domain.NewEventBus(64)}
+
+	apiServer := api.NewServer(ctx)
+	apiServer.SetFlashBackupController(ctrl)
+
+	mcpServer := NewServer(ctx, apiServer)
+	mcpServer.SetNetworkWriteLock(ctx.WritesLocked())
+	if err := mcpServer.Initialize(); err != nil {
+		t.Fatalf("Initialize() failed: %v", err)
+	}
+	apiServer.RegisterMCPRoutes(mcpServer.GetHTTPHandler())
+	apiServer.RegisterMCPStatelessRoute(mcpServer.GetStatelessHTTPHandler())
+
+	ts := httptest.NewServer(apiServer.GetRouter())
+	t.Cleanup(func() {
+		ts.Close()
+		apiServer.Stop()
+	})
+	return ts, apiServer
+}
+
+func TestMCPFlashBackup_HTTPVerifiedCredentialParity(t *testing.T) {
+	const testToken = "flash-backup-mcp-bearer-token"
+
+	t.Run("unauthenticated HTTP MCP rejected even when API_TOKEN is empty and ALLOW_UNAUTHENTICATED_WRITES is true", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			endpoint string
+			version  string
+		}{
+			{name: "stateless", endpoint: "/mcp-stateless", version: "2026-07-28"},
+			{name: "stateful", endpoint: "/mcp", version: "2025-11-25"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fixture, ctrl := newMCPFlashBackupFixture(t, true, 1024)
+				ts, _ := mountMCPTestServerWithFlashBackup(t, domain.Config{
+					APIToken:                   "",
+					AllowUnauthenticatedWrites: true,
+				}, ctrl)
+
+				cs := connectMCPHTTP(t, ts, tc.endpoint, "", tc.version)
+				res, text := callToolJSON(t, cs, "backup_flash_drive", map[string]any{
+					"destination_dir": fixture.destDir,
+					"confirm":         true,
+				})
+				if !res.IsError {
+					t.Fatalf("expected IsError for unauthenticated HTTP MCP call, got: %s", text)
+				}
+				if !strings.Contains(strings.ToLower(text), "verified") {
+					t.Errorf("expected verified credential error message, got: %q", text)
+				}
+				assertDirEmpty(t, fixture.destDir)
+			})
+		}
+	})
+
+	t.Run("verified bearer token over HTTP MCP succeeds", func(t *testing.T) {
+		fixture, ctrl := newMCPFlashBackupFixture(t, true, 1024)
+		ts, _ := mountMCPTestServerWithFlashBackup(t, domain.Config{
+			APIToken: testToken,
+		}, ctrl)
+
+		cs := connectMCPHTTP(t, ts, "/mcp-stateless", testToken, "2026-07-28")
+		res, text := callToolJSON(t, cs, "backup_flash_drive", map[string]any{
+			"destination_dir": fixture.destDir,
+			"confirm":         true,
+		})
+		if res.IsError {
+			t.Fatalf("expected verified HTTP MCP backup_flash_drive to succeed, got: %s", text)
+		}
+
+		var got dto.FlashBackupResponse
+		if err := json.Unmarshal([]byte(text), &got); err != nil {
+			t.Fatalf("decode FlashBackupResponse: %v (raw=%s)", err, text)
+		}
+		if got.Filename == "" || got.SizeBytes <= 0 || got.SHA256 == "" {
+			t.Fatalf("unexpected backup response: %+v", got)
+		}
+		if _, err := os.Stat(got.Path); err != nil {
+			t.Fatalf("expected backup archive on disk at %q: %v", got.Path, err)
 		}
 	})
 }
