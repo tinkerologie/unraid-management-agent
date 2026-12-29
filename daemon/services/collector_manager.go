@@ -732,7 +732,7 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 
 	// Disk collector
 	cm.Register("disk", func(ctx *domain.Context) Collector {
-		return collectOnce(collectors.NewDiskCollector(ctx).Collect)
+		return collectFunc(collectors.NewDiskCollector(ctx).CollectWithContext)
 	}, intervals.Disk, false)
 
 	// Docker collector - uses Docker SDK for fast container info collection

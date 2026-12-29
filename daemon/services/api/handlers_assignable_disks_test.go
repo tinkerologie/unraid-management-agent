@@ -238,6 +238,47 @@ func TestAssignableDisksHTTP_SuccessRoutePrecedenceAndEmptyOrUnavailable(t *test
 			t.Errorf("degraded response mismatch: %+v", list)
 		}
 	})
+
+	t.Run("GET returns 408/504 instead of fake 200 OK on canceled or timed out context", func(t *testing.T) {
+		content := apiSampleAssignableDevsIni
+
+		cancelCtx, cancel := context.WithCancel(context.Background())
+		server := setupAssignableDisksAPITestServer(
+			t,
+			&domain.Context{Hub: domain.NewEventBus(8)},
+			&content,
+			func(runCtx context.Context) (string, error) {
+				cancel()
+				<-runCtx.Done()
+				return "", runCtx.Err()
+			},
+		)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/disks/assignable", nil).WithContext(cancelCtx)
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusRequestTimeout {
+			t.Fatalf("canceled GET status = %d, want 408; body=%s", rr.Code, rr.Body.String())
+		}
+
+		timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer timeoutCancel()
+		timeoutServer := setupAssignableDisksAPITestServer(
+			t,
+			&domain.Context{Hub: domain.NewEventBus(8)},
+			&content,
+			func(runCtx context.Context) (string, error) {
+				<-runCtx.Done()
+				return "", runCtx.Err()
+			},
+		)
+		timeoutReq := httptest.NewRequest(http.MethodGet, "/api/v1/disks/assignable", nil).WithContext(timeoutCtx)
+		timeoutRR := httptest.NewRecorder()
+		timeoutServer.router.ServeHTTP(timeoutRR, timeoutReq)
+		if timeoutRR.Code != http.StatusGatewayTimeout {
+			t.Fatalf("timed-out GET status = %d, want 504; body=%s", timeoutRR.Code, timeoutRR.Body.String())
+		}
+	})
 }
 
 func TestAssignableDisksHTTP_AuthAndLazyProviderInit(t *testing.T) {

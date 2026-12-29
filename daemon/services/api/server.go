@@ -856,7 +856,7 @@ func (s *Server) TriggerDiskAndArrayRefresh() {
 						return
 					}
 					if doDisk && s.cancelCtx.Err() == nil {
-						collectors.NewDiskCollector(s.ctx).Collect()
+						collectors.NewDiskCollector(s.ctx).CollectWithContext(s.cancelCtx)
 					}
 					if doArray && s.cancelCtx.Err() == nil {
 						collectors.NewArrayCollector(s.ctx).Collect()

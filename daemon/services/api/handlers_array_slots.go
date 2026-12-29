@@ -1,12 +1,8 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"net/http"
-	"time"
 
 	"github.com/gorilla/mux"
 
@@ -112,57 +108,6 @@ func (s *Server) handleUnassignArraySlot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	respondJSON(w, http.StatusOK, resp)
-}
-
-func decodeOptionalStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	if r == nil || r.Body == nil {
-		return true
-	}
-
-	limited := http.MaxBytesReader(w, r.Body, maxStrictJSONBodyBytes)
-	dec := json.NewDecoder(limited)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return true
-		}
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			respondJSON(w, http.StatusRequestEntityTooLarge, dto.Response{
-				Success:   false,
-				Message:   fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit),
-				Timestamp: time.Now(),
-			})
-			return false
-		}
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   fmt.Sprintf("Invalid request body: %v", err),
-			Timestamp: time.Now(),
-		})
-		return false
-	}
-
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			respondJSON(w, http.StatusRequestEntityTooLarge, dto.Response{
-				Success:   false,
-				Message:   fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit),
-				Timestamp: time.Now(),
-			})
-			return false
-		}
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   "Invalid request body: unexpected trailing data",
-			Timestamp: time.Now(),
-		})
-		return false
-	}
-
-	return true
 }
 
 func respondArraySlotError(w http.ResponseWriter, err error) {

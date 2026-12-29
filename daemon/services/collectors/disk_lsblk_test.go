@@ -541,3 +541,180 @@ spundown="0"
 		}
 	})
 }
+
+func TestDiskCollector_CollectWithContext(t *testing.T) {
+	newTestDiskCollector := func(t *testing.T) (*DiskCollector, chan any) {
+		t.Helper()
+		hub := domain.NewEventBus(8)
+		sub := hub.Sub(constants.TopicDiskListUpdate.Name)
+		t.Cleanup(func() { hub.Unsub(sub) })
+
+		dir := t.TempDir()
+		disksIniPath := filepath.Join(dir, "disks.ini")
+		varIniPath := filepath.Join(dir, "var.ini")
+		disksContent := `["disk1"]
+name="disk1"
+device="sdb"
+id="WDC_WD160EDGZ_2CGV0URP"
+type="Data"
+status="DISK_OK"
+size="15625879552"
+transport="ata"
+spundown="0"
+`
+		if err := os.WriteFile(disksIniPath, []byte(disksContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(varIniPath, []byte("mdResync=0\nmdResyncPos=0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		c := NewDiskCollector(&domain.Context{Hub: hub})
+		c.disksIni = disksIniPath
+		c.varIni = varIniPath
+		c.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		mockDiskMounts(t, "", nil)
+		return c, sub
+	}
+
+	t.Run("pre-canceled context skips collection, probes, and publish", func(t *testing.T) {
+		c, sub := newTestDiskCollector(t)
+		var lsblkCalls, smartCalls, dockerCalls atomic.Int32
+		c.runLSBLK = func(context.Context) (string, error) {
+			lsblkCalls.Add(1)
+			return sampleUnraidLSBLKJSON, nil
+		}
+		c.probeSMART = func(*dto.DiskInfo) { smartCalls.Add(1) }
+		c.probeDockerDisk = func() *dto.DiskInfo {
+			dockerCalls.Add(1)
+			return nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		c.CollectWithContext(ctx)
+
+		if lsblkCalls.Load() != 0 || smartCalls.Load() != 0 || dockerCalls.Load() != 0 {
+			t.Fatalf("expected zero calls on pre-canceled ctx, got lsblk=%d smart=%d docker=%d",
+				lsblkCalls.Load(), smartCalls.Load(), dockerCalls.Load())
+		}
+		select {
+		case ev := <-sub:
+			t.Fatalf("unexpected publish on pre-canceled ctx: %+v", ev)
+		default:
+		}
+	})
+
+	t.Run("nil context defaults to Background and collects", func(t *testing.T) {
+		c, sub := newTestDiskCollector(t)
+		c.probeSMART = func(*dto.DiskInfo) {}
+		c.runLSBLK = func(context.Context) (string, error) { return sampleUnraidLSBLKJSON, nil }
+
+		var nilCtx context.Context
+		c.CollectWithContext(nilCtx)
+
+		select {
+		case <-sub:
+		case <-time.After(time.Second):
+			t.Fatal("expected publish for nil context")
+		}
+	})
+
+	t.Run("cancellation during in-flight lsblk skips remaining probes and publish", func(t *testing.T) {
+		c, sub := newTestDiskCollector(t)
+		var smartCalls, dockerCalls atomic.Int32
+		started := make(chan struct{})
+		c.runLSBLK = func(ctx context.Context) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+		c.probeSMART = func(*dto.DiskInfo) { smartCalls.Add(1) }
+		c.probeDockerDisk = func() *dto.DiskInfo {
+			dockerCalls.Add(1)
+			return nil
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.CollectWithContext(ctx)
+		}()
+
+		<-started
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("CollectWithContext did not exit promptly after context cancellation")
+		}
+
+		if smartCalls.Load() != 0 || dockerCalls.Load() != 0 {
+			t.Fatalf("expected probes skipped after cancellation, got smart=%d docker=%d",
+				smartCalls.Load(), dockerCalls.Load())
+		}
+		select {
+		case ev := <-sub:
+			t.Fatalf("unexpected publish after context cancellation: %+v", ev)
+		default:
+		}
+	})
+
+	t.Run("cancellation aborts real blocking lsblk subprocess promptly", func(t *testing.T) {
+		binDir := t.TempDir()
+		markerPath := filepath.Join(binDir, "lsblk-started")
+		scriptPath := filepath.Join(binDir, "lsblk")
+		script := "#!/bin/sh\necho started > \"" + markerPath + "\"\nexec sleep 30\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake lsblk: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		c, sub := newTestDiskCollector(t)
+		c.probeSMART = func(*dto.DiskInfo) {}
+		// Keep default c.runLSBLK so real defaultRunLSBLK runs fake lsblk.
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.CollectWithContext(ctx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(markerPath); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			cancel()
+			<-done
+			t.Fatalf("fake lsblk did not start: %v", err)
+		}
+
+		startCancel := time.Now()
+		cancel()
+
+		select {
+		case <-done:
+			if elapsed := time.Since(startCancel); elapsed > 2*time.Second {
+				t.Errorf("CollectWithContext took %v after cancel, want prompt exit", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("CollectWithContext blocked on lsblk subprocess after cancellation")
+		}
+
+		select {
+		case ev := <-sub:
+			t.Fatalf("unexpected publish after lsblk subprocess cancellation: %+v", ev)
+		default:
+		}
+	})
+}

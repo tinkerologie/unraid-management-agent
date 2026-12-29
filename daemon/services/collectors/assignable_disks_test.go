@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -307,4 +308,137 @@ transport="scsi"
 	if d3.Size != 0 || d3.BytesPerSector != 0 || d3.InterfaceType != "unknown" {
 		t.Errorf("dev3 invalid numeric handling mismatch: %+v", d3)
 	}
+}
+
+func TestAssignableDisksProvider_CanceledContextReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	devsIniPath := filepath.Join(dir, "devs.ini")
+	devsContent := `["dev1"]
+name="dev1"
+device="sde"
+id="WDC_WD120EFBX-68B0EN0_2CGV0URP"
+sectors="2000"
+sector_size="512"
+transport="ata"
+`
+	if err := os.WriteFile(devsIniPath, []byte(devsContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("pre-canceled context returns context.Canceled without running lsblk", func(t *testing.T) {
+		var lsblkCalls atomic.Int32
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(_ context.Context) (string, error) {
+				lsblkCalls.Add(1)
+				return sampleAssignableLSBLKJSON, nil
+			},
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		list, err := provider.List(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("List() err = %v, want context.Canceled", err)
+		}
+		if list != nil {
+			t.Errorf("List() returned non-nil list on canceled context: %+v", list)
+		}
+		if lsblkCalls.Load() != 0 {
+			t.Errorf("lsblk calls = %d, want 0", lsblkCalls.Load())
+		}
+	})
+
+	t.Run("context canceled during lsblk returns context.Canceled instead of degraded list", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(runCtx context.Context) (string, error) {
+				cancel()
+				<-runCtx.Done()
+				return "", runCtx.Err()
+			},
+		})
+
+		list, err := provider.List(ctx)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("List() err = %v, want context.Canceled", err)
+		}
+		if list != nil {
+			t.Errorf("List() returned non-nil list on canceled context: %+v", list)
+		}
+	})
+
+	t.Run("deadline exceeded during lsblk returns context.DeadlineExceeded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(runCtx context.Context) (string, error) {
+				<-runCtx.Done()
+				return "", runCtx.Err()
+			},
+		})
+
+		list, err := provider.List(ctx)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("List() err = %v, want context.DeadlineExceeded", err)
+		}
+		if list != nil {
+			t.Errorf("List() returned non-nil list on deadline exceeded: %+v", list)
+		}
+	})
+}
+
+func TestAssignableDisksProvider_NonRegularAndOversizedDevsIni(t *testing.T) {
+	t.Run("directory path fails closed with ErrAssignableDisksUnavailable", func(t *testing.T) {
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: t.TempDir(),
+		})
+		if _, err := provider.List(context.Background()); !errors.Is(err, ErrAssignableDisksUnavailable) {
+			t.Fatalf("List(dir) err = %v, want ErrAssignableDisksUnavailable", err)
+		}
+	})
+
+	t.Run("FIFO path fails closed without blocking", func(t *testing.T) {
+		fifoPath := filepath.Join(t.TempDir(), "devs.ini.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: fifoPath,
+		})
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := provider.List(context.Background())
+			done <- err
+		}()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrAssignableDisksUnavailable) {
+				t.Fatalf("List(fifo) err = %v, want ErrAssignableDisksUnavailable", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("List(fifo) blocked on non-regular FIFO")
+		}
+	})
+
+	t.Run("oversized devs.ini (> 1 MiB) fails closed with ErrAssignableDisksUnavailable", func(t *testing.T) {
+		oversizedPath := filepath.Join(t.TempDir(), "devs.ini")
+		data := strings.Repeat("# padding line\n", (1<<20)/15+100)
+		if err := os.WriteFile(oversizedPath, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: oversizedPath,
+		})
+		if _, err := provider.List(context.Background()); !errors.Is(err, ErrAssignableDisksUnavailable) {
+			t.Fatalf("List(oversized) err = %v, want ErrAssignableDisksUnavailable", err)
+		}
+	})
 }

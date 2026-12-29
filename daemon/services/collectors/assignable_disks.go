@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,8 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
+
+const maxAssignableDevsIniBytes int64 = 1 << 20 // 1 MiB
 
 // ErrAssignableDisksUnavailable indicates that Unraid's native devs.ini cannot
 // be read, making assignable disk discovery unavailable.
@@ -77,25 +80,25 @@ func (p *AssignableDisksProvider) List(ctx context.Context) (*dto.AssignableDisk
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	// #nosec G304 -- devsIniPath is configured from constants.DevsIni or test options, never user input.
-	f, err := os.Open(p.devsIniPath)
+	data, err := readBoundedRegularFile(p.devsIniPath, maxAssignableDevsIniBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAssignableDisksUnavailable, err)
 	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			logger.Debug("AssignableDisks: error closing devs.ini: %v", closeErr)
-		}
-	}()
 
-	entries, err := parseDevsINI(f)
+	entries, err := parseDevsINI(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAssignableDisksUnavailable, err)
 	}
 
 	timestamp := p.now()
 	if len(entries) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		return &dto.AssignableDiskList{
 			Disks:     []dto.AssignableDisk{},
 			Count:     0,
@@ -103,7 +106,13 @@ func (p *AssignableDisksProvider) List(ctx context.Context) (*dto.AssignableDisk
 		}, nil
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	lsblkByDevice := loadLSBLKMetadata(ctx, p.runLSBLK)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	disks := make([]dto.AssignableDisk, 0, len(entries))
 	for _, entry := range entries {
 		disks = append(disks, buildAssignableDisk(entry, lsblkByDevice))
@@ -114,6 +123,50 @@ func (p *AssignableDisksProvider) List(ctx context.Context) (*dto.AssignableDisk
 		Count:     len(disks),
 		Timestamp: timestamp,
 	}, nil
+}
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
+	}
+
+	// #nosec G304 -- path is configured from constants.DevsIni or test options, never user input.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			logger.Debug("AssignableDisks: error closing devs.ini: %v", closeErr)
+		}
+	}()
+
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
+	}
+	if stat.Size() > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
+	}
+	return data, nil
 }
 
 func parseDevsINI(r io.Reader) ([]devsINIEntry, error) {

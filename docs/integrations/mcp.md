@@ -557,7 +557,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (93 tools)
+### Read-Only Tools (94 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -565,7 +565,7 @@ All monitoring and query tools are annotated with `readOnlyHint: true`, signalin
 get_system_info, get_array_status, get_hardware_info, get_health_status,
 get_diagnostic_summary, get_registration, get_network_info, get_network_access_urls,
 get_ups_status, get_ups_config, get_nut_status, get_gpu_metrics, list_disks, get_disk_info,
-get_disk_settings, list_shares, get_share_config, get_unassigned_devices,
+get_assignable_disks, get_disk_settings, list_shares, get_share_config, get_unassigned_devices,
 get_zfs_pools, get_zfs_datasets, get_zfs_snapshots, get_zfs_arc_stats,
 list_containers, list_compose_projects, get_container_info, get_container_config,
 search_containers, get_docker_settings, check_container_updates, check_container_update,

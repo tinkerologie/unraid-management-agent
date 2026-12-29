@@ -2,9 +2,11 @@ package controllers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -18,10 +20,11 @@ import (
 )
 
 const (
-	defaultArraySlotPollInterval = 100 * time.Millisecond
-	defaultArraySlotPollTimeout  = 2500 * time.Millisecond
-	maxSlotNameLength            = 64
-	maxDiskIDLength              = 256
+	defaultArraySlotPollInterval       = 100 * time.Millisecond
+	defaultArraySlotPollTimeout        = 2500 * time.Millisecond
+	maxSlotNameLength                  = 64
+	maxDiskIDLength                    = 256
+	maxArraySlotIniBytes         int64 = 1 << 20 // 1 MiB
 )
 
 // ErrNotFound indicates a requested resource such as a canonical array slot was not found (HTTP 404).
@@ -219,6 +222,12 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 			if !found {
 				return nil, fmt.Errorf("%w: disk_id %q is not an assignable disk in devs.ini", ErrInvalidRequest, targetDiskID)
 			}
+
+			for name, rec := range slots {
+				if name != slot && rec.ID == targetDiskID {
+					return nil, fmt.Errorf("%w: disk_id %q is already assigned to slot %q in disks.ini", ErrConflict, targetDiskID, name)
+				}
+			}
 			fallbackDevice = devEntry.Device
 		}
 
@@ -228,14 +237,14 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 
 		if err := c.emhttpd.PostUpdate(ctx, form); err != nil {
 			if errors.Is(err, lib.ErrEmhttpdUnavailable) {
-				return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+				return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 			}
-			return nil, fmt.Errorf("%w: %v", ErrUpstream, err)
+			return nil, fmt.Errorf("%w: %w", ErrUpstream, err)
 		}
 
 		verified, pollErr := c.pollDisksIni(ctx, slot, targetDiskID)
 		if pollErr != nil {
-			return nil, fmt.Errorf("%w: %v", ErrUpstream, pollErr)
+			return nil, fmt.Errorf("%w: %w", ErrUpstream, pollErr)
 		}
 		if verified == nil {
 			return nil, fmt.Errorf("%w: emhttpd did not confirm slot %q assignment in disks.ini", ErrUpstream, slot)
@@ -307,15 +316,57 @@ func arraySlotRole(slotName, slotType string) string {
 	return "data"
 }
 
-func (c *ArraySlotController) readMDState() (string, error) {
-	// #nosec G304 -- varIniPath is a controlled Unraid runtime path or test temp path
-	f, err := os.Open(c.varIniPath)
+func normalizeSlotDeviceName(dev string) string {
+	return strings.TrimPrefix(strings.TrimSpace(dev), "/dev/")
+}
+
+func readBoundedRegularIniFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to read var.ini: %v", ErrUnavailable, err)
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
+	}
+	if info.Size() > maxArraySlotIniBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxArraySlotIniBytes, path)
+	}
+
+	// #nosec G304 -- path is a controlled Unraid runtime INI path or test temp path
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
-	scanner := bufio.NewScanner(f)
+	stat, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !stat.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
+	}
+	if stat.Size() > maxArraySlotIniBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxArraySlotIniBytes, path)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxArraySlotIniBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxArraySlotIniBytes {
+		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxArraySlotIniBytes, path)
+	}
+	return data, nil
+}
+
+func (c *ArraySlotController) readMDState() (string, error) {
+	data, err := readBoundedRegularIniFile(c.varIniPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to read var.ini: %w", ErrUnavailable, err)
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -334,21 +385,19 @@ func (c *ArraySlotController) readMDState() (string, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("%w: failed to scan var.ini: %v", ErrUnavailable, err)
+		return "", fmt.Errorf("%w: failed to scan var.ini: %w", ErrUnavailable, err)
 	}
 	return "", fmt.Errorf("%w: mdState not found in var.ini", ErrUnavailable)
 }
 
 func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error) {
-	// #nosec G304 -- disksIniPath is a controlled Unraid runtime path or test temp path
-	f, err := os.Open(c.disksIniPath)
+	data, err := readBoundedRegularIniFile(c.disksIniPath)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to read disks.ini: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: failed to read disks.ini: %w", ErrUnavailable, err)
 	}
-	defer func() { _ = f.Close() }()
 
 	slots := make(map[string]arraySlotRecord)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	var current *arraySlotRecord
 
 	flush := func() {
@@ -392,7 +441,7 @@ func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error)
 		case "id":
 			current.ID = val
 		case "device":
-			current.Device = val
+			current.Device = normalizeSlotDeviceName(val)
 		case "status":
 			current.Status = val
 		}
@@ -400,21 +449,19 @@ func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error)
 	flush()
 
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("%w: failed to scan disks.ini: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: failed to scan disks.ini: %w", ErrUnavailable, err)
 	}
 	return slots, nil
 }
 
 func (c *ArraySlotController) readDevsIni() (map[string]assignableDevRecord, error) {
-	// #nosec G304 -- devsIniPath is a controlled Unraid runtime path or test temp path
-	f, err := os.Open(c.devsIniPath)
+	data, err := readBoundedRegularIniFile(c.devsIniPath)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to read devs.ini: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: failed to read devs.ini: %w", ErrUnavailable, err)
 	}
-	defer func() { _ = f.Close() }()
 
 	devs := make(map[string]assignableDevRecord)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	var current *assignableDevRecord
 
 	flush := func() {
@@ -451,13 +498,13 @@ func (c *ArraySlotController) readDevsIni() (map[string]assignableDevRecord, err
 		case "id":
 			current.ID = val
 		case "device":
-			current.Device = val
+			current.Device = normalizeSlotDeviceName(val)
 		}
 	}
 	flush()
 
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("%w: failed to scan devs.ini: %v", ErrUnavailable, err)
+		return nil, fmt.Errorf("%w: failed to scan devs.ini: %w", ErrUnavailable, err)
 	}
 	return devs, nil
 }

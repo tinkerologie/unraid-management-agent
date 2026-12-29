@@ -69,18 +69,34 @@ func NewDiskCollector(ctx *domain.Context) *DiskCollector {
 // Collect gathers detailed disk information and publishes it to the event bus.
 // It collects data from multiple sources including lsblk, smartctl, and Unraid configuration files.
 func (c *DiskCollector) Collect() {
+	c.CollectWithContext(context.Background())
+}
+
+// CollectWithContext gathers detailed disk information using ctx for
+// cancellation and publishes it to the event bus.
+func (c *DiskCollector) CollectWithContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if !c.mu.TryLock() {
 		logger.Debug("Disk: previous collect cycle still running, skipping overlapping run")
 		return
 	}
 	defer c.mu.Unlock()
 
+	if ctx.Err() != nil {
+		return
+	}
+
 	logger.Debug("Collecting disk data...")
 
 	// OS-resilience: validate disks.ini is readable before attempting the full parse.
 	// A read error → unavailable (return without publishing); zero parsed disks → degraded
 	// but still publish best-effort; otherwise report healthy.
-	if c.ctx.Platform != nil {
+	if c.ctx != nil && c.ctx.Platform != nil {
 		f, openErr := os.Open(c.disksIni)
 		if openErr != nil {
 			c.ctx.Platform.Report("disk", dto.SourceUnavailable, "cannot read disks.ini", openErr)
@@ -91,14 +107,22 @@ func (c *DiskCollector) Collect() {
 	}
 
 	// Collect disk information
-	disks, err := c.collectDisks()
+	disks, err := c.collectDisks(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			logger.Debug("Disk: Collection canceled: %v", ctx.Err())
+			return
+		}
 		logger.Error("Disk: Failed to collect disk data: %v", err)
+		return
+	}
+	if ctx.Err() != nil {
+		logger.Debug("Disk: Collection canceled before publish: %v", ctx.Err())
 		return
 	}
 
 	// Report source health and attach inline flag when not healthy.
-	if c.ctx.Platform != nil {
+	if c.ctx != nil && c.ctx.Platform != nil {
 		if len(disks) == 0 {
 			c.ctx.Platform.Report("disk", dto.SourceDegraded, "disks.ini yielded zero disks", nil)
 		} else {
@@ -111,18 +135,27 @@ func (c *DiskCollector) Collect() {
 		}
 	}
 
+	if c.ctx == nil || c.ctx.Hub == nil {
+		return
+	}
 	logger.Debug("Disk: Successfully collected %d disks, publishing event", len(disks))
 	// Publish event
 	domain.Publish(c.ctx.Hub, constants.TopicDiskListUpdate, disks)
 	logger.Debug("Disk: Published %s event with %d disks", constants.TopicDiskListUpdate.Name, len(disks))
 }
 
-func (c *DiskCollector) collectDisks() ([]dto.DiskInfo, error) {
+func (c *DiskCollector) collectDisks(ctx context.Context) ([]dto.DiskInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	logger.Debug("Disk: Starting collection from %s", constants.DisksIni)
 
 	// Parse disks.ini
 	disks, err := c.parseDisksINI()
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -132,7 +165,10 @@ func (c *DiskCollector) collectDisks() ([]dto.DiskInfo, error) {
 		logger.Debug("Disk: Skipping storage probes: cannot read %s: %v", c.varIni, err)
 	}
 	idle := err == nil && ArrayOperationStatus(cfg.Section("")) == ""
-	c.enrichDisks(disks, idle)
+	c.enrichDisks(ctx, disks, idle)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	// Record the collection timestamp for delta-based IO utilization
 	c.prevCollectTime = time.Now()
@@ -140,8 +176,11 @@ func (c *DiskCollector) collectDisks() ([]dto.DiskInfo, error) {
 	logger.Debug("Disk: Parsed %d disks successfully", len(disks))
 
 	// The backing image can be on the array or under /mnt/user.
-	if idle {
+	if idle && ctx.Err() == nil {
 		c.dockerDisk = c.probeDockerDisk()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if c.dockerDisk != nil {
 		disks = append(disks, *c.dockerDisk)
@@ -323,22 +362,37 @@ func finalizeDiskSource(disk *dto.DiskInfo) {
 }
 
 // enrichDisks enhances each disk with additional statistics
-func (c *DiskCollector) enrichDisks(disks []dto.DiskInfo, idle bool) {
+func (c *DiskCollector) enrichDisks(ctx context.Context, disks []dto.DiskInfo, idle bool) {
+	if ctx.Err() != nil {
+		return
+	}
 	var zfsPoolUsages map[string]zfsPoolUsage
 	if idle {
-		zfsPoolUsages = c.getZFSPoolUsages()
+		zfsPoolUsages = c.getZFSPoolUsages(ctx)
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	var lsblkByDevice map[string]lsblkDiskMeta
 	for i := range disks {
+		if ctx.Err() != nil {
+			return
+		}
 		if disks[i].Device != "" {
-			lsblkByDevice = loadLSBLKMetadata(context.Background(), c.runLSBLK)
+			lsblkByDevice = loadLSBLKMetadata(ctx, c.runLSBLK)
 			break
 		}
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	smartSamples := make(map[diskIdentity]diskSMARTSample, len(disks))
 	capacitySamples := make(map[diskCapacityIdentity]diskCapacitySample, len(disks))
 
 	for i := range disks {
+		if ctx.Err() != nil {
+			return
+		}
 		// Apply kernel-only lsblk hardware/partition metadata (zero spin-up)
 		// with disks.ini transport fallback.
 		c.enrichWithLSBLK(&disks[i], lsblkByDevice)
@@ -972,8 +1026,8 @@ func (c *DiskCollector) enrichWithZFSPoolUsage(disk *dto.DiskInfo, poolUsages ma
 	return true
 }
 
-func (c *DiskCollector) getZFSPoolUsages() map[string]zfsPoolUsage {
-	output, err := lib.ExecCommandOutput(constants.ZpoolBin, "list", "-Hp", "-o",
+func (c *DiskCollector) getZFSPoolUsages(ctx context.Context) map[string]zfsPoolUsage {
+	output, err := lib.ExecCommandOutputWithContext(ctx, constants.ZpoolBin, "list", "-Hp", "-o",
 		"name,size,allocated,free,capacity")
 	if err != nil {
 		logger.Debug("Disk: Failed to load ZFS pool usage: %v", err)

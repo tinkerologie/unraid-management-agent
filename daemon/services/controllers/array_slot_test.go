@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 type fakeArraySlotEmhttpd struct {
@@ -737,6 +739,8 @@ func TestArraySlotController_UnavailableAndUpstreamErrors(t *testing.T) {
 			DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
 		}); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("err = %v, want ErrUnavailable", err)
+		} else if !errors.Is(err, lib.ErrEmhttpdUnavailable) {
+			t.Fatalf("err = %v, want wrapped lib.ErrEmhttpdUnavailable", err)
 		}
 	})
 
@@ -751,6 +755,13 @@ func TestArraySlotController_UnavailableAndUpstreamErrors(t *testing.T) {
 		})
 		if !errors.Is(err, ErrUpstream) {
 			t.Fatalf("err = %v, want ErrUpstream", err)
+		}
+		var emErr *lib.EmhttpdError
+		if !errors.As(err, &emErr) {
+			t.Fatalf("err = %v, want wrapped *lib.EmhttpdError", err)
+		}
+		if emErr.StatusCode != http.StatusInternalServerError {
+			t.Errorf("emErr.StatusCode = %d, want 500", emErr.StatusCode)
 		}
 		if strings.Contains(err.Error(), "TEST_SLOT_CSRF_SECRET_1234") {
 			t.Fatalf("error leaked csrf_token: %v", err)
@@ -869,5 +880,183 @@ func TestArraySlotController_DefaultOptionsAndPollingCancellation(t *testing.T) 
 		DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
 	}); !errors.Is(err, ErrUpstream) {
 		t.Fatalf("canceled poll err = %v, want ErrUpstream", err)
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled poll err = %v, want wrapped context.DeadlineExceeded", err)
+	}
+}
+
+func TestArraySlotController_StaleDevsIniConflict(t *testing.T) {
+	staleDevsIni := sampleDevsIni + `
+["dev3"]
+name="dev3"
+device="sdc"
+id="ST12000VN0008_EXISTING_DATA2"
+sectors="23437770752"
+sector_size="512"
+
+["dev4"]
+name="dev4"
+device="sdb"
+id="WDC_WD160EDGZ-11B2DA0_PARITY0"
+sectors="31251759104"
+sector_size="512"
+`
+	h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, staleDevsIni)
+	var updated atomic.Int32
+	ctrl := h.newController(func() { updated.Add(1) })
+
+	for _, tc := range []struct {
+		name   string
+		diskID string
+	}{
+		{"disk already assigned to disk2", "ST12000VN0008_EXISTING_DATA2"},
+		{"disk already assigned to parity", "WDC_WD160EDGZ-11B2DA0_PARITY0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+				DiskID:      tc.diskID,
+				Force:       true,
+				AllowParity: true,
+			})
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("AssignSlot(%q) err = %v, want ErrConflict", tc.diskID, err)
+			}
+		})
+	}
+
+	if updated.Load() != 0 {
+		t.Errorf("OnUpdated called %d times on conflict, want 0", updated.Load())
+	}
+	h.mu.Lock()
+	gotForms := len(h.receivedForms)
+	h.mu.Unlock()
+	if gotForms != 0 {
+		t.Errorf("emhttpd received %d forms on conflict, want 0", gotForms)
+	}
+}
+
+func TestArraySlotController_NormalizesDevPrefixInDevsIniFallbackDevice(t *testing.T) {
+	devsWithPrefix := `["dev1"]
+name="dev1"
+device="/dev/sdg"
+id="WDC_WD140EDGZ_PREFIXED1"
+sectors="27344764928"
+sector_size="512"
+`
+	h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, devsWithPrefix)
+	// Leave h.devsDevices without WDC_WD140EDGZ_PREFIXED1 so fake emhttpd writes
+	// device="" in disks.ini, forcing ArraySlotController to use fallbackDevice.
+	ctrl := h.newController(nil)
+
+	resp, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+		DiskID: "WDC_WD140EDGZ_PREFIXED1",
+	})
+	if err != nil {
+		t.Fatalf("AssignSlot failed: %v", err)
+	}
+	if resp.Device != "sdg" {
+		t.Errorf("Device = %q, want %q (without /dev/ prefix)", resp.Device, "sdg")
+	}
+}
+
+func TestArraySlotController_NonRegularAndOversizedIniFiles(t *testing.T) {
+	for _, target := range []string{"var.ini", "disks.ini", "devs.ini"} {
+		t.Run(target+" directory fails closed with ErrUnavailable", func(t *testing.T) {
+			h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, sampleDevsIni)
+			dirPath := t.TempDir()
+			opts := ArraySlotOptions{
+				VarIniPath:        h.varIniPath,
+				DisksIniPath:      h.disksIniPath,
+				DevsIniPath:       h.devsIniPath,
+				EmhttpdSocketPath: h.sockPath,
+				PollInterval:      10 * time.Millisecond,
+				PollTimeout:       100 * time.Millisecond,
+			}
+			switch target {
+			case "var.ini":
+				opts.VarIniPath = dirPath
+			case "disks.ini":
+				opts.DisksIniPath = dirPath
+			case "devs.ini":
+				opts.DevsIniPath = dirPath
+			}
+			ctrl := NewArraySlotController(opts)
+			if _, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+				DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+			}); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s dir err = %v, want ErrUnavailable", target, err)
+			}
+		})
+
+		t.Run(target+" FIFO fails closed without blocking", func(t *testing.T) {
+			h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, sampleDevsIni)
+			fifoPath := filepath.Join(t.TempDir(), target+".fifo")
+			if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+				t.Fatalf("mkfifo: %v", err)
+			}
+			opts := ArraySlotOptions{
+				VarIniPath:        h.varIniPath,
+				DisksIniPath:      h.disksIniPath,
+				DevsIniPath:       h.devsIniPath,
+				EmhttpdSocketPath: h.sockPath,
+				PollInterval:      10 * time.Millisecond,
+				PollTimeout:       100 * time.Millisecond,
+			}
+			switch target {
+			case "var.ini":
+				opts.VarIniPath = fifoPath
+			case "disks.ini":
+				opts.DisksIniPath = fifoPath
+			case "devs.ini":
+				opts.DevsIniPath = fifoPath
+			}
+			ctrl := NewArraySlotController(opts)
+			done := make(chan error, 1)
+			go func() {
+				_, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+					DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+				})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrUnavailable) {
+					t.Fatalf("%s fifo err = %v, want ErrUnavailable", target, err)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("%s fifo blocked on open/read", target)
+			}
+		})
+
+		t.Run(target+" oversized (> 1 MiB) fails closed with ErrUnavailable", func(t *testing.T) {
+			h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, sampleDevsIni)
+			oversizedPath := filepath.Join(t.TempDir(), target)
+			data := strings.Repeat("# padding line\n", (1<<20)/15+100)
+			if err := os.WriteFile(oversizedPath, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := ArraySlotOptions{
+				VarIniPath:        h.varIniPath,
+				DisksIniPath:      h.disksIniPath,
+				DevsIniPath:       h.devsIniPath,
+				EmhttpdSocketPath: h.sockPath,
+				PollInterval:      10 * time.Millisecond,
+				PollTimeout:       100 * time.Millisecond,
+			}
+			switch target {
+			case "var.ini":
+				opts.VarIniPath = oversizedPath
+			case "disks.ini":
+				opts.DisksIniPath = oversizedPath
+			case "devs.ini":
+				opts.DevsIniPath = oversizedPath
+			}
+			ctrl := NewArraySlotController(opts)
+			if _, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+				DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+			}); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("%s oversized err = %v, want ErrUnavailable", target, err)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
@@ -50,6 +51,16 @@ func (s *Server) handleAssignableDisks(w http.ResponseWriter, r *http.Request) {
 
 	list, err := s.GetAssignableDisksProvider().List(r.Context())
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Debug("API: GET /disks/assignable canceled by client")
+			respondWithError(w, http.StatusRequestTimeout, "Request canceled")
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			logger.Warning("API: GET /disks/assignable timed out: %v", err)
+			respondWithError(w, http.StatusGatewayTimeout, "Request timed out")
+			return
+		}
 		if errors.Is(err, collectors.ErrAssignableDisksUnavailable) {
 			respondWithError(w, http.StatusServiceUnavailable, "Assignable disks source unavailable")
 			return

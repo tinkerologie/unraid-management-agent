@@ -591,6 +591,14 @@ func TestArraySlotEndpoints_EndToEndGuardrailsAndPayloads(t *testing.T) {
 		if rec := send(srvStarted, http.MethodPut, "disk1", `{"disk_id":"WDC_WD120EFBX-68B0EN0_ASSIGN1"}`); rec.Code != http.StatusConflict {
 			t.Errorf("running array PUT: status = %d, want 409", rec.Code)
 		}
+
+		// 409: stale devs.ini containing disk already assigned to another slot in disks.ini
+		staleDevs := apiSampleDevsIni + "\n[\"dev3\"]\nname=\"dev3\"\ndevice=\"sdc\"\nid=\"ST12000VN0008_EXISTING_DATA2\"\n"
+		hStale := newAPIFakeArraySlotEmhttpd(t, apiSampleStoppedVarIni, apiSampleDisksIni, staleDevs)
+		srvStale := newArraySlotTestServer(t, authCfg, hStale)
+		if rec := send(srvStale, http.MethodPut, "disk1", `{"disk_id":"ST12000VN0008_EXISTING_DATA2","force":true}`); rec.Code != http.StatusConflict {
+			t.Errorf("stale devs.ini PUT: status = %d, want 409; body = %s", rec.Code, rec.Body.String())
+		}
 	})
 }
 
@@ -697,6 +705,38 @@ func TestTriggerDiskAndArrayRefresh_LifecycleAndCoalescing(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		if got := calls.Load(); got != afterStop {
 			t.Fatalf("TriggerDiskAndArrayRefresh ran after Stop(): before=%d after=%d", afterStop, got)
+		}
+	})
+
+	t.Run("Server.Stop cancels in-flight TriggerDiskAndArrayRefresh context promptly", func(t *testing.T) {
+		srv := NewServer(&domain.Context{
+			Config: domain.Config{WebSocketDisabled: true},
+			Hub:    domain.NewEventBus(10),
+		})
+		started := make(chan struct{})
+		var observedCanceled atomic.Bool
+		srv.diskArrayRefreshFn = func(ctx context.Context) {
+			close(started)
+			<-ctx.Done()
+			observedCanceled.Store(true)
+		}
+
+		srv.TriggerDiskAndArrayRefresh()
+		<-started
+
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			srv.Stop()
+		}()
+
+		select {
+		case <-stopDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Stop() blocked on in-flight disk+array refresh")
+		}
+		if !observedCanceled.Load() {
+			t.Fatal("expected refresh context to be canceled by Server.Stop()")
 		}
 	})
 
