@@ -83,6 +83,8 @@ type Server struct {
 	tuningController         *controllers.TuningController
 	systemSettingsMu         sync.RWMutex
 	systemSettingsController *controllers.SystemSettingsController
+	upsConfigMu              sync.RWMutex
+	upsConfigController      *controllers.UPSConfigController
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
 
@@ -108,6 +110,14 @@ type Server struct {
 	dockerUpdatesRefreshPending bool
 	dockerUpdatesRefreshWG      sync.WaitGroup
 	dockerUpdatesRefreshFn      func(ctx context.Context) (*dto.ContainerUpdatesResult, error)
+
+	// Coalesced best-effort background refresh of UPS telemetry after apcupsd config updates.
+	upsRefreshMu      sync.Mutex
+	upsRefreshRunning bool
+	upsRefreshPending bool
+	upsRefreshStopped bool
+	upsRefreshWG      sync.WaitGroup
+	upsRefreshFn      func(ctx context.Context)
 
 	// notificationsPublishMu serializes cache installation and Hub publication
 	// in RefreshNotificationsCache so concurrent refreshes never publish
@@ -148,6 +158,9 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
 		AgentPort:         ctx.Port,
 		OnSettingsUpdated: s.refreshNetworkServicesCache,
+	})
+	s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{
+		OnUpdated: s.TriggerUPSRefresh,
 	})
 
 	if !ctx.WebSocketDisabled {
@@ -320,6 +333,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/time", s.handleGetSystemTime).Methods("GET")                   // Issue #421
 	api.HandleFunc("/settings/timezones", s.handleListTimezones).Methods("GET")              // Issue #421
 	api.HandleFunc("/settings/ssh", s.handleGetSSHSettings).Methods("GET")                   // Issue #422
+	api.HandleFunc("/settings/ups", s.handleGetUPSConfig).Methods("GET")                     // Issue #429
 
 	// Plugin endpoints (Issue #52, #410)
 	// Static sub-paths MUST stay before any parameterized /plugins/{name}/... routes.
@@ -351,6 +365,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/system", s.handleUpdateSystemSettings).Methods("POST")
 	api.HandleFunc("/settings/time", s.handleUpdateSystemTime).Methods("PUT")
 	api.HandleFunc("/settings/ssh", s.handleUpdateSSHSettings).Methods("PUT")
+	api.HandleFunc("/settings/ups", s.handleUpdateUPSConfig).Methods("PUT")
 
 	// User Scripts endpoints
 	api.HandleFunc("/user-scripts", s.handleUserScripts).Methods("GET")
@@ -616,6 +631,10 @@ func (s *Server) Stop() {
 		}
 	}
 	s.dockerUpdatesRefreshWG.Wait()
+	s.upsRefreshMu.Lock()
+	s.upsRefreshStopped = true
+	s.upsRefreshMu.Unlock()
+	s.upsRefreshWG.Wait()
 	s.communityAppsService.Close()
 	if s.pluginLifecycleService != nil {
 		s.pluginLifecycleService.Close()
@@ -688,6 +707,70 @@ func (s *Server) TriggerDockerRefresh() {
 	}
 	s.dynamic.RequestRefresh("docker")
 	s.dynamic.RequestRefresh("docker_networks")
+}
+
+// TriggerUPSRefresh requests a best-effort asynchronous refresh of the UPS
+// collector after apcupsd configuration changes. In Dynamic mode it delegates
+// to the collector manager when active; otherwise it runs a coalesced
+// background collection pass so the HTTP response is never blocked.
+func (s *Server) TriggerUPSRefresh() {
+	if s == nil {
+		return
+	}
+	if s.dynamic != nil {
+		if _, ok := s.dynamic.RequestRefresh("ups"); ok {
+			return
+		}
+	}
+	if s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil {
+		return
+	}
+
+	s.upsRefreshMu.Lock()
+	if s.upsRefreshStopped || s.cancelCtx.Err() != nil {
+		s.upsRefreshMu.Unlock()
+		return
+	}
+	if s.upsRefreshRunning {
+		s.upsRefreshPending = true
+		s.upsRefreshMu.Unlock()
+		return
+	}
+	s.upsRefreshRunning = true
+	refreshFn := s.upsRefreshFn
+	s.upsRefreshWG.Add(1)
+	s.upsRefreshMu.Unlock()
+
+	go func() {
+		defer s.upsRefreshWG.Done()
+		for {
+			if s.cancelCtx.Err() == nil {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.LogPanicWithStack("UPS background refresh", r)
+						}
+					}()
+					if refreshFn != nil {
+						refreshFn(s.cancelCtx)
+					} else {
+						collectors.NewUPSCollector(s.ctx).CollectWithContext(s.cancelCtx)
+					}
+				}()
+			}
+
+			s.upsRefreshMu.Lock()
+			if !s.upsRefreshPending || s.upsRefreshStopped || s.cancelCtx.Err() != nil {
+				s.upsRefreshPending = false
+				s.upsRefreshRunning = false
+				s.upsRefreshMu.Unlock()
+				return
+			}
+			s.upsRefreshPending = false
+			refreshFn = s.upsRefreshFn
+			s.upsRefreshMu.Unlock()
+		}
+	}()
 }
 
 func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup) {
@@ -1050,6 +1133,37 @@ func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsContro
 
 func (s *Server) refreshNetworkServicesCache() {
 	s.RefreshNetworkServicesCache(s.networkServicesStatus)
+}
+
+// SetUPSConfigController injects the controller used by built-in apcupsd UPS
+// configuration endpoints and MCP tools.
+func (s *Server) SetUPSConfigController(ctrl *controllers.UPSConfigController) {
+	if ctrl != nil {
+		ctrl.SetOnUpdatedIfNil(s.TriggerUPSRefresh)
+	}
+	s.upsConfigMu.Lock()
+	s.upsConfigController = ctrl
+	s.upsConfigMu.Unlock()
+}
+
+// GetUPSConfigController returns the shared apcupsd UPS configuration
+// controller, lazily initializing a single instance if none is currently set.
+func (s *Server) GetUPSConfigController() *controllers.UPSConfigController {
+	s.upsConfigMu.RLock()
+	ctrl := s.upsConfigController
+	s.upsConfigMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.upsConfigMu.Lock()
+	defer s.upsConfigMu.Unlock()
+	if s.upsConfigController == nil {
+		s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{
+			OnUpdated: s.TriggerUPSRefresh,
+		})
+	}
+	return s.upsConfigController
 }
 
 // SetAgent wires the agent service into the API server.

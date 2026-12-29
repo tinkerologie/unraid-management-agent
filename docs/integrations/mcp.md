@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (156 total)
+## Available Tools (158 total)
 
 ### System Monitoring Tools
 
@@ -305,12 +305,13 @@ native Unraid user template. Verify application readiness separately.
 
 ### Network & UPS Tools
 
-| Tool               | Description                                     |
-| ------------------ | ----------------------------------------------- |
-| `get_network_info` | Network interfaces with IPs and traffic stats   |
-| `get_ups_status`   | UPS battery level, load, and runtime            |
-| `get_nut_status`   | Detailed NUT (Network UPS Tools) status/metrics |
-| `get_gpu_metrics`  | GPU utilization, temperature, and memory        |
+| Tool               | Description                                                                                        |
+| ------------------ | -------------------------------------------------------------------------------------------------- |
+| `get_network_info` | Network interfaces with IPs and traffic stats                                                      |
+| `get_ups_status`   | UPS battery level, load, and runtime                                                               |
+| `get_ups_config`   | Built-in `apcupsd` UPS configuration (`dynamix.apcupsd.cfg` + `apcupsd.conf`) & live running state |
+| `get_nut_status`   | Detailed NUT (Network UPS Tools) status/metrics                                                    |
+| `get_gpu_metrics`  | GPU utilization, temperature, and memory                                                           |
 
 ### Notifications & Logs Tools
 
@@ -499,6 +500,7 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 | `service_action`                | Start, stop, or restart a system service                                                               | start, stop, restart — requires `confirm: true`            |
 | `update_system_time`            | Persist timezone, NTP sync, up to 4 NTP servers, or manual date/time via `emhttpd`                     | Requires `confirm: true`                                   |
 | `update_ssh_settings`           | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision & preflight checks     | Destructive — requires `confirm: true`                     |
+| `update_ups_config`             | Persist built-in `apcupsd` UPS configuration with tri-state capacity override & transactional rollback | Destructive — requires `confirm: true`                     |
 | `create_notification`           | Create a system notification with optional `if_unique` deduplication against live unread files         | Non-destructive                                            |
 | `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (with optional `importance`)              | Requires `confirm: true` when `all: true`                  |
 | `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (protects live unread copies)         | Requires `confirm: true` when `all: true`                  |
@@ -552,14 +554,14 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (92 tools)
+### Read-Only Tools (93 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
 ```
 get_system_info, get_array_status, get_hardware_info, get_health_status,
 get_diagnostic_summary, get_registration, get_network_info, get_network_access_urls,
-get_ups_status, get_nut_status, get_gpu_metrics, list_disks, get_disk_info,
+get_ups_status, get_ups_config, get_nut_status, get_gpu_metrics, list_disks, get_disk_info,
 get_disk_settings, list_shares, get_share_config, get_unassigned_devices,
 get_zfs_pools, get_zfs_datasets, get_zfs_snapshots, get_zfs_arc_stats,
 list_containers, list_compose_projects, get_container_info, get_container_config,
@@ -576,7 +578,7 @@ get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (34 tools) — `destructiveHint: true`
+### Destructive Tools (35 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
@@ -611,6 +613,7 @@ These tools make changes that may be difficult or impossible to reverse:
 | `update_all_plugins`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
 | `remove_plugin`                 | —                      | Yes (`confirm: true`, verified HTTP credential)     |
 | `update_ssh_settings`           | —                      | Yes (`confirm: true`)                               |
+| `update_ups_config`             | —                      | Yes (`confirm: true`)                               |
 | `delete_archived_notifications` | —                      | Yes (`confirm: true`)                               |
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.

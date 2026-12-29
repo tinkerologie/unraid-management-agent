@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -135,7 +136,7 @@ func TestUPSCollectorNUTMissingReadingsAreNull(t *testing.T) {
 		"upsc ups-gpu@localhost": "battery.charge: 1\n",
 	})}
 
-	status, err := c.collectNUT()
+	status, err := c.collectNUT(context.Background())
 	if err != nil {
 		t.Fatalf("collectNUT() error = %v", err)
 	}
@@ -191,7 +192,7 @@ func TestUPSCollectorNUTPower(t *testing.T) {
 				"upsc -l localhost":  "ups\n",
 				"upsc ups@localhost": "ups.status: OL\n" + tt.output,
 			})}
-			status, err := c.collectNUT()
+			status, err := c.collectNUT(context.Background())
 			if err != nil {
 				t.Fatalf("collectNUT() error = %v", err)
 			}
@@ -209,7 +210,7 @@ func TestUPSCollectorNUTListFallbackAndErrors(t *testing.T) {
 		"upsc -l":            "ups\n",
 		"upsc ups@localhost": "ups.status: OB\nbattery.charge: 80\n",
 	})}
-	status, err := c.collectNUT()
+	status, err := c.collectNUT(context.Background())
 	if err != nil {
 		t.Fatalf("collectNUT() error = %v", err)
 	}
@@ -223,7 +224,7 @@ func TestUPSCollectorNUTListFallbackAndErrors(t *testing.T) {
 		"device query fails": {"upsc -l localhost": "ups\n"},
 	} {
 		c := &UPSCollector{execOutput: fakeExec(outputs)}
-		if _, err := c.collectNUT(); err == nil {
+		if _, err := c.collectNUT(context.Background()); err == nil {
 			t.Errorf("%s: collectNUT() error = nil, want error", name)
 		}
 	}
@@ -238,7 +239,7 @@ NOMPOWER : 900 Watts
 MODEL    : Back-UPS RS 1500G
 `
 	c := &UPSCollector{execOutput: fakeExec(map[string]string{"apcaccess": full})}
-	status, err := c.collectAPC()
+	status, err := c.collectAPC(context.Background())
 	if err != nil {
 		t.Fatalf("collectAPC() error = %v", err)
 	}
@@ -255,11 +256,11 @@ MODEL    : Back-UPS RS 1500G
 	sparse := "STATUS   : ONLINE\nBCHARGE  : 97.0 Percent\nTIMELEFT : n/a\n"
 	// An absurd TIMELEFT that overflows int once converted to seconds is unknown.
 	c = &UPSCollector{execOutput: fakeExec(map[string]string{"apcaccess": "TIMELEFT : 1e300 Minutes\n"})}
-	if status, err = c.collectAPC(); err != nil || status.RuntimeLeft != nil {
+	if status, err = c.collectAPC(context.Background()); err != nil || status.RuntimeLeft != nil {
 		t.Errorf("collectAPC() overflowing TIMELEFT = %v, %v; want nil runtime", status.RuntimeLeft, err)
 	}
 	c = &UPSCollector{execOutput: fakeExec(map[string]string{"apcaccess": sparse})}
-	status, err = c.collectAPC()
+	status, err = c.collectAPC(context.Background())
 	if err != nil {
 		t.Fatalf("collectAPC() error = %v", err)
 	}
@@ -272,13 +273,13 @@ MODEL    : Back-UPS RS 1500G
 	}
 
 	c = &UPSCollector{execOutput: fakeExec(nil)}
-	if _, err := c.collectAPC(); err == nil {
+	if _, err := c.collectAPC(context.Background()); err == nil {
 		t.Error("collectAPC() error = nil when apcaccess fails")
 	}
 }
 
 func TestUPSCollectorRunDefaultsToExec(t *testing.T) {
-	out, err := (&UPSCollector{}).run("echo", "ok")
+	out, err := (&UPSCollector{}).run(context.Background(), "echo", "ok")
 	if err != nil || strings.TrimSpace(out) != "ok" {
 		t.Errorf("run(echo ok) = %q, %v", out, err)
 	}

@@ -289,6 +289,16 @@ func TestCategorizeMCPTool(t *testing.T) {
 		{"archive_notifications", "notification"},
 		{"unarchive_notifications", "notification"},
 		{"delete_archived_notifications", "notification"},
+		{"get_ups_config", "ups"},
+		{"update_ups_config", "ups"},
+		{"get_ups_status", "ups"},
+		{"get_nut_status", "ups"},
+		{"ups_restart", "ups"},
+		{"nut_status", "ups"},
+		// Ensure substring false positives are not misclassified as "ups"
+		{"get_groups", "system"},
+		{"list_backups", "system"},
+		{"setup_wizard", "system"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -3629,6 +3629,53 @@ Get comprehensive status of all Unraid network services.
 
 ---
 
+### GET /settings/ups
+
+Read Unraid's built-in `apcupsd` UPS configuration by merging `/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg`, `/etc/apcupsd/apcupsd.conf`, Unraid defaults, and live `rc.apcupsd` running state. Returns `503 Service Unavailable` when neither config file exists.
+
+**Response**:
+
+```json
+{
+  "enabled": true,
+  "running": true,
+  "ups_cable": "usb",
+  "custom_ups_cable": "",
+  "ups_type": "usb",
+  "device": "",
+  "override_ups_capacity": 1000,
+  "battery_level": 10,
+  "minutes": 10,
+  "timeout": 0,
+  "kill_ups": false,
+  "nis_ip": "0.0.0.0",
+  "net_server": "on",
+  "ups_name": "",
+  "model_name": "",
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+### PUT /settings/ups
+
+Apply a partial persistent update to Unraid's built-in `apcupsd` configuration (`/etc/apcupsd/apcupsd.conf`, `/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg`, `/etc/rc.d/rc.6` killpower hook, and `/etc/rc.d/rc.apcupsd` daemon lifecycle) with automatic transactional rollback on any write or daemon start failure.
+
+- Requires `Authorization: Bearer <API_TOKEN>` (when `API_TOKEN` is set) and enforces ADR 0005 write lock (`403 Forbidden` when network writes are locked).
+- Rejects empty `{}` payloads, unknown JSON fields, cross-field violations (`custom_ups_cable` required when `ups_cable == "custom"`, `device` required when `ups_type != "usb"`), and directive injection with `400 Bad Request`.
+- Supports tri-state `override_ups_capacity`: omit to preserve current value, pass an integer `>= 0` to set, or pass explicit `null` to clear.
+- Returns `503 Service Unavailable` if `/etc/apcupsd/apcupsd.conf` or `/etc/rc.d/rc.apcupsd` is absent.
+
+**Request Example**:
+
+```bash
+curl -X PUT http://192.168.20.21:8043/api/v1/settings/ups \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"battery_level":20,"minutes":15,"kill_ups":true,"override_ups_capacity":null}'
+```
+
+---
+
 ### GET /array/parity-check/schedule
 
 Get parity check schedule configuration.

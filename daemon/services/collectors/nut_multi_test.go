@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -311,7 +312,7 @@ func TestUPSCollectorNUTDeviceName(t *testing.T) {
 		"upsc -l localhost":  "ups\nups-gpu\nats\n",
 		"upsc ups@localhost": upscSmartUPSX3000,
 	})}
-	status, err := c.collectNUT()
+	status, err := c.collectNUT(context.Background())
 	if err != nil {
 		t.Fatalf("collectNUT() error = %v", err)
 	}
@@ -320,7 +321,7 @@ func TestUPSCollectorNUTDeviceName(t *testing.T) {
 	}
 
 	apc := &UPSCollector{execOutput: fakeExec(map[string]string{"apcaccess": "STATUS   : ONLINE\n"})}
-	status, err = apc.collectAPC()
+	status, err = apc.collectAPC(context.Background())
 	if err != nil {
 		t.Fatalf("collectAPC() error = %v", err)
 	}
