@@ -85,6 +85,8 @@ type Server struct {
 	systemSettingsController *controllers.SystemSettingsController
 	upsConfigMu              sync.RWMutex
 	upsConfigController      *controllers.UPSConfigController
+	arraySlotMu              sync.RWMutex
+	arraySlotController      *controllers.ArraySlotController
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
 
@@ -118,6 +120,16 @@ type Server struct {
 	upsRefreshStopped bool
 	upsRefreshWG      sync.WaitGroup
 	upsRefreshFn      func(ctx context.Context)
+
+	// Coalesced best-effort background refresh of disk and array telemetry after slot changes.
+	diskArrayRefreshMu        sync.Mutex
+	diskArrayRefreshRunning   bool
+	diskArrayRefreshPending   bool
+	diskArrayRefreshStopped   bool
+	diskArrayRefreshNeedDisk  bool
+	diskArrayRefreshNeedArray bool
+	diskArrayRefreshWG        sync.WaitGroup
+	diskArrayRefreshFn        func(ctx context.Context)
 
 	// notificationsPublishMu serializes cache installation and Hub publication
 	// in RefreshNotificationsCache so concurrent refreshes never publish
@@ -161,6 +173,9 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 	})
 	s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{
 		OnUpdated: s.TriggerUPSRefresh,
+	})
+	s.arraySlotController = controllers.NewArraySlotController(controllers.ArraySlotOptions{
+		OnUpdated: s.TriggerDiskAndArrayRefresh,
 	})
 
 	if !ctx.WebSocketDisabled {
@@ -316,6 +331,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/array/parity-check/history", s.handleParityCheckHistory).Methods("GET")
 	api.HandleFunc("/array/parity-check/schedule", s.handleParitySchedule).Methods("GET") // Issue #47
 	api.HandleFunc("/array/clear-disk-stats", s.handleClearDiskStats).Methods("POST")
+	api.HandleFunc("/array/slots/{slot}", s.handleAssignArraySlot).Methods("PUT")
+	api.HandleFunc("/array/slots/{slot}", s.handleUnassignArraySlot).Methods("DELETE")
 	api.HandleFunc("/disks/{id}/spinup", s.handleDiskSpinUp).Methods("POST")
 	api.HandleFunc("/disks/{id}/spindown", s.handleDiskSpinDown).Methods("POST")
 
@@ -635,6 +652,10 @@ func (s *Server) Stop() {
 	s.upsRefreshStopped = true
 	s.upsRefreshMu.Unlock()
 	s.upsRefreshWG.Wait()
+	s.diskArrayRefreshMu.Lock()
+	s.diskArrayRefreshStopped = true
+	s.diskArrayRefreshMu.Unlock()
+	s.diskArrayRefreshWG.Wait()
 	s.communityAppsService.Close()
 	if s.pluginLifecycleService != nil {
 		s.pluginLifecycleService.Close()
@@ -771,6 +792,92 @@ func (s *Server) TriggerUPSRefresh() {
 			s.upsRefreshMu.Unlock()
 		}
 	}()
+}
+
+// TriggerDiskAndArrayRefresh requests best-effort asynchronous refreshes of the
+// disk and array collectors after array slot assignment changes. In Dynamic
+// mode it delegates to the collector manager when active; any collector not
+// handled dynamically falls back to a coalesced background collection pass so
+// the HTTP response is never blocked.
+func (s *Server) TriggerDiskAndArrayRefresh() {
+	if s == nil {
+		return
+	}
+	runDisk := true
+	runArray := true
+	if s.dynamic != nil {
+		if _, ok := s.dynamic.RequestRefresh("disk"); ok {
+			runDisk = false
+		}
+		if _, ok := s.dynamic.RequestRefresh("array"); ok {
+			runArray = false
+		}
+		if !runDisk && !runArray {
+			return
+		}
+	}
+	if s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil {
+		return
+	}
+
+	s.diskArrayRefreshMu.Lock()
+	if s.diskArrayRefreshStopped || s.cancelCtx.Err() != nil {
+		s.diskArrayRefreshMu.Unlock()
+		return
+	}
+	if s.diskArrayRefreshRunning {
+		s.diskArrayRefreshPending = true
+		s.diskArrayRefreshNeedDisk = s.diskArrayRefreshNeedDisk || runDisk
+		s.diskArrayRefreshNeedArray = s.diskArrayRefreshNeedArray || runArray
+		s.diskArrayRefreshMu.Unlock()
+		return
+	}
+	s.diskArrayRefreshRunning = true
+	refreshFn := s.diskArrayRefreshFn
+	s.diskArrayRefreshWG.Add(1)
+	s.diskArrayRefreshMu.Unlock()
+
+	go func(doDisk, doArray bool) {
+		defer s.diskArrayRefreshWG.Done()
+		for {
+			if s.cancelCtx.Err() == nil {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.LogPanicWithStack("Disk/Array background refresh", r)
+						}
+					}()
+					if refreshFn != nil {
+						refreshFn(s.cancelCtx)
+						return
+					}
+					if doDisk && s.cancelCtx.Err() == nil {
+						collectors.NewDiskCollector(s.ctx).Collect()
+					}
+					if doArray && s.cancelCtx.Err() == nil {
+						collectors.NewArrayCollector(s.ctx).Collect()
+					}
+				}()
+			}
+
+			s.diskArrayRefreshMu.Lock()
+			if !s.diskArrayRefreshPending || s.diskArrayRefreshStopped || s.cancelCtx.Err() != nil {
+				s.diskArrayRefreshPending = false
+				s.diskArrayRefreshNeedDisk = false
+				s.diskArrayRefreshNeedArray = false
+				s.diskArrayRefreshRunning = false
+				s.diskArrayRefreshMu.Unlock()
+				return
+			}
+			s.diskArrayRefreshPending = false
+			doDisk = s.diskArrayRefreshNeedDisk
+			doArray = s.diskArrayRefreshNeedArray
+			s.diskArrayRefreshNeedDisk = false
+			s.diskArrayRefreshNeedArray = false
+			refreshFn = s.diskArrayRefreshFn
+			s.diskArrayRefreshMu.Unlock()
+		}
+	}(runDisk, runArray)
 }
 
 func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup) {
@@ -1164,6 +1271,37 @@ func (s *Server) GetUPSConfigController() *controllers.UPSConfigController {
 		})
 	}
 	return s.upsConfigController
+}
+
+// SetArraySlotController injects the controller used by guarded array slot
+// assignment REST endpoints.
+func (s *Server) SetArraySlotController(ctrl *controllers.ArraySlotController) {
+	if ctrl != nil {
+		ctrl.SetOnUpdatedIfNil(s.TriggerDiskAndArrayRefresh)
+	}
+	s.arraySlotMu.Lock()
+	s.arraySlotController = ctrl
+	s.arraySlotMu.Unlock()
+}
+
+// GetArraySlotController returns the shared array slot assignment controller,
+// lazily initializing a single instance if none is currently set.
+func (s *Server) GetArraySlotController() *controllers.ArraySlotController {
+	s.arraySlotMu.RLock()
+	ctrl := s.arraySlotController
+	s.arraySlotMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.arraySlotMu.Lock()
+	defer s.arraySlotMu.Unlock()
+	if s.arraySlotController == nil {
+		s.arraySlotController = controllers.NewArraySlotController(controllers.ArraySlotOptions{
+			OnUpdated: s.TriggerDiskAndArrayRefresh,
+		})
+	}
+	return s.arraySlotController
 }
 
 // SetAgent wires the agent service into the API server.
