@@ -578,10 +578,17 @@ func TestUPSConfigController_UpdatePreservesFilesAndTogglesKillpower(t *testing.
 			t.Errorf("rc.6 missing killpower hook:\n%s", string(rc6Raw))
 		}
 
-		// Verify daemon lifecycle: status -> stop -> start -> status (for verify) -> status (for final read)
+		// Verify daemon lifecycle: status -> stop -> start -> status (no redundant trailing status)
 		calls := env.runner.snapshotCalls()
-		if len(calls) < 4 || calls[0] != "status" || calls[1] != "stop" || calls[2] != "start" || calls[3] != "status" {
-			t.Errorf("unexpected rc.apcupsd call sequence: %v", calls)
+		wantCalls := []string{"status", "stop", "start", "status"}
+		if len(calls) != len(wantCalls) {
+			t.Errorf("unexpected rc.apcupsd call sequence: got %v, want %v", calls, wantCalls)
+		} else {
+			for i := range wantCalls {
+				if calls[i] != wantCalls[i] {
+					t.Errorf("call[%d] = %q, want %q (all=%v)", i, calls[i], wantCalls[i], calls)
+				}
+			}
 		}
 	})
 
@@ -677,6 +684,11 @@ func TestUPSConfigController_UpdatePreservesFilesAndTogglesKillpower(t *testing.
 		}
 		if rc6Info.Mode().Perm() != 0o755 {
 			t.Errorf("rc.6 mode = %o, want 0755", rc6Info.Mode().Perm())
+		}
+		// Disabling a running daemon should only call status -> stop (no redundant trailing status).
+		calls := env.runner.snapshotCalls()
+		if len(calls) != 2 || calls[0] != "status" || calls[1] != "stop" {
+			t.Errorf("unexpected disable rc.apcupsd call sequence: got %v, want [status stop]", calls)
 		}
 	})
 }
@@ -859,10 +871,10 @@ func TestUPSConfigController_TransactionalRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("rc.6 symlink failure rolls back newly created cfg and apcupsd.conf and restarts daemon", func(t *testing.T) {
+	t.Run("rc.6 symlink failure aborts in pre-flight without stopping daemon or modifying files", func(t *testing.T) {
 		env := newUPSTestEnv(t, true, false, true, false)
 		env.runner.running = true
-		// Place a symlink at rc.6 so step 3 fails after step 1 (apcupsd.conf) and step 2 (newly created cfg).
+		// Place a symlink at rc.6 so pre-flight rejects before touching daemon or disk.
 		if err := os.MkdirAll(filepath.Dir(env.rc6Path), 0o755); err != nil {
 			t.Fatalf("mkdir rc.6 dir: %v", err)
 		}
@@ -884,14 +896,54 @@ func TestUPSConfigController_TransactionalRollback(t *testing.T) {
 			t.Fatalf("expected error when rc.6 is a symlink")
 		}
 		if _, statErr := os.Stat(env.pluginCfgPath); !os.IsNotExist(statErr) {
+			t.Errorf("dynamix.apcupsd.cfg must not be created on rc.6 pre-flight failure, statErr=%v", statErr)
+		}
+		gotConf, _ := os.ReadFile(env.confPath)
+		if string(gotConf) != sampleApcupsdConf {
+			t.Errorf("apcupsd.conf must remain untouched after rc.6 pre-flight failure")
+		}
+		if !env.runner.isRunning() {
+			t.Errorf("running daemon must not be stopped on rc.6 pre-flight failure")
+		}
+		if calls := env.runner.snapshotCalls(); len(calls) != 0 {
+			t.Errorf("expected zero rc.apcupsd invocations on rc.6 pre-flight failure, got %v", calls)
+		}
+	})
+
+	t.Run("rc.6 write failure rolls back newly created cfg and apcupsd.conf and restarts daemon", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("read-only directory permission check is bypassed when running as root")
+		}
+		env := newUPSTestEnv(t, true, false, true, true)
+		env.runner.running = true
+
+		// Make rc.6 directory read-only so pre-flight read succeeds, but atomic temp file creation in step 3 fails.
+		rc6Dir := filepath.Dir(env.rc6Path)
+		if err := os.Chmod(rc6Dir, 0o555); err != nil {
+			t.Fatalf("chmod rc.6 dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(rc6Dir, 0o755) })
+
+		enabled := true
+		killUPS := true
+		battery := 20
+		_, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			Enabled:      &enabled,
+			KillUPS:      &killUPS,
+			BatteryLevel: &battery,
+		})
+		if err == nil {
+			t.Fatalf("expected error when rc.6 cannot be written")
+		}
+		if _, statErr := os.Stat(env.pluginCfgPath); !os.IsNotExist(statErr) {
 			t.Errorf("newly created dynamix.apcupsd.cfg must be removed on rc.6 rollback, statErr=%v", statErr)
 		}
 		gotConf, _ := os.ReadFile(env.confPath)
 		if string(gotConf) != sampleApcupsdConf {
-			t.Errorf("apcupsd.conf not restored after rc.6 failure")
+			t.Errorf("apcupsd.conf not restored after rc.6 write failure")
 		}
 		if !env.runner.isRunning() {
-			t.Errorf("previously running daemon must be restarted after rc.6 rollback")
+			t.Errorf("previously running daemon must be restarted after rc.6 write rollback")
 		}
 	})
 
@@ -978,5 +1030,274 @@ func TestUPSConfigController_ConcurrentUpdatesSerialize(t *testing.T) {
 	}
 	if got.BatteryLevel < 10 || got.BatteryLevel > 17 {
 		t.Errorf("final BatteryLevel = %d, want in [10, 17]", got.BatteryLevel)
+	}
+}
+
+func TestPatchRc6Killpower(t *testing.T) {
+	realUnraidRc6 := strings.Join([]string{
+		"#!/bin/sh",
+		"# Unraid shutdown script; apccontrol may be hooked by dynamix.apcupsd",
+		`if [ -x /sbin/poweroff ]; then`,
+		`  cmd="/sbin/poweroff"`,
+		`  echo "Powering off with $cmd"`,
+		"fi",
+		"# /sbin/poweroff",
+		"exec /sbin/poweroff",
+		"  run /sbin/poweroff",
+		"",
+	}, "\n")
+
+	wantEnabled := strings.Join([]string{
+		"#!/bin/sh",
+		"# Unraid shutdown script; apccontrol may be hooked by dynamix.apcupsd",
+		`if [ -x /sbin/poweroff ]; then`,
+		`  cmd="/sbin/poweroff"`,
+		`  echo "Powering off with $cmd"`,
+		"fi",
+		"# /sbin/poweroff",
+		"exec /sbin/poweroff",
+		"  run /etc/apcupsd/apccontrol killpower; /sbin/poweroff",
+		"",
+	}, "\n")
+
+	t.Run("rewrites only direct Unraid run /sbin/poweroff while ignoring comments, tests, assignments, and exec", func(t *testing.T) {
+		got, changed := patchRc6Killpower([]byte(realUnraidRc6), true)
+		if !changed {
+			t.Fatalf("expected changed=true when enabling killpower")
+		}
+		if string(got) != wantEnabled {
+			t.Errorf("patched rc.6 mismatch:\ngot:\n%s\nwant:\n%s", string(got), wantEnabled)
+		}
+
+		// Idempotency: applying enable twice must not double-insert apccontrol killpower.
+		gotAgain, changedAgain := patchRc6Killpower(got, true)
+		if changedAgain {
+			t.Errorf("expected changed=false on second enable")
+		}
+		if string(gotAgain) != wantEnabled {
+			t.Errorf("idempotent enable altered content:\n%s", string(gotAgain))
+		}
+
+		// Disabling cleanly restores "  run /sbin/poweroff" without touching other lines.
+		restored, changedDisable := patchRc6Killpower(got, false)
+		if !changedDisable {
+			t.Fatalf("expected changed=true when disabling killpower")
+		}
+		if string(restored) != realUnraidRc6 {
+			t.Errorf("restored rc.6 mismatch:\ngot:\n%s\nwant:\n%s", string(restored), realUnraidRc6)
+		}
+	})
+
+	t.Run("preserves CRLF, trailing newline absence, flags, and leaves partial path matches untouched", func(t *testing.T) {
+		input := "#!/bin/sh\r\n/sbin/poweroff.bak\r\n  /sbin/poweroff -d -f"
+		want := "#!/bin/sh\r\n/sbin/poweroff.bak\r\n  /etc/apcupsd/apccontrol killpower; /sbin/poweroff -d -f"
+
+		got, changed := patchRc6Killpower([]byte(input), true)
+		if !changed || string(got) != want {
+			t.Fatalf("enable CRLF mismatch: changed=%v\ngot:  %q\nwant: %q", changed, string(got), want)
+		}
+
+		restored, changedDisable := patchRc6Killpower(got, false)
+		if !changedDisable || string(restored) != input {
+			t.Fatalf("disable CRLF mismatch: changed=%v\ngot:  %q\nwant: %q", changedDisable, string(restored), input)
+		}
+	})
+
+	t.Run("does not modify commented killpower lines on disable", func(t *testing.T) {
+		input := "#!/bin/sh\n# /etc/apcupsd/apccontrol killpower; /sbin/poweroff\n  run /sbin/poweroff\n"
+		got, changed := patchRc6Killpower([]byte(input), false)
+		if changed || string(got) != input {
+			t.Errorf("expected commented killpower line to stay untouched: changed=%v got=%q", changed, string(got))
+		}
+	})
+}
+
+func TestValidateUPSDirectiveValue(t *testing.T) {
+	validValues := []string{
+		"940-0625A",
+		"M-04-02-2000",
+		"/dev/ttyUSB0",
+		"/dev/ttyS0",
+		"192.168.1.10:3551",
+		"ups.local:3551",
+		"[::1]:3551",
+		"192.168.1.10:161:APC:private",
+		"192.168.1.10:apc:secret_pass.123",
+	}
+	for _, val := range validValues {
+		t.Run("valid/"+val, func(t *testing.T) {
+			if err := validateUPSDirectiveValue("device", val, maxUPSDeviceLength); err != nil {
+				t.Errorf("validateUPSDirectiveValue(%q) unexpected error: %v", val, err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name  string
+		value string
+	}{
+		{name: "command substitution", value: "$(id)"},
+		{name: "backticks", value: "`reboot`"},
+		{name: "inline space and hash", value: "940-0625A #x"},
+		{name: "embedded hash", value: "940-0625A#x"},
+		{name: "semicolon", value: "foo;bar"},
+		{name: "pipe", value: "foo|bar"},
+		{name: "ampersand", value: "foo&bar"},
+		{name: "dollar variable", value: "$HOME"},
+		{name: "space", value: "foo bar"},
+		{name: "tab", value: "foo\tbar"},
+		{name: "nbsp unicode space", value: "foo\u00a0bar"},
+		{name: "unicode line separator U+2028", value: "foo\u2028bar"},
+		{name: "unicode paragraph separator U+2029", value: "foo\u2029bar"},
+		{name: "LF", value: "foo\nbar"},
+		{name: "CR", value: "foo\rbar"},
+		{name: "NUL", value: "foo\x00bar"},
+		{name: "DEL", value: "foo\x7fbar"},
+		{name: "C1 control NEL", value: "foo\u0085bar"},
+		{name: "double quote", value: `foo"bar`},
+		{name: "single quote", value: `foo'bar`},
+		{name: "backslash", value: `foo\bar`},
+		{name: "invalid UTF-8", value: "foo\xffbar"},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			err := validateUPSDirectiveValue("device", tc.value, maxUPSDeviceLength)
+			if !errors.Is(err, ErrInvalidRequest) {
+				t.Errorf("validateUPSDirectiveValue(%q) err = %v, want ErrInvalidRequest", tc.value, err)
+			}
+		})
+	}
+}
+
+func TestSplitApcupsdDirective_InlineComments(t *testing.T) {
+	tests := []struct {
+		line    string
+		wantKey string
+		wantVal string
+	}{
+		{line: "UPSCABLE usb # default", wantKey: "UPSCABLE", wantVal: "usb"},
+		{line: "UPSCABLE usb\t# tabbed comment", wantKey: "UPSCABLE", wantVal: "usb"},
+		{line: "DEVICE # empty device", wantKey: "DEVICE", wantVal: ""},
+		{line: "DEVICE   # spaced empty", wantKey: "DEVICE", wantVal: ""},
+		{line: "UPSNAME MyUPS#1", wantKey: "UPSNAME", wantVal: "MyUPS#1"},
+		{line: "UPSNAME MyUPS#1 # trailing comment", wantKey: "UPSNAME", wantVal: "MyUPS#1"},
+		{line: "BATTERYLEVEL 15 # percent", wantKey: "BATTERYLEVEL", wantVal: "15"},
+		{line: "DEVICE", wantKey: "DEVICE", wantVal: ""},
+	}
+	for _, tc := range tests {
+		key, val := splitApcupsdDirective(tc.line)
+		if key != tc.wantKey || val != tc.wantVal {
+			t.Errorf("splitApcupsdDirective(%q) = (%q, %q), want (%q, %q)", tc.line, key, val, tc.wantKey, tc.wantVal)
+		}
+	}
+
+	// Verify end-to-end parsing in mergeUPSConfig treats "UPSCABLE usb # default" as usb, not custom.
+	conf := []byte("## apcupsd.conf v1.1 ##\nUPSCABLE usb # default\nUPSTYPE usb # default\nDEVICE # none\nUPSNAME Lab#1 # main\n")
+	cfg := mergeUPSConfig(conf, true, nil, false)
+	if cfg.UPSCable != "usb" || cfg.CustomUPSCable != "" {
+		t.Errorf("got cable=%q custom=%q, want usb / empty", cfg.UPSCable, cfg.CustomUPSCable)
+	}
+	if cfg.UPSType != "usb" || cfg.Device != "" {
+		t.Errorf("got type=%q device=%q, want usb / empty", cfg.UPSType, cfg.Device)
+	}
+	if cfg.UPSName != "Lab#1" {
+		t.Errorf("got ups_name=%q, want Lab#1", cfg.UPSName)
+	}
+}
+
+func TestMergeUPSConfig_ClearsStaleDeviceWhenUPSTypeUSB(t *testing.T) {
+	t.Run("dynamix.apcupsd.cfg UPSTYPE=usb without DEVICE key clears stale apcupsd.conf DEVICE", func(t *testing.T) {
+		conf := []byte("## apcupsd.conf v1.1 ##\nUPSCABLE smart\nUPSTYPE apcsmart\nDEVICE /dev/ttyS0\n")
+		dynCfg := []byte("SERVICE=\"enable\"\nUPSCABLE=\"usb\"\nUPSTYPE=\"usb\"\n")
+
+		cfg := mergeUPSConfig(conf, true, dynCfg, true)
+		if cfg.UPSType != "usb" {
+			t.Errorf("UPSType = %q, want usb", cfg.UPSType)
+		}
+		if cfg.Device != "" {
+			t.Errorf("Device = %q, want empty string when UPSType is usb", cfg.Device)
+		}
+	})
+
+	t.Run("apcupsd.conf UPSTYPE=usb with stale DEVICE also clears Device", func(t *testing.T) {
+		conf := []byte("## apcupsd.conf v1.1 ##\nUPSCABLE usb\nUPSTYPE usb\nDEVICE /dev/ttyS0\n")
+
+		cfg := mergeUPSConfig(conf, true, nil, false)
+		if cfg.UPSType != "usb" || cfg.Device != "" {
+			t.Errorf("got type=%q device=%q, want usb / empty", cfg.UPSType, cfg.Device)
+		}
+	})
+}
+
+func TestUPSConfigController_RollbackGivesEachCommandIndependentTimeout(t *testing.T) {
+	env := newUPSTestEnv(t, true, true, true, true)
+	env.runner.running = true
+
+	var mu sync.Mutex
+	var startCount int
+	var rollbackDeadlines []time.Duration
+	origExec := env.runner.exec
+
+	execFn := func(ctx context.Context, cmd string, args ...string) (string, error) {
+		mu.Lock()
+		action := ""
+		if len(args) > 0 {
+			action = args[0]
+		}
+		if action == "start" {
+			startCount++
+			if startCount == 1 {
+				mu.Unlock()
+				return "Starting apcupsd... Failed.\n", errors.New("exit status 1")
+			}
+		}
+		isRollbackPhase := startCount >= 1
+		mu.Unlock()
+
+		if isRollbackPhase {
+			if ctx.Err() != nil {
+				t.Errorf("rollback command %q received canceled context: %v", action, ctx.Err())
+			}
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				t.Errorf("rollback command %q missing per-command deadline", action)
+			} else {
+				remaining := time.Until(deadline)
+				mu.Lock()
+				rollbackDeadlines = append(rollbackDeadlines, remaining)
+				mu.Unlock()
+			}
+		}
+		return origExec(ctx, cmd, args...)
+	}
+
+	ctrl := NewUPSConfigController(UPSConfigOptions{
+		PluginCfgPath: env.pluginCfgPath,
+		ConfPath:      env.confPath,
+		RcScriptPath:  env.rcScriptPath,
+		Rc6Path:       env.rc6Path,
+		ExecOutput:    execFn,
+		Now:           func() time.Time { return env.now },
+	})
+
+	// Supply a caller context with a short 2-second deadline to ensure rollback
+	// commands each get their own full apcupsdCommandTimeout (~20s), NOT inherited from caller.
+	shortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	battery := 33
+	_, err := ctrl.UpdateUPSConfig(shortCtx, &dto.UPSConfigUpdateRequest{
+		BatteryLevel: &battery,
+	})
+	if err == nil {
+		t.Fatalf("expected error on start failure")
+	}
+	if len(rollbackDeadlines) < 3 {
+		t.Fatalf("expected at least 3 rollback commands (stop, start, status), got %d", len(rollbackDeadlines))
+	}
+	for i, rem := range rollbackDeadlines {
+		if rem < 15*time.Second {
+			t.Errorf("rollback command[%d] deadline remaining = %v, expected independent ~%v budget", i, rem, apcupsdCommandTimeout)
+		}
 	}
 }

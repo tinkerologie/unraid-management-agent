@@ -462,17 +462,16 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Settings Tools
 
-| Tool                  | Description                                                                                     |
-| --------------------- | ----------------------------------------------------------------------------------------------- |
-| `get_system_settings` | System-wide configuration settings                                                              |
-| `get_system_time`     | Current UTC time, configured timezone, NTP enabled/running state, and 4 positional NTP servers  |
-| `list_timezones`      | Selectable Unraid timezones parsed from Unraid's timezone table (`value` IANA ID + `label`)     |
-| `get_ssh_settings`    | Persistent SSH configuration (`enabled`, `port`) and live `sshd` daemon `running` status        |
-| `get_ups_config`      | Built-in `apcupsd` UPS configuration (merged config files + defaults) and live `running` status |
-| `get_docker_settings` | Docker daemon settings                                                                          |
-| `get_vm_settings`     | VM manager settings                                                                             |
-| `get_disk_settings`   | Disk configuration settings                                                                     |
-| `get_share_config`    | Share-specific configuration                                                                    |
+| Tool                  | Description                                                                                    |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| `get_system_settings` | System-wide configuration settings                                                             |
+| `get_system_time`     | Current UTC time, configured timezone, NTP enabled/running state, and 4 positional NTP servers |
+| `list_timezones`      | Selectable Unraid timezones parsed from Unraid's timezone table (`value` IANA ID + `label`)    |
+| `get_ssh_settings`    | Persistent SSH configuration (`enabled`, `port`) and live `sshd` daemon `running` status       |
+| `get_docker_settings` | Docker daemon settings                                                                         |
+| `get_vm_settings`     | VM manager settings                                                                            |
+| `get_disk_settings`   | Disk configuration settings                                                                    |
+| `get_share_config`    | Share-specific configuration                                                                   |
 
 ### Control Tools (Require Confirmation)
 

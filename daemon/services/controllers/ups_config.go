@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -225,6 +226,16 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 			cfgMode = defaultApcupsdCfgMode
 		}
 
+		// Pre-flight rc.6 before stopping the daemon so symlink/non-regular/oversized
+		// errors abort without disrupting a running apcupsd instance.
+		rc6Bytes, rc6Exists, rc6Mode, err := readRegularFileOptional(c.rc6Path, maxUPSConfigFileSize)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read rc.6: %w", err)
+		}
+		if rc6Mode == 0 {
+			rc6Mode = defaultRc6FileMode
+		}
+
 		current := mergeUPSConfig(confBytes, true, cfgBytes, cfgExists)
 		target, err := computeTargetUPSConfig(current, req)
 		if err != nil {
@@ -244,8 +255,9 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 		)
 
 		rollback := func(cause error) error {
-			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), apcupsdCommandTimeout)
-			defer rbCancel()
+			// Pass a non-canceled context directly; stopDaemon, isRunning, and
+			// startAndVerifyDaemon each enforce their own per-command timeout.
+			rbCtx := context.WithoutCancel(ctx)
 
 			var rollbackErrs []string
 
@@ -310,14 +322,7 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 		})
 
 		// Step 3: Atomically update rc.6 killpower hook when present.
-		rc6Bytes, rc6Exists, rc6Mode, rc6Err := readRegularFileOptional(c.rc6Path, maxUPSConfigFileSize)
-		if rc6Err != nil {
-			return nil, rollback(fmt.Errorf("failed to read rc.6: %w", rc6Err))
-		}
 		if rc6Exists {
-			if rc6Mode == 0 {
-				rc6Mode = defaultRc6FileMode
-			}
 			patchedRc6, changed := patchRc6Killpower(rc6Bytes, target.Enabled && target.KillUPS)
 			if changed {
 				if err := writeUPSFileAtomic(c.rc6Path, patchedRc6, rc6Mode, false); err != nil {
@@ -342,7 +347,7 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 		}
 
 		refreshed := mergeUPSConfig(patchedConf, true, patchedCfg, true)
-		refreshed.Running = c.isRunning(ctx)
+		refreshed.Running = target.Enabled
 		refreshed.Timestamp = c.now().UTC()
 		return refreshed, nil
 	}()
@@ -399,14 +404,15 @@ func validateUPSDirectiveValue(field, value string, maxLen int) error {
 	if !utf8.ValidString(value) {
 		return fmt.Errorf("%w: %s contains invalid UTF-8", ErrInvalidRequest, field)
 	}
-	if strings.HasPrefix(strings.TrimSpace(value), "#") {
-		return fmt.Errorf("%w: %s must not start with '#'", ErrInvalidRequest, field)
-	}
 	for _, r := range value {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return fmt.Errorf("%w: %s contains disallowed control character", ErrInvalidRequest, field)
 		}
-		if r == '"' || r == '\'' || r == '\\' {
+		if unicode.IsSpace(r) || r == '\u2028' || r == '\u2029' {
+			return fmt.Errorf("%w: %s must not contain whitespace", ErrInvalidRequest, field)
+		}
+		switch r {
+		case '#', '"', '\'', '\\', '`', '$', ';', '|', '&':
 			return fmt.Errorf("%w: %s contains disallowed character %q", ErrInvalidRequest, field, r)
 		}
 	}
@@ -614,6 +620,9 @@ func readRegularFileOptional(path string, maxSize int64) ([]byte, bool, os.FileM
 	if err != nil {
 		return nil, false, 0, err
 	}
+	if !os.SameFile(info, stat) {
+		return nil, false, 0, fmt.Errorf("file changed during open: %s", path)
+	}
 	if !stat.Mode().IsRegular() {
 		return nil, false, 0, fmt.Errorf("refusing to read non-regular file: %s", path)
 	}
@@ -629,7 +638,7 @@ func readRegularFileOptional(path string, maxSize int64) ([]byte, bool, os.FileM
 		return nil, false, 0, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxSize, path)
 	}
 
-	return data, true, info.Mode().Perm(), nil
+	return data, true, stat.Mode().Perm(), nil
 }
 
 func writeUPSFileAtomic(path string, data []byte, mode os.FileMode, tolerateChmodErr bool) error {
@@ -857,20 +866,94 @@ func patchDynamixApcupsdCfg(orig []byte, target *dto.UPSConfig) []byte {
 	return out.Bytes()
 }
 
-func patchRc6Killpower(orig []byte, enableKillpower bool) ([]byte, bool) {
-	if enableKillpower {
-		if bytes.Contains(orig, []byte(rc6ApccontrolSubstring)) {
-			return orig, false
-		}
-		patched := bytes.ReplaceAll(orig, []byte(rc6PoweroffCmd), []byte(rc6KillpowerCmd))
-		return patched, !bytes.Equal(orig, patched)
+func matchRc6PoweroffLine(raw string) (int, bool) {
+	i := 0
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	rest := raw[i:]
+	if rest == "" || rest[0] == '#' {
+		return -1, false
 	}
 
-	if !bytes.Contains(orig, []byte(rc6KillpowerCmd)) {
+	// Accept Unraid's "run /sbin/poweroff" wrapper in addition to standalone "/sbin/poweroff".
+	if strings.HasPrefix(rest, "run") && len(rest) > 3 && (rest[3] == ' ' || rest[3] == '\t') {
+		i += 3
+		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+			i++
+		}
+		rest = raw[i:]
+	}
+
+	if !strings.HasPrefix(rest, rc6PoweroffCmd) {
+		return -1, false
+	}
+	after := rest[len(rc6PoweroffCmd):]
+	if after != "" && after[0] != ' ' && after[0] != '\t' {
+		return -1, false
+	}
+	return i, true
+}
+
+func patchRc6Killpower(orig []byte, enableKillpower bool) ([]byte, bool) {
+	lines := splitTextLines(orig)
+	if len(lines) == 0 {
 		return orig, false
 	}
-	patched := bytes.ReplaceAll(orig, []byte(rc6KillpowerCmd), []byte(rc6PoweroffCmd))
-	return patched, !bytes.Equal(orig, patched)
+
+	if enableKillpower {
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line.raw)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.Contains(line.raw, rc6ApccontrolSubstring) {
+				return orig, false
+			}
+		}
+
+		var out bytes.Buffer
+		out.Grow(len(orig) + 64)
+		changed := false
+		for _, line := range lines {
+			if idx, ok := matchRc6PoweroffLine(line.raw); ok {
+				out.WriteString(line.raw[:idx])
+				out.WriteString(rc6KillpowerCmd)
+				out.WriteString(line.raw[idx+len(rc6PoweroffCmd):])
+				out.WriteString(line.eol)
+				changed = true
+				continue
+			}
+			out.WriteString(line.raw)
+			out.WriteString(line.eol)
+		}
+		if !changed {
+			return orig, false
+		}
+		return out.Bytes(), true
+	}
+
+	var out bytes.Buffer
+	out.Grow(len(orig))
+	changed := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line.raw)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") && strings.Contains(line.raw, rc6KillpowerCmd) {
+			replaced := strings.ReplaceAll(line.raw, rc6KillpowerCmd, rc6PoweroffCmd)
+			if replaced != line.raw {
+				changed = true
+			}
+			out.WriteString(replaced)
+			out.WriteString(line.eol)
+			continue
+		}
+		out.WriteString(line.raw)
+		out.WriteString(line.eol)
+	}
+	if !changed {
+		return orig, false
+	}
+	return out.Bytes(), true
 }
 
 func mergeUPSConfig(confBytes []byte, confExists bool, cfgBytes []byte, cfgExists bool) *dto.UPSConfig {
@@ -979,6 +1062,13 @@ func mergeUPSConfig(confBytes []byte, confExists bool, cfgBytes []byte, cfgExist
 		}
 	}
 
+	if cfg.UPSCable != "custom" {
+		cfg.CustomUPSCable = ""
+	}
+	if cfg.UPSType == "usb" {
+		cfg.Device = ""
+	}
+
 	return cfg
 }
 
@@ -1002,7 +1092,15 @@ func splitApcupsdDirective(trimmed string) (string, string) {
 	if idx < 0 {
 		return trimmed, ""
 	}
-	return trimmed[:idx], strings.TrimSpace(trimmed[idx+1:])
+	key := trimmed[:idx]
+	rest := trimmed[idx:]
+	for i := 1; i < len(rest); i++ {
+		if rest[i] == '#' && (rest[i-1] == ' ' || rest[i-1] == '\t') {
+			rest = rest[:i]
+			break
+		}
+	}
+	return key, strings.TrimSpace(rest)
 }
 
 func parseDynamixLineKey(raw string) (string, bool) {

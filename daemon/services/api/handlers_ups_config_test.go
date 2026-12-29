@@ -434,3 +434,99 @@ func TestUPSConfigHTTP_DynamicModeTriggersUPSCollectorRefresh(t *testing.T) {
 	}
 	t.Fatalf("expected dynamic collector manager to run ups refresh, runs=%d", fd.runs.Load())
 }
+
+func TestUPSRefresh_StopRaceAndPanicRecovery(t *testing.T) {
+	t.Run("TriggerUPSRefresh concurrent with and after Stop never panics or leaks", func(t *testing.T) {
+		for range 16 {
+			ctx := &domain.Context{Hub: domain.NewEventBus(16)}
+			server := NewServer(ctx)
+
+			var runs atomic.Int32
+			server.upsRefreshFn = func(refreshCtx context.Context) {
+				runs.Add(1)
+				select {
+				case <-refreshCtx.Done():
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+
+			var wg sync.WaitGroup
+			startCh := make(chan struct{})
+			for range 8 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-startCh
+					for range 10 {
+						server.TriggerUPSRefresh()
+					}
+				}()
+			}
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				time.Sleep(time.Millisecond)
+				server.Stop()
+			}()
+
+			close(startCh)
+			wg.Wait()
+
+			// Calling TriggerUPSRefresh after Stop must be a safe no-op.
+			before := runs.Load()
+			server.TriggerUPSRefresh()
+			time.Sleep(5 * time.Millisecond)
+			if got := runs.Load(); got != before {
+				t.Fatalf("TriggerUPSRefresh ran after Stop(): before=%d after=%d", before, got)
+			}
+		}
+	})
+
+	t.Run("panic during background refresh is recovered without leaving refresh stuck", func(t *testing.T) {
+		ctx := &domain.Context{Hub: domain.NewEventBus(16)}
+		server := NewServer(ctx)
+		t.Cleanup(func() { server.Stop() })
+
+		var calls atomic.Int32
+		secondDone := make(chan struct{}, 1)
+		firstDone := make(chan struct{}, 1)
+
+		server.upsRefreshFn = func(_ context.Context) {
+			n := calls.Add(1)
+			if n == 1 {
+				defer func() { firstDone <- struct{}{} }()
+				panic("simulated UPS collector panic")
+			}
+			secondDone <- struct{}{}
+		}
+
+		server.TriggerUPSRefresh()
+		select {
+		case <-firstDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("first refresh call never executed")
+		}
+
+		// Wait briefly for the goroutine to release upsRefreshRunning.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			server.upsRefreshMu.Lock()
+			running := server.upsRefreshRunning
+			server.upsRefreshMu.Unlock()
+			if !running {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+
+		// A subsequent refresh must execute cleanly (not stuck behind upsRefreshRunning=true).
+		server.TriggerUPSRefresh()
+		select {
+		case <-secondDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("subsequent TriggerUPSRefresh did not run after panic recovery")
+		}
+	})
+}

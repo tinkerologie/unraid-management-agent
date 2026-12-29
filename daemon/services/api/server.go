@@ -115,6 +115,7 @@ type Server struct {
 	upsRefreshMu      sync.Mutex
 	upsRefreshRunning bool
 	upsRefreshPending bool
+	upsRefreshStopped bool
 	upsRefreshWG      sync.WaitGroup
 	upsRefreshFn      func(ctx context.Context)
 
@@ -630,6 +631,9 @@ func (s *Server) Stop() {
 		}
 	}
 	s.dockerUpdatesRefreshWG.Wait()
+	s.upsRefreshMu.Lock()
+	s.upsRefreshStopped = true
+	s.upsRefreshMu.Unlock()
 	s.upsRefreshWG.Wait()
 	s.communityAppsService.Close()
 	if s.pluginLifecycleService != nil {
@@ -718,11 +722,15 @@ func (s *Server) TriggerUPSRefresh() {
 			return
 		}
 	}
-	if s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil || s.cancelCtx.Err() != nil {
+	if s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil {
 		return
 	}
 
 	s.upsRefreshMu.Lock()
+	if s.upsRefreshStopped || s.cancelCtx.Err() != nil {
+		s.upsRefreshMu.Unlock()
+		return
+	}
 	if s.upsRefreshRunning {
 		s.upsRefreshPending = true
 		s.upsRefreshMu.Unlock()
@@ -735,17 +743,33 @@ func (s *Server) TriggerUPSRefresh() {
 
 	go func() {
 		defer s.upsRefreshWG.Done()
+		defer func() {
+			if r := recover(); r != nil {
+				logger.LogPanicWithStack("UPS background refresh goroutine", r)
+				s.upsRefreshMu.Lock()
+				s.upsRefreshPending = false
+				s.upsRefreshRunning = false
+				s.upsRefreshMu.Unlock()
+			}
+		}()
 		for {
 			if s.cancelCtx.Err() == nil {
-				if refreshFn != nil {
-					refreshFn(s.cancelCtx)
-				} else {
-					collectors.NewUPSCollector(s.ctx).Collect()
-				}
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.LogPanicWithStack("UPS background refresh", r)
+						}
+					}()
+					if refreshFn != nil {
+						refreshFn(s.cancelCtx)
+					} else {
+						collectors.NewUPSCollector(s.ctx).Collect()
+					}
+				}()
 			}
 
 			s.upsRefreshMu.Lock()
-			if !s.upsRefreshPending || s.cancelCtx.Err() != nil {
+			if !s.upsRefreshPending || s.upsRefreshStopped || s.cancelCtx.Err() != nil {
 				s.upsRefreshPending = false
 				s.upsRefreshRunning = false
 				s.upsRefreshMu.Unlock()
