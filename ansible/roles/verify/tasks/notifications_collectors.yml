@@ -40,7 +40,14 @@
     running_collectors: "{{ enabled_collectors | selectattr('status', 'eq', 'running') | list }}"
   ansible.builtin.assert:
     that:
+      - all_collectors.json.mode is defined
+      - all_collectors.json.mode == collection_mode
       - collectors | length >= 5
       - enabled_collectors | length >= 3
-    fail_msg: "Collector status check: only {{ enabled_collectors | length }}/{{ collectors | length }} enabled"
-    success_msg: "Collectors: {{ running_collectors | length }} running, {{ enabled_collectors | length }} enabled, {{ collectors | length }} total ({{ collectors | map(attribute='name') | join(', ') }})"
+    fail_msg: >-
+      Collector status check failed: mode={{ all_collectors.json.mode | default('unset') }}
+      (expected {{ collection_mode }}), {{ enabled_collectors | length }}/{{ collectors | length }} enabled
+    success_msg: >-
+      Collectors (mode={{ all_collectors.json.mode }}):
+      {{ running_collectors | length }} running, {{ enabled_collectors | length }} enabled,
+      {{ collectors | length }} total ({{ collectors | map(attribute='name') | join(', ') }})

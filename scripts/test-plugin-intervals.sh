@@ -189,3 +189,21 @@ for pair in '<unset>:manual' 'dynamic:dynamic' 'manual:manual' 'Dynamic:manual' 
     [ "$got" = "$want" ] || fail "COLLECTION_MODE='$value': daemon got '$got', want '$want'"
 done
 echo "✓ COLLECTION_MODE reaches the daemon as dynamic or manual only; unset and invalid values become manual"
+
+# Fresh bootstrap (#459): when config.cfg does not exist yet, start creates it
+# with COLLECTION_MODE="dynamic" and launches the daemon in dynamic mode.
+rm -f "$SANDBOX/config/config.cfg" "$SANDBOX/env.out"
+# shellcheck disable=SC2046 # intentional word-splitting of -u VAR pairs
+env -u COLLECTION_MODE $(printf -- '-u %s ' "${INTERVALS[@]}") PATH="$SANDBOX/bin:$PATH" \
+    bash "$SANDBOX/scripts/start" >/dev/null
+for _ in $(seq 1 50); do
+    [ -s "$SANDBOX/env.out" ] && break
+    sleep 0.1
+done
+[ -s "$SANDBOX/env.out" ] || fail "fresh bootstrap: start script did not launch the daemon"
+[ -f "$SANDBOX/config/config.cfg" ] || fail "fresh bootstrap: start script did not create config.cfg"
+[ "$(cfg_value PORT "$SANDBOX/config/config.cfg")" = "8043" ] || fail "fresh bootstrap: config.cfg missing PORT=\"8043\""
+[ "$(cfg_value COLLECTION_MODE "$SANDBOX/config/config.cfg")" = "dynamic" ] || fail "fresh bootstrap: config.cfg missing COLLECTION_MODE=\"dynamic\""
+got=$(sed -n 's/^COLLECTION_MODE=//p' "$SANDBOX/env.out")
+[ "$got" = "dynamic" ] || fail "fresh bootstrap: daemon got COLLECTION_MODE='$got', want 'dynamic'"
+echo "✓ fresh bootstrap creates config.cfg with COLLECTION_MODE=\"dynamic\" and launches daemon in dynamic mode"

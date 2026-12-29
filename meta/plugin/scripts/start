@@ -11,6 +11,7 @@ mkdir -p "/boot/config/plugins/$PLUGIN"
 if [ ! -f "$CONFIG_FILE" ]; then
     cat > "$CONFIG_FILE" << 'EOF'
 PORT="8043"
+COLLECTION_MODE="dynamic"
 EOF
 fi
 
