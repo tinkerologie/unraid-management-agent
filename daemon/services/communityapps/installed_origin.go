@@ -14,6 +14,14 @@ const (
 	dockerManagedValue = "dockerman"
 )
 
+// UserTemplatesDir returns the host path to Docker Manager's native user templates directory.
+func (s *Service) UserTemplatesDir() string {
+	if s == nil {
+		return ""
+	}
+	return filepath.Join(s.hostRoot, userTemplatesDir)
+}
+
 // InstalledCatalogLink reads only the standard link from the native user
 // template of a Docker Manager container. An empty result means unknown origin.
 func (s *Service) InstalledCatalogLink(ctx context.Context, name string, labels map[string]string) string {

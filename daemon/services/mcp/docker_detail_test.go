@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -61,5 +63,104 @@ func TestGetContainerInfoUsesLiveDockerIdentityAndNativeTemplate(t *testing.T) {
 	_, failed := callToolJSON(t, cs, "get_container_info", map[string]any{"container_id": "unreadable"})
 	if failed != "Docker container information unavailable" {
 		t.Fatalf("MCP did not report a Docker inspection failure: %s", failed)
+	}
+}
+
+func TestMCPContainerTemplateMetadataAndLogSize(t *testing.T) {
+	logDir := t.TempDir()
+	primaryLog := filepath.Join(logDir, "heimdall-json.log")
+	if err := os.WriteFile(primaryLog, make([]byte, 200), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primaryLog+".1", make([]byte, 125), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	heimdallJSON, _ := json.Marshal(map[string]any{
+		"Id":      "2222222222220001",
+		"Name":    "/heimdall",
+		"Image":   "sha256:img1",
+		"LogPath": primaryLog,
+		"SizeRw":  512,
+		"State":   map[string]any{"Status": "running"},
+		"Config": map[string]any{
+			"Image":  "lscr.io/linuxserver/heimdall",
+			"Labels": map[string]any{"net.unraid.docker.managed": "dockerman"},
+		},
+	})
+	composeJSON, _ := json.Marshal(map[string]any{
+		"Id":      "3333333333330001",
+		"Name":    "/composeweb",
+		"Image":   "sha256:img2",
+		"LogPath": "",
+		"State":   map[string]any{"Status": "running"},
+		"Config": map[string]any{
+			"Image":  "nginx:latest",
+			"Labels": map[string]any{"com.docker.compose.project": "web"},
+		},
+	})
+
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"heimdall":   string(heimdallJSON),
+		"composeweb": string(composeJSON),
+	})
+
+	root := t.TempDir()
+	const filename = "boot/config/plugins/dockerMan/templates-user/my-heimdall.xml"
+	communityappstest.WriteFile(t, root, filename, `<Container>
+		<Name>heimdall</Name>
+		<WebUI>https://heimdall.example.com/</WebUI>
+		<Support>https://forums.unraid.net/heimdall</Support>
+		<Project>https://heimdall.site/</Project>
+		<Registry>https://ghcr.io/linuxserver/heimdall</Registry>
+		<Shell>bash</Shell>
+	</Container>`)
+
+	ctx := &domain.Context{ReadOnly: true}
+	apiServer := api.NewServer(ctx)
+	apiServer.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	server := NewServer(ctx, apiServer)
+	if err := server.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	cs, cleanup := connectClientToServer(t, server)
+	defer cleanup()
+
+	_, infoRaw := callToolJSON(t, cs, "get_container_info", map[string]any{"container_id": "heimdall"})
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal([]byte(infoRaw), &detail); err != nil {
+		t.Fatalf("unmarshal get_container_info: %v (%s)", err, infoRaw)
+	}
+	if detail.ManagedBy != dto.ContainerManagedByDockerMan || detail.IsOrphaned ||
+		detail.WebUIURL != "https://heimdall.example.com/" ||
+		detail.SupportURL != "https://forums.unraid.net/heimdall" ||
+		detail.ProjectURL != "https://heimdall.site/" ||
+		detail.RegistryURL != "https://ghcr.io/linuxserver/heimdall" ||
+		detail.Shell != "bash" ||
+		!strings.HasSuffix(detail.TemplatePath, "my-heimdall.xml") {
+		t.Fatalf("MCP get_container_info missing template metadata: %+v", detail.ContainerInfo)
+	}
+
+	_, composeRaw := callToolJSON(t, cs, "get_container_info", map[string]any{"container_id": "composeweb"})
+	var composeDetail dto.ContainerDetail
+	if err := json.Unmarshal([]byte(composeRaw), &composeDetail); err != nil {
+		t.Fatalf("unmarshal compose get_container_info: %v (%s)", err, composeRaw)
+	}
+	if composeDetail.ManagedBy != dto.ContainerManagedByCompose || composeDetail.IsOrphaned {
+		t.Fatalf("MCP compose origin = (%q, orphaned=%v), want (compose, false)", composeDetail.ManagedBy, composeDetail.IsOrphaned)
+	}
+
+	_, sizeRaw := callToolJSON(t, cs, "get_container_size", map[string]any{"container_id": "heimdall"})
+	var sizeInfo dto.ContainerSizeInfo
+	if err := json.Unmarshal([]byte(sizeRaw), &sizeInfo); err != nil {
+		t.Fatalf("unmarshal get_container_size: %v (%s)", err, sizeRaw)
+	}
+	if sizeInfo.SizeLog == nil || *sizeInfo.SizeLog != 325 {
+		t.Fatalf("MCP get_container_size size_log_bytes = %v, want 325 (raw: %s)", sizeInfo.SizeLog, sizeRaw)
+	}
+
+	_, noLogRaw := callToolJSON(t, cs, "get_container_size", map[string]any{"container_id": "composeweb"})
+	if strings.Contains(noLogRaw, "size_log_bytes") {
+		t.Fatalf("MCP get_container_size unexpectedly included size_log_bytes: %s", noLogRaw)
 	}
 }
