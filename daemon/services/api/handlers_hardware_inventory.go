@@ -46,8 +46,10 @@ func (s *Server) GetHardwareInventoryProvider() *collectors.HardwareInventoryPro
 //	@Success		200			{object}	dto.PCIDeviceList	"List of host PCI devices"
 //	@Failure		400			{object}	dto.Response		"Invalid vfio_only query parameter"
 //	@Failure		401			{object}	dto.Response		"Unauthorized"
+//	@Failure		408			{object}	dto.Response		"Request canceled"
 //	@Failure		500			{object}	dto.Response		"Internal error reading PCI devices"
 //	@Failure		503			{object}	dto.Response		"PCI sysfs inventory source unavailable"
+//	@Failure		504			{object}	dto.Response		"Request timed out"
 //	@Router			/hardware/pci [get]
 func (s *Server) handleHardwarePCI(w http.ResponseWriter, r *http.Request) {
 	logger.Debug("API: Getting host PCI devices")
@@ -93,8 +95,10 @@ func (s *Server) handleHardwarePCI(w http.ResponseWriter, r *http.Request) {
 //	@Produce		json
 //	@Success		200	{object}	dto.USBDeviceList	"List of attached host USB devices"
 //	@Failure		401	{object}	dto.Response		"Unauthorized"
+//	@Failure		408	{object}	dto.Response		"Request canceled"
 //	@Failure		500	{object}	dto.Response		"Internal error reading USB devices"
 //	@Failure		503	{object}	dto.Response		"USB sysfs inventory source unavailable"
+//	@Failure		504	{object}	dto.Response		"Request timed out"
 //	@Router			/hardware/usb [get]
 func (s *Server) handleHardwareUSB(w http.ResponseWriter, r *http.Request) {
 	logger.Debug("API: Getting host USB devices")

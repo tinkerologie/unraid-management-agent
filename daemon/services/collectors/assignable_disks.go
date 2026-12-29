@@ -7,14 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
-	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 const maxAssignableDevsIniBytes int64 = 1 << 20 // 1 MiB
@@ -84,7 +83,7 @@ func (p *AssignableDisksProvider) List(ctx context.Context) (*dto.AssignableDisk
 		return nil, err
 	}
 
-	data, err := readBoundedRegularFile(p.devsIniPath, maxAssignableDevsIniBytes)
+	data, err := lib.ReadBoundedRegularFile(p.devsIniPath, maxAssignableDevsIniBytes)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrAssignableDisksUnavailable, err)
 	}
@@ -123,50 +122,6 @@ func (p *AssignableDisksProvider) List(ctx context.Context) (*dto.AssignableDisk
 		Count:     len(disks),
 		Timestamp: timestamp,
 	}, nil
-}
-
-func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-
-	// #nosec G304 -- path is configured from constants.DevsIni or test options, never user input.
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			logger.Debug("AssignableDisks: error closing devs.ini: %v", closeErr)
-		}
-	}()
-
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
-	}
-	if stat.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-	return data, nil
 }
 
 func parseDevsINI(r io.Reader) ([]devsINIEntry, error) {

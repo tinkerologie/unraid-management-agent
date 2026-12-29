@@ -1224,7 +1224,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "system-cpu-telemetry.json",
-      "sha256": "70003e4b589b701387fffc89060e325465f6766f84b4147a75293090c42dbb77"
+      "sha256": "b4f3fbe345f6f91bc0b405b24a263724e362e70a5c5784f575c95b3ed6df1666"
     },
     {
       "id": "ups-empty",

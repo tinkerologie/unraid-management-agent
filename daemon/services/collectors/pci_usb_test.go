@@ -545,3 +545,186 @@ func TestHardwareInventoryProvider_ListUSB_DegradationAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestParseVFIOPciCfg_InlineComments(t *testing.T) {
+	cfg := strings.Join([]string{
+		`# Full line comment`,
+		`BIND="0000:01:00.0|10de:1b80" # GPU (old 0000:09:00.0|dead:beef)`,
+		`BIND='0000:01:00.1|10de:10f0' # GPU audio 0000:0a:00.0`,
+		`BIND=0000:02:00.0|8086:1533 # NIC 0000:0b:00.0`,
+		`BIND="0000:03:00.0"#tight comment 0000:0c:00.0`,
+	}, "\n")
+
+	bindings := parseVFIOPciCfg(strings.NewReader(cfg))
+
+	if !isVFIOConfigured(bindings, "0000:01:00.0", "10de", "1b80") {
+		t.Error("expected double-quoted BIND with inline comment to match 0000:01:00.0")
+	}
+	if !isVFIOConfigured(bindings, "0000:01:00.1", "10de", "10f0") {
+		t.Error("expected single-quoted BIND with inline comment to match 0000:01:00.1")
+	}
+	if !isVFIOConfigured(bindings, "0000:02:00.0", "8086", "1533") {
+		t.Error("expected unquoted BIND with inline comment to match 0000:02:00.0")
+	}
+	if !isVFIOConfigured(bindings, "0000:03:00.0", "144d", "a808") {
+		t.Error("expected tight inline comment after quote to match bare 0000:03:00.0")
+	}
+	for _, commentedAddr := range []string{"0000:09:00.0", "0000:0a:00.0", "0000:0b:00.0", "0000:0c:00.0"} {
+		if _, ok := bindings[commentedAddr]; ok {
+			t.Errorf("commented-out address %s must not be parsed as a VFIO binding", commentedAddr)
+		}
+	}
+}
+
+func TestCommandInflightGuard_SkipsWedgedSubprocessAndDegradesToSysfs(t *testing.T) {
+	t.Run("wedged done channel skips spawning second subprocess until child exits", func(t *testing.T) {
+		stuckDone := make(chan struct{})
+		var calls atomic.Int32
+		g := &commandInflightGuard{
+			errBusy: errLspciInFlight,
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					return "", stuckDone, errors.New("command lspci did not finish within 5s: context deadline exceeded")
+				}
+				closed := make(chan struct{})
+				close(closed)
+				return `0000:01:00.0 "VGA compatible controller" "NVIDIA Corporation" "GP104"`, closed, nil
+			},
+		}
+
+		tmp := t.TempDir()
+		pciDir := filepath.Join(tmp, "pci")
+		if err := os.MkdirAll(pciDir, 0o750); err != nil {
+			t.Fatalf("mkdir pci: %v", err)
+		}
+		createFakePCIDevice(t, pciDir, "0000:01:00.0", "0x10de", "0x1b80", "0x030000", "vfio-pci", "12")
+
+		provider := NewHardwareInventoryProvider(HardwareInventoryOptions{
+			SysPCIDir:  pciDir,
+			VFIOPciCfg: filepath.Join(tmp, "missing.cfg"),
+			RunLspci: func(ctx context.Context) (string, error) {
+				return g.exec(ctx, pciUSBCommandTimeout, "lspci", "-Dmm")
+			},
+		})
+
+		// First ListPCI triggers wedged lspci -> degrades cleanly to sysfs-only.
+		list1, err := provider.ListPCI(context.Background(), false)
+		if err != nil {
+			t.Fatalf("first ListPCI error = %v", err)
+		}
+		if list1.Count != 1 || list1.Devices[0].VendorID != "10de" || list1.Devices[0].VendorName != "" {
+			t.Fatalf("first ListPCI unexpected result: %+v", list1)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls after first ListPCI = %d, want 1", calls.Load())
+		}
+
+		// Second ListPCI while first child is still wedged skips spawning a second subprocess.
+		list2, err := provider.ListPCI(context.Background(), false)
+		if err != nil {
+			t.Fatalf("second ListPCI error = %v", err)
+		}
+		if list2.Count != 1 || list2.Devices[0].VendorID != "10de" || list2.Devices[0].VendorName != "" {
+			t.Fatalf("second ListPCI unexpected sysfs-only fallback: %+v", list2)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("wedged child must prevent second subprocess spawn, got calls = %d", calls.Load())
+		}
+
+		// Once wedged child exits, enrichment recovers automatically.
+		close(stuckDone)
+		list3, err := provider.ListPCI(context.Background(), false)
+		if err != nil {
+			t.Fatalf("third ListPCI error = %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("calls after recovery = %d, want 2", calls.Load())
+		}
+		if list3.Devices[0].VendorName != "NVIDIA Corporation" || list3.Devices[0].DeviceName != "GP104" {
+			t.Errorf("expected recovered lspci enrichment, got %+v", list3.Devices[0])
+		}
+	})
+
+	t.Run("wedged lsusb guard skips second subprocess and degrades cleanly to sysfs", func(t *testing.T) {
+		stuckDone := make(chan struct{})
+		defer close(stuckDone)
+		var calls atomic.Int32
+		g := &commandInflightGuard{
+			errBusy: errLsusbInFlight,
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				calls.Add(1)
+				return "", stuckDone, errors.New("command lsusb timed out")
+			},
+		}
+
+		tmp := t.TempDir()
+		usbDir := filepath.Join(tmp, "usb")
+		if err := os.MkdirAll(usbDir, 0o750); err != nil {
+			t.Fatalf("mkdir usb: %v", err)
+		}
+		createFakeUSBDevice(t, usbDir, "1-1", map[string]string{
+			"busnum":       "1",
+			"devnum":       "2",
+			"idVendor":     "0781",
+			"idProduct":    "5567",
+			"manufacturer": "SanDisk",
+			"product":      "Cruzer Blade",
+		})
+
+		provider := NewHardwareInventoryProvider(HardwareInventoryOptions{
+			SysUSBDir: usbDir,
+			RunLsusb: func(ctx context.Context) (string, error) {
+				return g.exec(ctx, pciUSBCommandTimeout, "lsusb")
+			},
+		})
+
+		for attempt := 1; attempt <= 2; attempt++ {
+			list, err := provider.ListUSB(context.Background())
+			if err != nil {
+				t.Fatalf("attempt %d ListUSB error = %v", attempt, err)
+			}
+			if list.Count != 1 || list.Devices[0].Manufacturer != "SanDisk" || list.Devices[0].Description != "" {
+				t.Fatalf("attempt %d ListUSB unexpected result: %+v", attempt, list)
+			}
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("wedged lsusb must prevent second subprocess spawn, got calls = %d", calls.Load())
+		}
+	})
+
+	t.Run("concurrent invocation returns busy error without spawning second subprocess", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		g := &commandInflightGuard{
+			errBusy: errLspciInFlight,
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				calls.Add(1)
+				close(started)
+				<-release
+				closed := make(chan struct{})
+				close(closed)
+				return "ok", closed, nil
+			},
+		}
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := g.exec(context.Background(), pciUSBCommandTimeout, "lspci", "-Dmm")
+			firstDone <- err
+		}()
+
+		<-started
+		if _, err := g.exec(context.Background(), pciUSBCommandTimeout, "lspci", "-Dmm"); !errors.Is(err, errLspciInFlight) {
+			t.Fatalf("concurrent exec err = %v, want errLspciInFlight", err)
+		}
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first exec err = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
+}

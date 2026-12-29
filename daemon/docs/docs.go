@@ -3589,6 +3589,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
+                    "408": {
+                        "description": "Request canceled",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Internal error reading PCI devices",
                         "schema": {
@@ -3597,6 +3603,12 @@ const docTemplate = `{
                     },
                     "503": {
                         "description": "PCI sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "504": {
+                        "description": "Request timed out",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -3627,6 +3639,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
+                    "408": {
+                        "description": "Request canceled",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Internal error reading USB devices",
                         "schema": {
@@ -3635,6 +3653,12 @@ const docTemplate = `{
                     },
                     "503": {
                         "description": "USB sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "504": {
+                        "description": "Request timed out",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }

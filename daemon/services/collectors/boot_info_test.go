@@ -637,3 +637,85 @@ transport="ata"
 		}
 	})
 }
+
+func TestBootInfoProvider_LongVarIniLineAndOverflowBootSizeDefault(t *testing.T) {
+	t.Run("scans var.ini lines longer than 64 KiB cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		varPath := filepath.Join(dir, "var.ini")
+		longValue := strings.Repeat("x", 80*1024)
+		varContent := "hugeComment=\"" + longValue + "\"\nbootEligible=\"yes\"\nbootSizeDefault=\"16384\"\n"
+		if err := os.WriteFile(varPath, []byte(varContent), 0o600); err != nil {
+			t.Fatalf("write var.ini: %v", err)
+		}
+
+		provider := NewBootInfoProvider(BootInfoOptions{
+			VarIniPath:  varPath,
+			DevsIniPath: filepath.Join(dir, "missing-devs.ini"),
+			DetectBoot:  func() *dto.BootInfo { return &dto.BootInfo{DeviceType: "usb", Device: "sda1"} },
+			RunLSBLK:    func(context.Context) (string, error) { return `{"blockdevices":[]}`, nil },
+		})
+
+		got, err := provider.Get(context.Background())
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if got.BootEligible == nil || !*got.BootEligible {
+			t.Errorf("BootEligible = %v, want true after >64 KiB line", got.BootEligible)
+		}
+		if got.BootSizeDefaultMiB == nil || *got.BootSizeDefaultMiB != 16384 {
+			t.Errorf("BootSizeDefaultMiB = %v, want 16384 after >64 KiB line", got.BootSizeDefaultMiB)
+		}
+	})
+
+	t.Run("ignores overflowing or non-positive bootSizeDefault in var.ini", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			val  string
+		}{
+			{"zero", "0"},
+			{"negative", "-1024"},
+			{"overflows uint64 when multiplied by MiB (2^44)", "17592186044416"},
+			{"max int64", "9223372036854775807"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				varPath := filepath.Join(dir, "var.ini")
+				if err := os.WriteFile(varPath, []byte("bootSizeDefault=\""+tc.val+"\"\n"), 0o600); err != nil {
+					t.Fatalf("write var.ini: %v", err)
+				}
+
+				provider := NewBootInfoProvider(BootInfoOptions{
+					VarIniPath:  varPath,
+					DevsIniPath: filepath.Join(dir, "missing-devs.ini"),
+					DetectBoot:  func() *dto.BootInfo { return &dto.BootInfo{DeviceType: "usb", Device: "sda1"} },
+					RunLSBLK:    func(context.Context) (string, error) { return `{"blockdevices":[]}`, nil },
+				})
+
+				got, err := provider.Get(context.Background())
+				if err != nil {
+					t.Fatalf("Get() error = %v", err)
+				}
+				if got.BootSizeDefaultMiB != nil {
+					t.Errorf("BootSizeDefaultMiB = %d for %q, want nil", *got.BootSizeDefaultMiB, tc.val)
+				}
+			})
+		}
+	})
+
+	t.Run("evaluateBootCandidateDrive guards against uint64 overflow directly", func(t *testing.T) {
+		overflowMiB := int(maxBootSizeDefaultMiB + 1) // 2^44 MiB -> wraps to 0 bytes without guard
+		tinyDrive := dto.AssignableDisk{
+			ID:            "Tiny_8GB_SN1",
+			Device:        "sdd",
+			Size:          8 * 1024 * 1024 * 1024, // 8 GiB
+			InterfaceType: "sata",
+		}
+		cand := evaluateBootCandidateDrive(tinyDrive, &overflowMiB)
+		if cand.Eligible {
+			t.Fatalf("undersized drive must not be marked eligible when bootSizeDefaultMiB overflows uint64: %+v", cand)
+		}
+		if len(cand.Warnings) == 0 {
+			t.Errorf("expected capacity warning for overflowing bootSizeDefaultMiB, got none")
+		}
+	})
+}

@@ -3,7 +3,6 @@ package lib
 import (
 	"cmp"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -93,15 +92,17 @@ func ReadRAPLEnergyAt(powercapPath string) *RAPLReading {
 
 		suffix := name[len("intel-rapl:"):]
 
-		// Top-level package zone has no colon in suffix (e.g. "0", "1")
+		// Top-level package zone has no colon in suffix (e.g. "0", "1").
+		// Filter out non-package top-level zones such as Intel "psys" (whole-platform energy).
 		if !strings.Contains(suffix, ":") {
 			zone := readRAPLZone(filepath.Join(powercapPath, name))
-			if zone != nil {
-				reading.Packages = append(reading.Packages, *zone)
+			if zone == nil || !isRAPLPackageZoneName(zone.Name) {
+				continue
 			}
+			reading.Packages = append(reading.Packages, *zone)
 
 			// Read sub-zones (intel-rapl:0:0, intel-rapl:0:1, etc.)
-			readSubZonesAt(powercapPath, reading, suffix)
+			readSubZonesAt(powercapPath, entries, reading, suffix)
 		}
 	}
 
@@ -112,15 +113,18 @@ func ReadRAPLEnergyAt(powercapPath string) *RAPLReading {
 	return reading
 }
 
-// readSubZonesAt reads the sub-zones of a RAPL package under powercapPath.
-func readSubZonesAt(powercapPath string, reading *RAPLReading, parentSuffix string) {
-	subEntries, err := os.ReadDir(powercapPath)
-	if err != nil {
-		return
-	}
+// isRAPLPackageZoneName reports whether a top-level RAPL zone name refers to a
+// CPU package (e.g. "package-0", "package-1") rather than a platform-wide zone
+// like "psys".
+func isRAPLPackageZoneName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), "package")
+}
 
+// readSubZonesAt reads the sub-zones of a RAPL package under powercapPath
+// using the already-read directory entries.
+func readSubZonesAt(powercapPath string, entries []os.DirEntry, reading *RAPLReading, parentSuffix string) {
 	prefix := "intel-rapl:" + parentSuffix + ":"
-	for _, entry := range subEntries {
+	for _, entry := range entries {
 		if !strings.HasPrefix(entry.Name(), prefix) {
 			continue
 		}
@@ -145,32 +149,10 @@ func readSubZonesAt(powercapPath string, reading *RAPLReading, parentSuffix stri
 
 // readBoundedRAPLFile reads a small regular sysfs attribute file up to maxRAPLSysfsBytes.
 func readBoundedRAPLFile(path string) string {
-	linfo, err := os.Lstat(path)
-	if err != nil || !linfo.Mode().IsRegular() {
-		return ""
-	}
-
-	// #nosec G304 -- path is constructed from the powercap sysfs directory.
-	f, err := os.Open(path)
+	data, err := ReadBoundedRegularFile(path, maxRAPLSysfsBytes)
 	if err != nil {
 		return ""
 	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			logger.Debug("Error closing RAPL sysfs file %s: %v", path, cerr)
-		}
-	}()
-
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return ""
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxRAPLSysfsBytes+1))
-	if err != nil || len(data) > maxRAPLSysfsBytes {
-		return ""
-	}
-
 	return strings.TrimSpace(string(data))
 }
 
@@ -234,15 +216,19 @@ func CalculateRAPLPower(prev, curr *RAPLReading) *RAPLPower {
 	power := &RAPLPower{}
 
 	// Match package zones by zone name so reordering or partial updates stay accurate.
+	// Ignore any non-package zones (e.g. "psys") if passed directly by callers.
 	prevByName := make(map[string]RAPLZone, len(prev.Packages))
 	for _, z := range prev.Packages {
-		if z.Name != "" {
+		if isRAPLPackageZoneName(z.Name) {
 			prevByName[z.Name] = z
 		}
 	}
 
 	var totalPackageWatts float64
 	for i, currZone := range curr.Packages {
+		if !isRAPLPackageZoneName(currZone.Name) {
+			continue
+		}
 		prevZone, ok := prevByName[currZone.Name]
 		if !ok {
 			continue
@@ -305,6 +291,9 @@ func energyDelta(prev, curr, maxRange uint64) uint64 {
 
 	// Counter wrapped around
 	if maxRange > 0 {
+		if maxRange < prev {
+			return 0
+		}
 		return (maxRange - prev) + curr
 	}
 
