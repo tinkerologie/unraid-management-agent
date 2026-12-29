@@ -55,6 +55,12 @@ type MCPContainerNetworkAttachArgs struct {
 type MCPSetAutostartArgs struct {
 	ContainerID string `json:"container_id" jsonschema:"The Docker container ID or name"`
 	Enabled     bool   `json:"enabled" jsonschema:"Set to true to enable autostart, false to disable"`
+	WaitSeconds *int   `json:"wait_seconds,omitempty" jsonschema:"Optional post-start wait delay in seconds (0-3600). When omitted and enabled=true, preserves any existing wait delay; passing 0 explicitly clears the wait delay."`
+}
+
+// MCPSetDockerAutostartOrderArgs represents arguments for the set_docker_autostart_order tool.
+type MCPSetDockerAutostartOrderArgs struct {
+	Containers []DockerAutostartEntry `json:"containers" jsonschema:"required,Ordered list of container autostart entries ({id, auto_start, wait_seconds})"`
 }
 
 // MCPVMArgs represents arguments for VM-related tools.

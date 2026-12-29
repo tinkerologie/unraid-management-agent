@@ -64,6 +64,10 @@ type ContainerInfo struct {
 	// Tailscale-in-Docker telemetry — local-only status from Unraid 7.x Tailscale integration (#417).
 	TailscaleEnabled bool                      `json:"tailscale_enabled"`
 	Tailscale        *ContainerTailscaleStatus `json:"tailscale,omitempty"`
+	// Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart file (#416).
+	AutoStart      bool `json:"auto_start" example:"true"`
+	AutoStartOrder int  `json:"auto_start_order,omitempty" example:"1"`
+	AutoStartWait  int  `json:"auto_start_wait,omitempty" example:"15"`
 	// Native DockerMan template metadata and management origin (#418).
 	ManagedBy    string    `json:"managed_by,omitempty" example:"dockerman"`
 	IsOrphaned   bool      `json:"is_orphaned"`
@@ -387,6 +391,10 @@ type ContainerRemoveRequest struct {
 type ContainerAutostartRequest struct {
 	// Enabled controls whether autostart is turned on (true) or off (false).
 	Enabled bool `json:"enabled"`
+	// WaitSeconds optionally sets the post-start wait delay in seconds (0..3600).
+	// When omitted and Enabled is true, any existing wait delay is preserved.
+	// Passing 0 explicitly clears the wait delay.
+	WaitSeconds *int `json:"wait_seconds,omitempty" example:"15"`
 }
 
 // PortConflict reports a host port bound by more than one container.

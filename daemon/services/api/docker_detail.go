@@ -105,6 +105,7 @@ func (s *Server) liveDockerContainer(ctx context.Context, ref string) (*liveCont
 	if live.info.ID == "" {
 		live.info = collectors.DockerContainerInfoFromInspect(inspected)
 		live.info.ResourceIcon = s.resourceIcons.Docker(name, inspected.Config.Labels)
+		collectors.ApplyDockerAutostartInfo(&live.info)
 		live.fromInspect = true
 	}
 	return live, nil

@@ -242,6 +242,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 	// Prune stale CPU snapshots for containers that no longer exist
 	c.pruneStaleSnapshots(runningContainers)
 	c.publishConfiguredMemoryCaps(containerMap)
+	c.applyAutostartMetadata(containers)
 	c.enrichDockerTemplates(ctx, containers, apiContainers)
 
 	// Source healthy (zero containers is normal, not degraded). Attach the

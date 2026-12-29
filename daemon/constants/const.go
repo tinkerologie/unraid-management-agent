@@ -46,6 +46,8 @@ const (
 	DockerIconRAMDir = "/usr/local/emhttp/state/plugins/dynamix.docker.manager/images"
 	// DockerIconPersistentDir is Docker Manager's persistent icon cache.
 	DockerIconPersistentDir = "/var/lib/docker/unraid/images"
+	// DockerAutostartFile is Unraid's Docker autostart order and wait-delay list.
+	DockerAutostartFile = "/var/lib/docker/unraid-autostart"
 	// DockerUserTemplatesDir holds the native my-<container>.xml user templates.
 	DockerUserTemplatesDir = "/boot/config/plugins/dockerMan/templates-user"
 	// VMTemplateImagesDir holds VM Manager's built-in OS icons.
