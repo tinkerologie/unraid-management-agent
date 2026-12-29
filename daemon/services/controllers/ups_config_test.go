@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 const sampleApcupsdConf = `## apcupsd.conf v1.1 ##
@@ -1522,8 +1522,8 @@ func TestUPSConfigController_StatusErrorsAndContextCancellation(t *testing.T) {
 			},
 			{
 				name: "unexpected non-zero exit code 2 from status",
-				exec: func(_ context.Context, _ string, _ ...string) (string, error) {
-					err := exec.Command("/bin/sh", "-c", "exit 2").Run()
+				exec: func(ctx context.Context, _ string, _ ...string) (string, error) {
+					_, err := lib.ExecCommandOutputWithContext(ctx, "/bin/sh", "-c", "exit 2")
 					return "syntax error\n", err
 				},
 			},
@@ -1581,8 +1581,8 @@ func TestUPSConfigController_StatusErrorsAndContextCancellation(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
-			ExecOutput: func(_ context.Context, _ string, _ ...string) (string, error) {
-				return "", exec.Command("/bin/sh", "-c", "exit 1").Run()
+			ExecOutput: func(ctx context.Context, _ string, _ ...string) (string, error) {
+				return lib.ExecCommandOutputWithContext(ctx, "/bin/sh", "-c", "exit 1")
 			},
 			Now: func() time.Time { return env.now },
 		})
