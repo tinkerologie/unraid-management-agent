@@ -42,8 +42,10 @@ type contractCase struct {
 
 type contractCapture struct {
 	contractCase
-	configure func(*Server)
-	publish   func(*domain.EventBus)
+	body           string
+	configure      func(*Server)
+	configureWithT func(*testing.T, *Server)
+	publish        func(*domain.EventBus)
 }
 
 func TestProducerContractFixtures(t *testing.T) {
@@ -77,6 +79,9 @@ func TestProducerContractFixtures(t *testing.T) {
 			s := newContractServer(t)
 			if c.configure != nil {
 				c.configure(s)
+			}
+			if c.configureWithT != nil {
+				c.configureWithT(t, s)
 			}
 			var raw []byte
 			if c.publish != nil {
@@ -118,12 +123,20 @@ func newContractServer(t *testing.T) *Server {
 func captureContractResponse(t *testing.T, s *Server, c contractCapture) []byte {
 	t.Helper()
 	w := httptest.NewRecorder()
-	req := httptest.NewRequest(c.Method, c.Path, nil)
+	var bodyReader *strings.Reader
+	var req *http.Request
+	if c.body != "" {
+		bodyReader = strings.NewReader(c.body)
+		req = httptest.NewRequest(c.Method, c.Path, bodyReader)
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req = httptest.NewRequest(c.Method, c.Path, nil)
+	}
 	req.Header.Set("Authorization", "Bearer "+contractBearer)
 	start := time.Now()
 	s.GetRouter().ServeHTTP(w, req)
 	if w.Code != c.Status {
-		t.Fatalf("%s: HTTP status %d, want %d", c.Path, w.Code, c.Status)
+		t.Fatalf("%s %s: HTTP status %d, want %d (body: %s)", c.Method, c.Path, w.Code, c.Status, w.Body.String())
 	}
 	raw := w.Body.Bytes()
 	if len(c.NormalizedFields) != 0 {

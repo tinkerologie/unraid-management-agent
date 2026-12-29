@@ -277,6 +277,11 @@ func TestCategorizeMCPTool(t *testing.T) {
 		{"update_all_plugins", "plugin"},
 		{"remove_plugin", "plugin"},
 		{"cancel_plugin_operation", "plugin"},
+		{"get_system_time", "system"},
+		{"list_timezones", "system"},
+		{"get_ssh_settings", "system"},
+		{"update_system_time", "system"},
+		{"update_ssh_settings", "system"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

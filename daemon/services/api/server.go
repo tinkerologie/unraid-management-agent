@@ -76,13 +76,15 @@ type Server struct {
 	alertStore       *alerting.Store
 	watchdogRunner   *watchdog.Runner
 	// capabilityRefresher serves GET /capabilities?refresh=true; nil until set.
-	capabilityRefresher CapabilityRefresher
-	watchdogStore       *watchdog.Store
-	fanController       *controllers.FanController
-	cpuController       *controllers.CPUController
-	tuningController    *controllers.TuningController
-	agentSvc            *agent.Service
-	toolPolicyStore     *domain.ToolPolicyStore
+	capabilityRefresher      CapabilityRefresher
+	watchdogStore            *watchdog.Store
+	fanController            *controllers.FanController
+	cpuController            *controllers.CPUController
+	tuningController         *controllers.TuningController
+	systemSettingsMu         sync.RWMutex
+	systemSettingsController *controllers.SystemSettingsController
+	agentSvc                 *agent.Service
+	toolPolicyStore          *domain.ToolPolicyStore
 
 	communityAppsCatalog   *communityapps.Catalog
 	communityAppsService   *communityapps.Service
@@ -137,6 +139,11 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 			Hub: ctx.Hub,
 		}),
 	}
+
+	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+		AgentPort:         ctx.Port,
+		OnSettingsUpdated: s.refreshNetworkServicesCache,
+	})
 
 	if !ctx.WebSocketDisabled {
 		s.wsHub = NewWSHub()
@@ -305,6 +312,9 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/mover", s.handleMoverSettings).Methods("GET")                  // Issue #48
 	api.HandleFunc("/settings/services", s.handleServiceStatus).Methods("GET")               // Issue #49
 	api.HandleFunc("/settings/network-services", s.handleNetworkServices).Methods("GET")     // Network services status
+	api.HandleFunc("/settings/time", s.handleGetSystemTime).Methods("GET")                   // Issue #421
+	api.HandleFunc("/settings/timezones", s.handleListTimezones).Methods("GET")              // Issue #421
+	api.HandleFunc("/settings/ssh", s.handleGetSSHSettings).Methods("GET")                   // Issue #422
 
 	// Plugin endpoints (Issue #52, #410)
 	// Static sub-paths MUST stay before any parameterized /plugins/{name}/... routes.
@@ -334,6 +344,8 @@ func (s *Server) setupRoutes() {
 	// Configuration endpoints (write)
 	api.HandleFunc("/shares/{name}/config", s.handleUpdateShareConfig).Methods("POST")
 	api.HandleFunc("/settings/system", s.handleUpdateSystemSettings).Methods("POST")
+	api.HandleFunc("/settings/time", s.handleUpdateSystemTime).Methods("PUT")
+	api.HandleFunc("/settings/ssh", s.handleUpdateSSHSettings).Methods("PUT")
 
 	// User Scripts endpoints
 	api.HandleFunc("/user-scripts", s.handleUserScripts).Methods("GET")
@@ -959,6 +971,46 @@ func (s *Server) SetCPUController(cc *controllers.CPUController) {
 // SetTuningController injects the tuning controller after initialization.
 func (s *Server) SetTuningController(tc *controllers.TuningController) {
 	s.tuningController = tc
+}
+
+// SetSystemSettingsController injects the controller used by persistent system
+// time and SSH configuration endpoints and MCP tools.
+func (s *Server) SetSystemSettingsController(ctrl *controllers.SystemSettingsController) {
+	if ctrl != nil {
+		ctrl.SetOnSettingsUpdatedIfNil(s.refreshNetworkServicesCache)
+	}
+	s.systemSettingsMu.Lock()
+	s.systemSettingsController = ctrl
+	s.systemSettingsMu.Unlock()
+}
+
+// GetSystemSettingsController returns the shared system settings controller,
+// lazily initializing a single instance if none is currently set.
+func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsController {
+	s.systemSettingsMu.RLock()
+	ctrl := s.systemSettingsController
+	s.systemSettingsMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.systemSettingsMu.Lock()
+	defer s.systemSettingsMu.Unlock()
+	if s.systemSettingsController == nil {
+		port := 0
+		if s.ctx != nil {
+			port = s.ctx.Port
+		}
+		s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			AgentPort:         port,
+			OnSettingsUpdated: s.refreshNetworkServicesCache,
+		})
+	}
+	return s.systemSettingsController
+}
+
+func (s *Server) refreshNetworkServicesCache() {
+	s.RefreshNetworkServicesCache(s.networkServicesStatus)
 }
 
 // SetAgent wires the agent service into the API server.

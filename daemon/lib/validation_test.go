@@ -1190,3 +1190,188 @@ func TestIsLocalDockerHost(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateTimezone(t *testing.T) {
+	tests := []struct {
+		name    string
+		tz      string
+		wantErr bool
+	}{
+		// Valid cases
+		{name: "UTC", tz: "UTC", wantErr: false},
+		{name: "America/New_York", tz: "America/New_York", wantErr: false},
+		{name: "nested IANA zone", tz: "America/Argentina/Buenos_Aires", wantErr: false},
+		{name: "Etc GMT plus", tz: "Etc/GMT+5", wantErr: false},
+		{name: "Etc GMT minus", tz: "Etc/GMT-10", wantErr: false},
+		{name: "hyphenated zone", tz: "America/Port-au-Prince", wantErr: false},
+		{name: "max length 128", tz: strings.Repeat("a", MaxTimezoneLength), wantErr: false},
+
+		// Invalid and security cases
+		{name: "empty", tz: "", wantErr: true},
+		{name: "exceeds max length", tz: strings.Repeat("a", MaxTimezoneLength+1), wantErr: true},
+		{name: "Local exact", tz: "Local", wantErr: true},
+		{name: "local lowercase", tz: "local", wantErr: true},
+		{name: "custom exact", tz: "custom", wantErr: true},
+		{name: "CUSTOM uppercase", tz: "CUSTOM", wantErr: true},
+		{name: "leading slash", tz: "/UTC", wantErr: true},
+		{name: "trailing slash", tz: "UTC/", wantErr: true},
+		{name: "double slash", tz: "America//New_York", wantErr: true},
+		{name: "parent traversal", tz: "../etc/passwd", wantErr: true},
+		{name: "interior traversal", tz: "America/../UTC", wantErr: true},
+		{name: "single dot", tz: ".", wantErr: true},
+		{name: "leading dot slash", tz: "./UTC", wantErr: true},
+		{name: "interior dot segment", tz: "America/./New_York", wantErr: true},
+		{name: "dot-prefixed segment", tz: "America/.New_York", wantErr: true},
+		{name: "trailing space", tz: "America/New_York ", wantErr: true},
+		{name: "leading space", tz: " UTC", wantErr: true},
+		{name: "interior space", tz: "America/New York", wantErr: true},
+		{name: "tab whitespace", tz: "America/\tNew_York", wantErr: true},
+		{name: "null byte", tz: "UTC\x00", wantErr: true},
+		{name: "newline CRLF injection", tz: "UTC\r\nUSE_SSH=no", wantErr: true},
+		{name: "DEL control char", tz: "UTC\x7f", wantErr: true},
+		{name: "double quote", tz: `America/"New_York"`, wantErr: true},
+		{name: "single quote", tz: `America/'New_York'`, wantErr: true},
+		{name: "backslash", tz: `America\New_York`, wantErr: true},
+		{name: "shell semicolon", tz: "UTC;id", wantErr: true},
+		{name: "shell pipe", tz: "UTC|cat", wantErr: true},
+		{name: "shell subshell", tz: "UTC$(id)", wantErr: true},
+		{name: "shell backtick", tz: "UTC`id`", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTimezone(tt.tz)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateTimezone(%q) error = %v, wantErr %v", tt.tz, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateNTPServer(t *testing.T) {
+	tests := []struct {
+		name    string
+		server  string
+		wantErr bool
+	}{
+		// Valid cases
+		{name: "standard hostname", server: "pool.ntp.org", wantErr: false},
+		{name: "numbered pool", server: "0.us.pool.ntp.org", wantErr: false},
+		{name: "hyphenated label", server: "ntp-1.internal.lan", wantErr: false},
+		{name: "single label host", server: "ntpserver", wantErr: false},
+		{name: "IPv4 address", server: "192.168.1.1", wantErr: false},
+		{name: "IPv6 address", server: "2001:4860:4860::8888", wantErr: false},
+		{name: "IPv6 loopback", server: "::1", wantErr: false},
+		{name: "max length 40 chars", server: strings.Repeat("a", 36) + ".com", wantErr: false},
+
+		// Invalid and security cases
+		{name: "empty", server: "", wantErr: true},
+		{name: "exceeds 40 chars", server: strings.Repeat("a", 37) + ".com", wantErr: true},
+		{name: "leading space", server: " pool.ntp.org", wantErr: true},
+		{name: "trailing space", server: "pool.ntp.org ", wantErr: true},
+		{name: "interior space", server: "bad host.com", wantErr: true},
+		{name: "tab char", server: "pool.ntp.org\t", wantErr: true},
+		{name: "newline injection", server: "pool.ntp.org\nUSE_SSH=no", wantErr: true},
+		{name: "CRLF injection", server: "pool.ntp.org\r\nUSE_SSH=no", wantErr: true},
+		{name: "null byte", server: "pool.ntp.org\x00", wantErr: true},
+		{name: "DEL control char", server: "pool.ntp.org\x7f", wantErr: true},
+		{name: "double quote", server: `"pool.ntp.org"`, wantErr: true},
+		{name: "single quote", server: `'pool.ntp.org'`, wantErr: true},
+		{name: "backslash", server: `pool\ntp.org`, wantErr: true},
+		{name: "shell semicolon", server: "pool.ntp.org;id", wantErr: true},
+		{name: "shell pipe", server: "pool.ntp.org|cat", wantErr: true},
+		{name: "shell dollar", server: "$(id).ntp.org", wantErr: true},
+		{name: "non-ASCII character", server: "tîme.ntp.org", wantErr: true},
+		{name: "IPv6 zone identifier", server: "fe80::1%eth0", wantErr: true},
+		{name: "malformed IPv4", server: "999.999.999.999", wantErr: true},
+		{name: "all-numeric label", server: "12345", wantErr: true},
+		{name: "all-numeric final label", server: "ntp.12345", wantErr: true},
+		{name: "leading dot", server: ".pool.ntp.org", wantErr: true},
+		{name: "trailing dot", server: "pool.ntp.org.", wantErr: true},
+		{name: "empty label", server: "pool..ntp.org", wantErr: true},
+		{name: "leading hyphen", server: "-pool.ntp.org", wantErr: true},
+		{name: "trailing hyphen", server: "pool-.ntp.org", wantErr: true},
+		{name: "underscore in hostname", server: "pool_1.ntp.org", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateNTPServer(tt.server)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateNTPServer(%q) error = %v, wantErr %v", tt.server, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateManualDateTime(t *testing.T) {
+	tests := []struct {
+		name    string
+		ts      string
+		wantErr bool
+	}{
+		// Valid cases
+		{name: "standard timestamp", ts: "2026-04-12 10:30:45", wantErr: false},
+		{name: "leap day 2024", ts: "2024-02-29 23:59:59", wantErr: false},
+		{name: "century leap day 2000", ts: "2000-02-29 00:00:00", wantErr: false},
+		{name: "year start", ts: "2026-01-01 00:00:00", wantErr: false},
+
+		// Invalid cases
+		{name: "empty", ts: "", wantErr: true},
+		{name: "ISO-8601 format", ts: "2026-04-12T10:30:45Z", wantErr: true},
+		{name: "non-leap year Feb 29", ts: "2026-02-29 12:00:00", wantErr: true},
+		{name: "century non-leap 1900 Feb 29", ts: "1900-02-29 12:00:00", wantErr: true},
+		{name: "Feb 30", ts: "2026-02-30 10:00:00", wantErr: true},
+		{name: "April 31", ts: "2026-04-31 10:00:00", wantErr: true},
+		{name: "month 13", ts: "2026-13-01 10:00:00", wantErr: true},
+		{name: "month 00", ts: "2026-00-01 10:00:00", wantErr: true},
+		{name: "hour 24", ts: "2026-04-12 24:00:00", wantErr: true},
+		{name: "minute 60", ts: "2026-04-12 10:60:00", wantErr: true},
+		{name: "second 60", ts: "2026-04-12 10:00:60", wantErr: true},
+		{name: "single digit month", ts: "2026-4-12 10:00:00", wantErr: true},
+		{name: "trailing space", ts: "2026-04-12 10:00:00 ", wantErr: true},
+		{name: "leading space", ts: " 2026-04-12 10:00:00", wantErr: true},
+		{name: "newline injection", ts: "2026-04-12 10:00:00\n", wantErr: true},
+		{name: "null byte injection", ts: "2026-04-12 10:00:00\x00", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsed, err := ValidateManualDateTime(tt.ts)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateManualDateTime(%q) error = %v, wantErr %v", tt.ts, err, tt.wantErr)
+			}
+			if !tt.wantErr && parsed.Format(ManualDateTimeLayout) != tt.ts {
+				t.Errorf("parsed.Format() = %q, want %q", parsed.Format(ManualDateTimeLayout), tt.ts)
+			}
+		})
+	}
+}
+
+func TestValidatePort(t *testing.T) {
+	tests := []struct {
+		name    string
+		port    int
+		wantErr bool
+	}{
+		{name: "min port 1", port: 1, wantErr: false},
+		{name: "ssh port 22", port: 22, wantErr: false},
+		{name: "http port 80", port: 80, wantErr: false},
+		{name: "agent port 8043", port: 8043, wantErr: false},
+		{name: "max port 65535", port: 65535, wantErr: false},
+		{name: "zero port", port: 0, wantErr: true},
+		{name: "negative port", port: -1, wantErr: true},
+		{name: "large negative port", port: -65535, wantErr: true},
+		{name: "port 65536", port: 65536, wantErr: true},
+		{name: "port 100000", port: 100000, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidatePort(tt.port)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidatePort(%d) error = %v, wantErr %v", tt.port, err, tt.wantErr)
+			}
+		})
+	}
+}

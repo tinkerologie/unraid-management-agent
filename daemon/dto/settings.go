@@ -211,3 +211,54 @@ type NetworkServicesStatus struct {
 
 	Timestamp time.Time `json:"timestamp"`
 }
+
+// SystemTime represents the server's current time, timezone, and NTP synchronization settings.
+// @Description System time, timezone, and NTP synchronization status
+type SystemTime struct {
+	CurrentTime string    `json:"current_time" example:"2026-04-12T10:30:00Z"` // Current server time in UTC RFC 3339 format
+	TimeZone    string    `json:"time_zone" example:"UTC"`                     // Configured Unraid timezone (IANA identifier or "custom")
+	UseNTP      bool      `json:"use_ntp" example:"true"`                      // Whether NTP synchronization is enabled
+	NTPRunning  bool      `json:"ntp_running" example:"true"`                  // Whether ntpd or chronyd is currently running
+	NTPServers  []string  `json:"ntp_servers"`                                 // Configured NTP servers (4 positional slots; "" for unused slots)
+	Timestamp   time.Time `json:"timestamp"`
+}
+
+// SystemTimeUpdateRequest represents a partial update to persistent system time and NTP configuration.
+// @Description Partial update payload for persistent system time and NTP configuration
+type SystemTimeUpdateRequest struct {
+	TimeZone       *string   `json:"time_zone,omitempty" example:"America/New_York"`           // Target IANA timezone identifier
+	UseNTP         *bool     `json:"use_ntp,omitempty" example:"true"`                         // Enable or disable NTP synchronization
+	NTPServers     *[]string `json:"ntp_servers,omitempty"`                                    // Up to 4 NTP server hostnames or IP addresses
+	ManualDateTime *string   `json:"manual_date_time,omitempty" example:"2026-04-12 10:30:00"` // Manual local date/time (YYYY-MM-DD HH:mm:ss) when use_ntp is false
+}
+
+// TimezoneOption represents a single selectable timezone from Unraid's timezone table.
+// @Description Selectable Unraid timezone option
+type TimezoneOption struct {
+	Value string `json:"value" example:"America/New_York"`         // IANA timezone identifier
+	Label string `json:"label" example:"(UTC-05:00) Eastern Time"` // Human-readable display label
+}
+
+// TimezoneList represents the list of selectable Unraid timezones.
+// @Description List of selectable Unraid timezones
+type TimezoneList struct {
+	Timezones []TimezoneOption `json:"timezones"`
+	Count     int              `json:"count" example:"418"`
+	Timestamp time.Time        `json:"timestamp"`
+}
+
+// SSHSettings represents persistent SSH configuration and runtime daemon status.
+// @Description Persistent SSH configuration and runtime sshd status
+type SSHSettings struct {
+	Enabled   bool      `json:"enabled" example:"true"` // Whether SSH is persistently enabled (USE_SSH="yes")
+	Running   bool      `json:"running" example:"true"` // Whether sshd is currently running
+	Port      int       `json:"port" example:"22"`      // Configured SSH listening port (PORTSSH, defaults to 22)
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// SSHSettingsUpdateRequest represents a partial update to persistent SSH configuration.
+// @Description Partial update payload for persistent SSH configuration
+type SSHSettingsUpdateRequest struct {
+	Enabled *bool `json:"enabled,omitempty" example:"true"` // Persistently enable or disable SSH
+	Port    *int  `json:"port,omitempty" example:"2222"`    // Target SSH port (1..65535)
+}

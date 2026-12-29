@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **146 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **151 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **146 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 146 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 151 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -119,6 +119,9 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R/W | Tool | Purpose |
 | --- | --- | --- |
 | R | `get_system_settings` | Server name, timezone, security mode, date |
+| R | `get_system_time` | Current UTC time, configured timezone, NTP state, and 4 positional NTP server slots |
+| R | `list_timezones` | Selectable Unraid timezones (`value` IANA ID + `label`) from Unraid's timezone table |
+| R | `get_ssh_settings` | Persistent SSH configuration (`enabled`, `port`) and live `sshd` daemon `running` status |
 | R | `get_docker_settings` | Docker enabled state, image path, networking |
 | R | `get_vm_settings` | VM Manager state, PCI/USB passthrough |
 | R | `get_disk_settings` | Spindown delay, auto-start, spinup groups |
@@ -192,6 +195,8 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | W ⚠️ | `system_reboot` | Reboot the server |
 | W ⚠️ | `system_shutdown` | Power off the server |
 | W | `service_action` | start / stop / restart a system service |
+| W | `update_system_time` | Persist timezone, NTP sync, NTP servers, or manual date/time via `emhttpd` (confirm=true) |
+| W ⚠️ | `update_ssh_settings` | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision guardrails (confirm=true) |
 | W ⚠️ | `execute_user_script` | Run a User Scripts script |
 | W | `collector_action` | Enable/disable a collector at runtime |
 | W | `update_collector_interval` | Change a collector's interval (5–86400s) |
