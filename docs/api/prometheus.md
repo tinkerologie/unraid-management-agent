@@ -51,19 +51,23 @@ volumes:
 
 ### System Metrics
 
-| Metric                           | Type  | Labels                           | Description                                                                       |
-| -------------------------------- | ----- | -------------------------------- | --------------------------------------------------------------------------------- |
-| `unraid_system_info`             | Gauge | hostname, version, agent_version | Unraid system information (always 1)                                              |
-| `unraid_cpu_usage_percent`       | Gauge | -                                | CPU usage percentage (0-100)                                                      |
-| `unraid_cpu_temperature_celsius` | Gauge | -                                | CPU temperature in Celsius                                                        |
-| `unraid_memory_used_bytes`       | Gauge | -                                | Memory used in bytes                                                              |
-| `unraid_memory_total_bytes`      | Gauge | -                                | Total memory in bytes                                                             |
-| `unraid_memory_usage_percent`    | Gauge | -                                | Memory usage percentage (0-100)                                                   |
-| `unraid_system_uptime_seconds`   | Gauge | -                                | System uptime in seconds                                                          |
-| `unraid_cpu_power_watts`         | Gauge | -                                | CPU package power consumption in watts (Intel RAPL, 0 when unavailable)           |
-| `unraid_dram_power_watts`        | Gauge | -                                | DRAM power consumption in watts (Intel RAPL, 0 when unavailable)                  |
-| `unraid_system_safe_mode`        | Gauge | -                                | System booted in safe mode (1=safe mode, 0=normal; omitted when unavailable)      |
-| `unraid_system_config_valid`     | Gauge | -                                | Unraid boot configuration validity (1=valid, 0=invalid; omitted when unavailable) |
+| Metric                           | Type  | Labels                           | Description                                                                              |
+| -------------------------------- | ----- | -------------------------------- | ---------------------------------------------------------------------------------------- |
+| `unraid_system_info`             | Gauge | hostname, version, agent_version | Unraid system information (always 1)                                                     |
+| `unraid_cpu_usage_percent`       | Gauge | -                                | CPU usage percentage (0-100)                                                             |
+| `unraid_cpu_user_percent`        | Gauge | -                                | CPU user-space utilization percentage from `/proc/stat` (omitted when unavailable)       |
+| `unraid_cpu_system_percent`      | Gauge | -                                | CPU kernel/system utilization percentage from `/proc/stat` (omitted when unavailable)    |
+| `unraid_cpu_iowait_percent`      | Gauge | -                                | CPU I/O wait utilization percentage from `/proc/stat` (omitted when unavailable)         |
+| `unraid_cpu_steal_percent`       | Gauge | -                                | CPU hypervisor steal utilization percentage from `/proc/stat` (omitted when unavailable) |
+| `unraid_cpu_temperature_celsius` | Gauge | -                                | CPU temperature in Celsius                                                               |
+| `unraid_memory_used_bytes`       | Gauge | -                                | Memory used in bytes                                                                     |
+| `unraid_memory_total_bytes`      | Gauge | -                                | Total memory in bytes                                                                    |
+| `unraid_memory_usage_percent`    | Gauge | -                                | Memory usage percentage (0-100)                                                          |
+| `unraid_system_uptime_seconds`   | Gauge | -                                | System uptime in seconds                                                                 |
+| `unraid_cpu_power_watts`         | Gauge | -                                | CPU package power consumption in watts (Intel RAPL, 0 when unavailable)                  |
+| `unraid_dram_power_watts`        | Gauge | -                                | DRAM power consumption in watts (Intel RAPL, 0 when unavailable)                         |
+| `unraid_system_safe_mode`        | Gauge | -                                | System booted in safe mode (1=safe mode, 0=normal; omitted when unavailable)             |
+| `unraid_system_config_valid`     | Gauge | -                                | Unraid boot configuration validity (1=valid, 0=invalid; omitted when unavailable)        |
 
 Only `unraid_system_info` has the `hostname` label. The other families in this document do not have it.
 

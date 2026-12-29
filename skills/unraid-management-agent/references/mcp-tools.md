@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **160 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **163 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **160 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 160 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 163 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -24,6 +24,9 @@ Tool names are exact. Do not invent or alias them.
 | R | `system_health_report` | Prioritised findings across array/disks/containers/alerts |
 | R | `find_root_cause` | Correlates cached signals to a likely root cause |
 | R | `get_hardware_info` | Motherboard, CPU, memory (DMI/dmidecode) |
+| R | `get_pci_devices` | Host PCI devices from sysfs with IOMMU groups, active driver, VFIO status (`vfio_only` filter), and `lspci` names |
+| R | `get_usb_devices` | Attached host USB devices from sysfs with `lsusb` descriptions (USB serial numbers excluded for privacy) |
+| R | `get_boot_info` | Current boot device, Unraid 7.3+ internal-boot eligibility flags (`var.ini`), and candidate drive warnings |
 | R | `get_temperatures` | All detected temperature sensors |
 | R | `get_registration` | License/registration type and key status |
 | R | `get_network_info` | Interfaces, IPs, speeds, traffic stats |

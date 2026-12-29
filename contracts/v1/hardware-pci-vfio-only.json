@@ -1,0 +1,32 @@
+{
+  "devices": [
+    {
+      "address": "0000:01:00.0",
+      "vendor_id": "10de",
+      "device_id": "1b80",
+      "class_code": "030000",
+      "vendor_name": "NVIDIA Corporation",
+      "device_name": "GP104 [GeForce GTX 1080]",
+      "class_name": "VGA compatible controller",
+      "iommu_group": 12,
+      "driver": "vfio-pci",
+      "vfio_bound": true,
+      "vfio_configured": true
+    },
+    {
+      "address": "0000:01:00.1",
+      "vendor_id": "10de",
+      "device_id": "10f0",
+      "class_code": "040300",
+      "vendor_name": "NVIDIA Corporation",
+      "device_name": "GP104 High Definition Audio Controller",
+      "class_name": "Audio device",
+      "iommu_group": 12,
+      "driver": "snd_hda_intel",
+      "vfio_bound": false,
+      "vfio_configured": true
+    }
+  ],
+  "count": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}

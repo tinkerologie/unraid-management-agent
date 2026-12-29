@@ -3550,6 +3550,96 @@
                 }
             }
         },
+        "/hardware/pci": {
+            "get": {
+                "description": "Read host PCI devices directly from sysfs including IOMMU group, active kernel driver, live VFIO binding state, and Unraid vfio-pci.cfg configuration, optionally enriched with lspci friendly names",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Hardware"
+                ],
+                "summary": "List host PCI devices",
+                "parameters": [
+                    {
+                        "type": "boolean",
+                        "description": "When true, return only VFIO-bound or VFIO-configured PCI devices",
+                        "name": "vfio_only",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "List of host PCI devices",
+                        "schema": {
+                            "$ref": "#/definitions/dto.PCIDeviceList"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid vfio_only query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error reading PCI devices",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "PCI sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/hardware/usb": {
+            "get": {
+                "description": "Read attached host USB devices directly from sysfs (excluding interface sub-entries and omitting USB serial numbers for privacy), optionally enriched with lsusb descriptions",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Hardware"
+                ],
+                "summary": "List host USB devices",
+                "responses": {
+                    "200": {
+                        "description": "List of attached host USB devices",
+                        "schema": {
+                            "$ref": "#/definitions/dto.USBDeviceList"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error reading USB devices",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "USB sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/health": {
             "get": {
                 "description": "Check if the API server is running and healthy",
@@ -6384,6 +6474,50 @@
                 }
             }
         },
+        "/system/boot": {
+            "get": {
+                "description": "Read current boot device details, Unraid 7.3+ internal-boot eligibility flags from var.ini, flash-with-internal-boot-setup detection, and non-USB assignable candidate drive warnings. Strictly read-only and degrades gracefully on older Unraid releases.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "System"
+                ],
+                "summary": "Get system boot and internal-boot eligibility info",
+                "responses": {
+                    "200": {
+                        "description": "System boot and internal-boot eligibility information",
+                        "schema": {
+                            "$ref": "#/definitions/dto.SystemBootInfo"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "408": {
+                        "description": "Request canceled",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error reading system boot information",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "504": {
+                        "description": "Request timed out",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/system/flash": {
             "get": {
                 "description": "Read health information for the USB flash boot drive",
@@ -9110,6 +9244,49 @@
                 }
             }
         },
+        "dto.BootCandidateDrive": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "example": "nvme1n1"
+                },
+                "eligible": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "id": {
+                    "type": "string",
+                    "example": "Samsung_SSD_980_PRO_2TB_S5GXNX0R999999"
+                },
+                "interface_type": {
+                    "type": "string",
+                    "example": "nvme"
+                },
+                "model": {
+                    "type": "string",
+                    "example": "Samsung SSD 980 PRO 2TB"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "dev1"
+                },
+                "serial_number": {
+                    "type": "string",
+                    "example": "S5GXNX0R999999"
+                },
+                "size_bytes": {
+                    "type": "integer",
+                    "example": 2000398934016
+                },
+                "warnings": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
         "dto.BootInfo": {
             "type": "object",
             "properties": {
@@ -9137,6 +9314,47 @@
                     "description": "Boot partition filesystem",
                     "type": "string",
                     "example": "vfat"
+                }
+            }
+        },
+        "dto.CPUBreakdown": {
+            "type": "object",
+            "properties": {
+                "guest": {
+                    "type": "number",
+                    "example": 0
+                },
+                "idle": {
+                    "type": "number",
+                    "example": 62.5
+                },
+                "iowait": {
+                    "type": "number",
+                    "example": 2.3
+                },
+                "irq": {
+                    "type": "number",
+                    "example": 0.1
+                },
+                "nice": {
+                    "type": "number",
+                    "example": 0.2
+                },
+                "softirq": {
+                    "type": "number",
+                    "example": 1.2
+                },
+                "steal": {
+                    "type": "number",
+                    "example": 0.2
+                },
+                "system": {
+                    "type": "number",
+                    "example": 8.1
+                },
+                "user": {
+                    "type": "number",
+                    "example": 25.4
                 }
             }
         },
@@ -9270,6 +9488,27 @@
                 "voltage": {
                     "type": "string",
                     "example": "1.0 V"
+                }
+            }
+        },
+        "dto.CPUPackageInfo": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "name": {
+                    "type": "string",
+                    "example": "package-0"
+                },
+                "power_watts": {
+                    "type": "number",
+                    "example": 32.5
+                },
+                "temp_celsius": {
+                    "type": "number",
+                    "example": 48
                 }
             }
         },
@@ -13975,6 +14214,73 @@
                 }
             }
         },
+        "dto.PCIDevice": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string",
+                    "example": "0000:01:00.0"
+                },
+                "class_code": {
+                    "type": "string",
+                    "example": "030000"
+                },
+                "class_name": {
+                    "type": "string",
+                    "example": "VGA compatible controller"
+                },
+                "device_id": {
+                    "type": "string",
+                    "example": "1b80"
+                },
+                "device_name": {
+                    "type": "string",
+                    "example": "GP104 [GeForce GTX 1080]"
+                },
+                "driver": {
+                    "type": "string",
+                    "example": "vfio-pci"
+                },
+                "iommu_group": {
+                    "type": "integer",
+                    "example": 12
+                },
+                "vendor_id": {
+                    "type": "string",
+                    "example": "10de"
+                },
+                "vendor_name": {
+                    "type": "string",
+                    "example": "NVIDIA Corporation"
+                },
+                "vfio_bound": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "vfio_configured": {
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "dto.PCIDeviceList": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "example": 2
+                },
+                "devices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.PCIDevice"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
         "dto.PSUDevice": {
             "type": "object",
             "properties": {
@@ -15830,6 +16136,80 @@
                 }
             }
         },
+        "dto.SystemBootInfo": {
+            "type": "object",
+            "properties": {
+                "array_stopped": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "boot_eligible": {
+                    "description": "Unraid 7.3+ var.ini internal-boot eligibility flags (omitted on older releases).",
+                    "type": "boolean",
+                    "example": true
+                },
+                "boot_pool": {
+                    "description": "ZFS boot pool name when present",
+                    "type": "string",
+                    "example": "boot"
+                },
+                "boot_pool_type": {
+                    "description": "\"single\", \"mirror\" when on a ZFS boot pool",
+                    "type": "string",
+                    "example": "mirror"
+                },
+                "boot_size_default_mib": {
+                    "type": "integer",
+                    "example": 16384
+                },
+                "booted_from_flash_with_internal_boot_setup": {
+                    "description": "True when booted from USB flash while another non-USB disk already carries\nan internal-boot GPT partition layout.",
+                    "type": "boolean",
+                    "example": false
+                },
+                "candidate_drives": {
+                    "description": "Non-USB assignable candidate drives and aggregated human-readable warnings.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.BootCandidateDrive"
+                    }
+                },
+                "device": {
+                    "description": "Backing device of the boot partition",
+                    "type": "string",
+                    "example": "sda1"
+                },
+                "device_type": {
+                    "description": "Current boot device fields (matching BootInfo).",
+                    "type": "string",
+                    "example": "usb"
+                },
+                "drive_warnings": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "enable_boot_transfer": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "filesystem": {
+                    "description": "Boot partition filesystem",
+                    "type": "string",
+                    "example": "vfat"
+                },
+                "reserved_names": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
         "dto.SystemInfo": {
             "type": "object",
             "properties": {
@@ -15853,6 +16233,14 @@
                     "type": "boolean",
                     "example": true
                 },
+                "cpu_breakdown": {
+                    "description": "CPUBreakdown is the /proc/stat CPU time state breakdown over the same\ncollection window as CPUUsage (omitted when unavailable).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/dto.CPUBreakdown"
+                        }
+                    ]
+                },
                 "cpu_cores": {
                     "type": "integer",
                     "example": 8
@@ -15864,6 +16252,13 @@
                 "cpu_model": {
                     "type": "string",
                     "example": "Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz"
+                },
+                "cpu_packages": {
+                    "description": "CPUPackages holds per-socket CPU package power and temperature readings\nmerged from Intel RAPL and hwmon/sensors (omitted when unavailable).",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.CPUPackageInfo"
+                    }
                 },
                 "cpu_per_core_usage": {
                     "description": "CPUPerCore uses the same snapshot as CPUUsage; first readings and new cores use the average since boot.\nZero deltas retain the previous reading and baseline.",
@@ -16577,6 +16972,69 @@
                     "type": "integer",
                     "x-nullable": true,
                     "example": 0
+                }
+            }
+        },
+        "dto.USBDevice": {
+            "type": "object",
+            "properties": {
+                "bus": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "class": {
+                    "type": "string",
+                    "example": "00"
+                },
+                "description": {
+                    "type": "string",
+                    "example": "SanDisk Corp. Cruzer Blade"
+                },
+                "device": {
+                    "type": "integer",
+                    "example": 2
+                },
+                "manufacturer": {
+                    "type": "string",
+                    "example": "SanDisk"
+                },
+                "max_power": {
+                    "type": "string",
+                    "example": "200mA"
+                },
+                "product": {
+                    "type": "string",
+                    "example": "Cruzer Blade"
+                },
+                "product_id": {
+                    "type": "string",
+                    "example": "5567"
+                },
+                "speed": {
+                    "type": "string",
+                    "example": "480"
+                },
+                "vendor_id": {
+                    "type": "string",
+                    "example": "0781"
+                }
+            }
+        },
+        "dto.USBDeviceList": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "example": 2
+                },
+                "devices": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.USBDevice"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
                 }
             }
         },

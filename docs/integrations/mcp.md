@@ -154,20 +154,23 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (160 total)
+## Available Tools (163 total)
 
 ### System Monitoring Tools
 
-| Tool                      | Description                                                                                             |
-| ------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `get_system_info`         | System information including hostname, CPU, RAM, temperatures, and uptime                               |
-| `run_self_test`           | OS-resilience self-test: Unraid version, overall data-source health, capabilities, per-subsystem status |
-| `get_array_status`        | Array state, capacity, parity information, and disk assignments                                         |
-| `get_hardware_info`       | Motherboard, CPU, and memory details from DMI/SMBIOS                                                    |
-| `get_registration`        | Unraid license and registration information                                                             |
-| `get_health_status`       | Overall system health status                                                                            |
-| `get_diagnostic_summary`  | Comprehensive diagnostic summary including all subsystems                                               |
-| `get_network_access_urls` | All available access URLs (LAN, WAN, mDNS, IPv6)                                                        |
+| Tool                      | Description                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `get_system_info`         | System information including hostname, CPU (with state breakdown & per-package power/temp), RAM, temps, and uptime    |
+| `run_self_test`           | OS-resilience self-test: Unraid version, overall data-source health, capabilities, per-subsystem status               |
+| `get_array_status`        | Array state, capacity, parity information, and disk assignments                                                       |
+| `get_hardware_info`       | Motherboard, CPU, and memory details from DMI/SMBIOS                                                                  |
+| `get_pci_devices`         | Host PCI devices from sysfs with IOMMU groups, active driver, VFIO status (`vfio_only` filter), and `lspci` names     |
+| `get_usb_devices`         | Attached host USB devices from sysfs enriched with `lsusb` descriptions (USB serial numbers excluded for privacy)     |
+| `get_boot_info`           | Current boot device, Unraid 7.3+ internal-boot eligibility flags from `var.ini`, and non-USB candidate drive warnings |
+| `get_registration`        | Unraid license and registration information                                                                           |
+| `get_health_status`       | Overall system health status                                                                                          |
+| `get_diagnostic_summary`  | Comprehensive diagnostic summary including all subsystems                                                             |
+| `get_network_access_urls` | All available access URLs (LAN, WAN, mDNS, IPv6)                                                                      |
 
 #### Disk counts in health summaries
 
@@ -558,12 +561,13 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (94 tools)
+### Read-Only Tools (97 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
 ```
-get_system_info, get_array_status, get_hardware_info, get_health_status,
+get_system_info, get_array_status, get_hardware_info, get_pci_devices, get_usb_devices,
+get_boot_info, get_health_status,
 get_diagnostic_summary, get_registration, get_network_info, get_network_access_urls,
 get_ups_status, get_ups_config, get_nut_status, get_gpu_metrics, list_disks, get_disk_info,
 get_assignable_disks, get_disk_settings, list_shares, get_share_config, get_unassigned_devices,

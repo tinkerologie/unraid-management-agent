@@ -358,6 +358,57 @@
       ]
     },
     {
+      "id": "hardware-pci",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/hardware/pci",
+      "status": 200,
+      "model": "dto.PCIDeviceList",
+      "case": "Host PCI devices from sysfs with IOMMU group 0, active driver, VFIO flags, and lspci names",
+      "semantics": [
+        "object",
+        "list",
+        "zero",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "hardware-pci.json",
+      "sha256": "de605bcc9ac4cbb1d2a73e0d84e35b3e6f74c9e130232fca1cd76b29e20a7986"
+    },
+    {
+      "id": "hardware-pci-vfio-only",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/hardware/pci?vfio_only=true",
+      "status": 200,
+      "model": "dto.PCIDeviceList",
+      "case": "Host PCI devices filtered to VFIO-bound or VFIO-configured functions",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "hardware-pci-vfio-only.json",
+      "sha256": "9e5348107252f7b9fd194ae1b79417bf28589b64591bfd1deaab8aabb9ca79b9"
+    },
+    {
+      "id": "hardware-usb",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/hardware/usb",
+      "status": 200,
+      "model": "dto.USBDeviceList",
+      "case": "Privacy-safe host USB devices from sysfs enriched with lsusb descriptions and zero serial exposure",
+      "semantics": [
+        "object",
+        "list",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "hardware-usb.json",
+      "sha256": "cd07f02c0747c3423417e18876649c32cc7de27b3323dfa8b674053e23dae436"
+    },
+    {
       "id": "mover-active-no-progress",
       "transport": "rest",
       "method": "GET",
@@ -1093,6 +1144,22 @@
       "sha256": "c6c6e010a2b07b9275e64161130a5418e123f8d953db7a31d9a456e043dd4e0e"
     },
     {
+      "id": "system-boot-eligible",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/system/boot",
+      "status": 200,
+      "model": "dto.SystemBootInfo",
+      "case": "Unraid 7.3+ read-only internal boot eligibility flags, flash setup detection, and candidate drive warnings",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "system-boot-eligible.json",
+      "sha256": "280c76afee6a0fd7deb9dd9c4d5df64a7a6a0e232dcbb832a57380dd2e8ccbb1"
+    },
+    {
       "id": "system-boot-health",
       "transport": "rest",
       "method": "GET",
@@ -1123,6 +1190,41 @@
       "origin": "dto-constructed",
       "fixture": "system-boot-health-omitted.json",
       "sha256": "d2907ffee79b11618c7b102bb3f198197c47b1e37d2998d0d62fc8ec757e56b4"
+    },
+    {
+      "id": "system-boot-legacy",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/system/boot",
+      "status": 200,
+      "model": "dto.SystemBootInfo",
+      "case": "Unraid 6.12/7.2 graceful fallback omitting 7.3+ internal-boot keys when absent",
+      "semantics": [
+        "object",
+        "list",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "system-boot-legacy.json",
+      "sha256": "a70f5a89a360b19b4bb57caf838c27126bdc87fbd1baff61b9da451365adc7ab"
+    },
+    {
+      "id": "system-cpu-telemetry",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/system",
+      "status": 200,
+      "model": "dto.SystemInfo",
+      "case": "System metrics with additive /proc/stat cpu_breakdown and multi-socket cpu_packages telemetry",
+      "semantics": [
+        "object",
+        "list",
+        "zero",
+        "omitted"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "system-cpu-telemetry.json",
+      "sha256": "70003e4b589b701387fffc89060e325465f6766f84b4147a75293090c42dbb77"
     },
     {
       "id": "ups-empty",

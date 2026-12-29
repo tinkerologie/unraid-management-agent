@@ -1,0 +1,9 @@
+{
+  "device_type": "usb",
+  "device": "sda1",
+  "filesystem": "vfat",
+  "array_stopped": false,
+  "booted_from_flash_with_internal_boot_setup": false,
+  "candidate_drives": [],
+  "timestamp": "2026-01-01T00:00:00Z"
+}
