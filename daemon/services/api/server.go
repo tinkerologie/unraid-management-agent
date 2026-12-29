@@ -215,6 +215,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/docker/updates", s.handleDockerCheckUpdates).Methods("GET")
 	api.HandleFunc("/docker/updates/refresh", s.handleDockerUpdatesRefresh).Methods("POST")
 	api.HandleFunc("/docker/update-all", s.handleDockerUpdateAll).Methods("POST")
+	api.HandleFunc("/docker/autostart", s.handleDockerAutostartOrder).Methods("PUT")
 	api.HandleFunc("/docker/{id}", s.handleDockerInfo).Methods("GET")
 	api.HandleFunc("/docker/{id}/check-update", s.handleDockerCheckUpdate).Methods("GET")
 	api.HandleFunc("/docker/{id}/size", s.handleDockerSize).Methods("GET")

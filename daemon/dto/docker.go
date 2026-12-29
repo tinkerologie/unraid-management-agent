@@ -54,7 +54,11 @@ type ContainerInfo struct {
 	UpdateStatus    string     `json:"update_status" example:"up_to_date"` // see UpdateStatus* constants
 	UpdateAvailable *bool      `json:"update_available,omitempty"`         // null when not yet checked / registry unreachable (field omitted in JSON)
 	UpdateChecked   *time.Time `json:"update_checked,omitempty"`
-	Timestamp       time.Time  `json:"timestamp"`
+	// Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart file.
+	AutoStart      bool      `json:"auto_start" example:"true"`
+	AutoStartOrder int       `json:"auto_start_order,omitempty" example:"1"`
+	AutoStartWait  int       `json:"auto_start_wait,omitempty" example:"15"`
+	Timestamp      time.Time `json:"timestamp"`
 
 	SourceStatus *SourceStatus `json:"source_status,omitempty"`
 }
@@ -367,6 +371,10 @@ type ContainerRemoveRequest struct {
 type ContainerAutostartRequest struct {
 	// Enabled controls whether autostart is turned on (true) or off (false).
 	Enabled bool `json:"enabled"`
+	// WaitSeconds optionally sets the post-start wait delay in seconds (0..3600).
+	// When omitted and Enabled is true, any existing wait delay is preserved.
+	// Passing 0 explicitly clears the wait delay.
+	WaitSeconds *int `json:"wait_seconds,omitempty" example:"15"`
 }
 
 // PortConflict reports a host port bound by more than one container.

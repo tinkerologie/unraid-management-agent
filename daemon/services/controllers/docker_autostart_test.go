@@ -1,0 +1,380 @@
+package controllers
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
+)
+
+// modifyAutostartFile delegates to modifyAutostartFileWithWait for existing
+// docker_test.go unit tests.
+func modifyAutostartFile(path, containerName string, enabled bool) error {
+	return modifyAutostartFileWithWait(path, containerName, enabled, nil)
+}
+
+type fakeAutostartDockerEngine struct {
+	containers map[string]struct {
+		id   string
+		name string
+	}
+}
+
+func newFakeAutostartDockerEngine() *fakeAutostartDockerEngine {
+	e := &fakeAutostartDockerEngine{
+		containers: make(map[string]struct {
+			id   string
+			name string
+		}),
+	}
+	add := func(id, name string) {
+		entry := struct {
+			id   string
+			name string
+		}{id: id, name: name}
+		e.containers[name] = entry
+		e.containers[id] = entry
+		if len(id) >= 12 {
+			e.containers[id[:12]] = entry
+		}
+	}
+	add("1111111111111111111111111111111111111111111111111111111111111111", "plex")
+	add("2222222222222222222222222222222222222222222222222222222222222222", "sonarr")
+	add("3333333333333333333333333333333333333333333333333333333333333333", "radarr")
+	return e
+}
+
+func (e *fakeAutostartDockerEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/_ping") {
+		w.Header().Set("API-Version", "1.48")
+		_, _ = w.Write([]byte(`"OK"`))
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, "/json") && strings.Contains(r.URL.Path, "/containers/") {
+		idx := strings.Index(r.URL.Path, "/containers/")
+		ref := strings.TrimSuffix(r.URL.Path[idx+len("/containers/"):], "/json")
+		if c, ok := e.containers[ref]; ok {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Id":   c.id,
+				"Name": "/" + c.name,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container: " + ref})
+		return
+	}
+	w.WriteHeader(http.StatusNotFound)
+}
+
+func useFakeAutostartEnv(t *testing.T) (string, *DockerController) {
+	t.Helper()
+	srv := httptest.NewServer(newFakeAutostartDockerEngine())
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unraid-autostart")
+	restoreCtrl := SetDockerAutostartFile(path)
+	t.Cleanup(restoreCtrl)
+	restoreCol := collectors.SetDockerAutostartFile(path)
+	t.Cleanup(restoreCol)
+
+	ctrl := NewDockerController()
+	t.Cleanup(func() { _ = ctrl.Close() })
+	return path, ctrl
+}
+
+func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
+	t.Run("matches and removes waited entry without duplicates", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("sonarr 10\nplex 30\nradarr\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := ctrl.SetAutostartWithWait("111111111111", false, nil); err != nil {
+			t.Fatalf("disable plex failed: %v", err)
+		}
+
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "sonarr 10\nradarr\n"
+		if string(got) != want {
+			t.Fatalf("file content = %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("preserves existing wait delay when enabled=true and wait_seconds omitted", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("sonarr\nplex 30\nradarr 5\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := ctrl.SetAutostartWithWait("plex", true, nil); err != nil {
+			t.Fatalf("enable plex failed: %v", err)
+		}
+
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "sonarr\nplex 30\nradarr 5\n"
+		if string(got) != want {
+			t.Fatalf("file content = %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("updates wait delay and clears wait delay when wait_seconds=0", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("plex 30\nsonarr\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		wait45 := 45
+		if err := ctrl.SetAutostartWithWait("plex", true, &wait45); err != nil {
+			t.Fatalf("update wait failed: %v", err)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != "plex 45\nsonarr\n" {
+			t.Fatalf("after wait=45: got %q", string(got))
+		}
+
+		waitZero := 0
+		if err := ctrl.SetAutostartWithWait("plex", true, &waitZero); err != nil {
+			t.Fatalf("clear wait failed: %v", err)
+		}
+		got, _ = os.ReadFile(path)
+		if string(got) != "plex\nsonarr\n" {
+			t.Fatalf("after wait=0: got %q, want %q", string(got), "plex\nsonarr\n")
+		}
+	})
+
+	t.Run("appends new container with boundary wait=3600 and preserves file mode", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("sonarr\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+
+		waitMax := 3600
+		if err := ctrl.SetAutostartWithWait("plex", true, &waitMax); err != nil {
+			t.Fatalf("enable with wait=3600 failed: %v", err)
+		}
+		got, _ := os.ReadFile(path)
+		if string(got) != "sonarr\nplex 3600\n" {
+			t.Fatalf("got %q", string(got))
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o640 {
+			t.Fatalf("mode = %o, want 0640", info.Mode().Perm())
+		}
+	})
+
+	t.Run("creates new file with 0644 permissions", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		wait15 := 15
+		if err := ctrl.SetAutostartWithWait("plex", true, &wait15); err != nil {
+			t.Fatalf("enable on missing file failed: %v", err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("mode = %o, want 0644", info.Mode().Perm())
+		}
+	})
+
+	t.Run("removes file cleanly when last entry disabled", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("plex 20\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.SetAutostartWithWait("plex", false, nil); err != nil {
+			t.Fatalf("disable last failed: %v", err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected autostart file removed, stat err = %v", err)
+		}
+	})
+
+	t.Run("rejects out-of-range wait_seconds with 400 and unknown container with 404", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("plex 10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, bad := range []int{-1, 3601} {
+			w := bad
+			err := ctrl.SetAutostartWithWait("plex", true, &w)
+			if err == nil || HTTPStatusCode(err) != http.StatusBadRequest {
+				t.Fatalf("wait=%d: got err=%v status=%d, want 400", bad, err, HTTPStatusCode(err))
+			}
+		}
+
+		err := ctrl.SetAutostartWithWait("missing-container", true, nil)
+		if err == nil || HTTPStatusCode(err) != http.StatusNotFound {
+			t.Fatalf("unknown container: got err=%v status=%d, want 404", err, HTTPStatusCode(err))
+		}
+
+		// File must remain untouched after failed calls
+		got, _ := os.ReadFile(path)
+		if string(got) != "plex 10\n" {
+			t.Fatalf("file was modified on error: %q", string(got))
+		}
+	})
+}
+
+func TestSetAutostartOrder_BatchAtomic(t *testing.T) {
+	t.Run("writes exact order with waits and skips disabled entries", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		wait20 := 20
+		waitZero := 0
+
+		res, err := ctrl.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{
+			{ID: "333333333333", AutoStart: true, WaitSeconds: &wait20},
+			{ID: "sonarr", AutoStart: false},
+			{ID: "plex", AutoStart: true, WaitSeconds: &waitZero},
+		})
+		if err != nil {
+			t.Fatalf("SetAutostartOrder failed: %v", err)
+		}
+		if res.EnabledCount != 2 || res.FileRemoved || len(res.Containers) != 3 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if res.Containers[0].ContainerName != "radarr" || res.Containers[0].AutoStartOrder != 1 || res.Containers[0].AutoStartWait != 20 {
+			t.Fatalf("unexpected entry[0]: %+v", res.Containers[0])
+		}
+		if res.Containers[1].ContainerName != "sonarr" || res.Containers[1].AutoStart || res.Containers[1].AutoStartOrder != 0 {
+			t.Fatalf("unexpected entry[1]: %+v", res.Containers[1])
+		}
+		if res.Containers[2].ContainerName != "plex" || res.Containers[2].AutoStartOrder != 2 || res.Containers[2].AutoStartWait != 0 {
+			t.Fatalf("unexpected entry[2]: %+v", res.Containers[2])
+		}
+
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "radarr 20\nplex\n"
+		if string(got) != want {
+			t.Fatalf("file content = %q, want %q", string(got), want)
+		}
+
+		// Must never create or touch userprefs.cfg
+		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "userprefs.cfg")); !os.IsNotExist(err) {
+			t.Fatalf("userprefs.cfg should not exist")
+		}
+	})
+
+	t.Run("removes autostart file when zero entries enabled", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("plex 10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := ctrl.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{
+			{ID: "plex", AutoStart: false},
+		})
+		if err != nil {
+			t.Fatalf("SetAutostartOrder disable all failed: %v", err)
+		}
+		if res.EnabledCount != 0 || !res.FileRemoved {
+			t.Fatalf("expected EnabledCount=0 and FileRemoved=true, got %+v", res)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected autostart file removed, stat err = %v", err)
+		}
+
+		// Explicit empty slice also removes file cleanly without error.
+		if err := os.WriteFile(path, []byte("plex 10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		resEmpty, err := ctrl.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{})
+		if err != nil {
+			t.Fatalf("SetAutostartOrder empty slice failed: %v", err)
+		}
+		if resEmpty.EnabledCount != 0 || !resEmpty.FileRemoved {
+			t.Fatalf("expected EnabledCount=0 and FileRemoved=true for empty slice, got %+v", resEmpty)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("expected autostart file removed on empty slice, stat err = %v", err)
+		}
+	})
+
+	t.Run("validates atomically and leaves file untouched on errors", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		initial := "plex 15\n"
+		if err := os.WriteFile(path, []byte(initial), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		neg := -1
+		tooHigh := 3601
+		cases := []struct {
+			name       string
+			entries    []dto.DockerAutostartEntry
+			wantStatus int
+		}{
+			{"nil list", nil, http.StatusBadRequest},
+			{"empty ref", []dto.DockerAutostartEntry{{ID: "", AutoStart: true}}, http.StatusBadRequest},
+			{"path traversal ref", []dto.DockerAutostartEntry{{ID: "../etc/passwd", AutoStart: true}}, http.StatusBadRequest},
+			{"duplicate raw ref", []dto.DockerAutostartEntry{{ID: "plex", AutoStart: true}, {ID: "plex", AutoStart: false}}, http.StatusBadRequest},
+			{"duplicate resolved ref (ID and name)", []dto.DockerAutostartEntry{{ID: "111111111111", AutoStart: true}, {ID: "plex", AutoStart: true}}, http.StatusBadRequest},
+			{"negative wait", []dto.DockerAutostartEntry{{ID: "plex", AutoStart: true, WaitSeconds: &neg}}, http.StatusBadRequest},
+			{"wait above 3600 even when disabled", []dto.DockerAutostartEntry{{ID: "plex", AutoStart: false, WaitSeconds: &tooHigh}}, http.StatusBadRequest},
+			{"unknown container", []dto.DockerAutostartEntry{{ID: "plex", AutoStart: true}, {ID: "ghost", AutoStart: true}}, http.StatusNotFound},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ctrl.SetAutostartOrder(context.Background(), tc.entries)
+				if err == nil || HTTPStatusCode(err) != tc.wantStatus {
+					t.Fatalf("got err=%v status=%d, want status=%d", err, HTTPStatusCode(err), tc.wantStatus)
+				}
+				got, readErr := os.ReadFile(path)
+				if readErr != nil || string(got) != initial {
+					t.Fatalf("autostart file mutated on error: err=%v content=%q", readErr, string(got))
+				}
+			})
+		}
+	})
+
+	t.Run("concurrent reads and writes are race-safe", func(t *testing.T) {
+		path, _ := useFakeAutostartEnv(t)
+		wait5 := 5
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				c := NewDockerController()
+				defer func() { _ = c.Close() }()
+				_ = c.SetAutostartWithWait("plex", true, &wait5)
+			})
+			wg.Go(func() {
+				c := NewDockerController()
+				defer func() { _ = c.Close() }()
+				_, _ = c.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{
+					{ID: "plex", AutoStart: true, WaitSeconds: &wait5},
+					{ID: "sonarr", AutoStart: true},
+				})
+			})
+			wg.Go(func() {
+				_, _ = collectors.ReadAutostartEntries(path)
+			})
+		}
+		wg.Wait()
+	})
+}
