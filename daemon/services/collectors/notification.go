@@ -14,6 +14,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -74,56 +75,69 @@ func NewNotificationCollector(ctx *domain.Context) *NotificationCollector {
 	return &NotificationCollector{ctx: ctx, dynamixCfgPath: constants.DynamixCfg}
 }
 
+// CollectNotificationList reads the unread and archive notification directories
+// from disk and builds a complete NotificationList snapshot with overview counts.
+// Exported so controllers and API handlers reuse the exact collector parsing and
+// overview calculation after notification mutations.
+func CollectNotificationList(unreadDir, archiveDir string) *dto.NotificationList {
+	unread := CollectNotificationsFromDir(unreadDir, "unread")
+	archived := CollectNotificationsFromDir(archiveDir, "archive")
+
+	overview := CalculateNotificationOverview(unread, archived)
+
+	all := make([]dto.Notification, 0, len(unread)+len(archived))
+	all = append(all, unread...)
+	all = append(all, archived...)
+
+	return &dto.NotificationList{
+		Overview:      overview,
+		Notifications: all,
+		Timestamp:     time.Now(),
+	}
+}
+
 // collect gathers all notifications and publishes to event bus
 func (c *NotificationCollector) collect() {
 	unreadDir, archiveDir := c.unreadDir, c.archiveDir
 	if unreadDir == "" {
 		unreadDir, archiveDir = notificationsDir, notificationsArchiveDir
 	}
-	unread := c.collectNotifications(unreadDir, "unread")
-	archived := c.collectNotifications(archiveDir, "archive")
-
-	overview := c.calculateOverview(unread, archived)
-
-	notificationList := &dto.NotificationList{
-		Overview:      overview,
-		Notifications: append(unread, archived...),
-		Timestamp:     time.Now(),
-	}
+	notificationList := CollectNotificationList(unreadDir, archiveDir)
 
 	domain.Publish(c.ctx.Hub, constants.TopicNotificationsUpdate, notificationList)
 }
 
-// collectNotifications reads all notification files from a directory
-func (c *NotificationCollector) collectNotifications(dir string, notifType string) []dto.Notification {
+// CollectNotificationsFromDir reads all .notify files from dir and returns them
+// sorted newest-first.
+func CollectNotificationsFromDir(dir string, notifType string) []dto.Notification {
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		logger.Debug("Failed to read notifications directory %s: %v", dir, err)
 		return []dto.Notification{}
 	}
 
-	var notifications []dto.Notification
+	notifications := []dto.Notification{}
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), ".notify") {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".notify") {
 			continue
 		}
 
-		notification := c.parseNotificationFile(filepath.Join(dir, file.Name()), notifType)
+		notification := ParseNotificationFile(filepath.Join(dir, file.Name()), notifType)
 		if notification != nil {
 			notifications = append(notifications, *notification)
 		}
 	}
 
 	// Sort by timestamp descending (newest first)
-	slices.SortFunc(notifications, func(a, b dto.Notification) int {
+	slices.SortStableFunc(notifications, func(a, b dto.Notification) int {
 		return b.Timestamp.Compare(a.Timestamp)
 	})
 
 	return notifications
 }
 
-// parseNotificationFile parses a notification file and returns a Notification
-func (c *NotificationCollector) parseNotificationFile(path string, notifType string) *dto.Notification {
+// ParseNotificationFile parses a single .notify file and returns a Notification.
+func ParseNotificationFile(path string, notifType string) *dto.Notification {
 	content, err := os.ReadFile(path) // #nosec G304 - Path is from controlled directory scan
 	if err != nil {
 		logger.Debug("Failed to read notification file %s: %v", path, err)
@@ -217,24 +231,24 @@ func stripSlashes(s string) string {
 	return b.String()
 }
 
-// calculateOverview calculates notification counts by type and importance
-func (c *NotificationCollector) calculateOverview(unread, archived []dto.Notification) dto.NotificationOverview {
+// CalculateNotificationOverview calculates notification counts by type and importance.
+func CalculateNotificationOverview(unread, archived []dto.Notification) dto.NotificationOverview {
 	return dto.NotificationOverview{
-		Unread:  c.countByImportance(unread),
-		Archive: c.countByImportance(archived),
+		Unread:  countNotificationsByImportance(unread),
+		Archive: countNotificationsByImportance(archived),
 	}
 }
 
-// countByImportance counts notifications by importance level
-func (c *NotificationCollector) countByImportance(notifications []dto.Notification) dto.NotificationCounts {
+// countNotificationsByImportance counts notifications by importance level.
+func countNotificationsByImportance(notifications []dto.Notification) dto.NotificationCounts {
 	counts := dto.NotificationCounts{}
 	for _, n := range notifications {
-		switch n.Importance {
+		switch lib.NormalizeNotificationImportance(n.Importance) {
 		case "alert":
 			counts.Alert++
 		case "warning":
 			counts.Warning++
-		case "info", "normal": // "normal" is Dynamix's importance level for informational notifications
+		case "info":
 			counts.Info++
 		}
 	}

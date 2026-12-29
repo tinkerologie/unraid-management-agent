@@ -1,24 +1,61 @@
 package controllers
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 )
 
+const (
+	// MaxNotificationBatchSize bounds the number of IDs accepted by batch
+	// notification archive/unarchive endpoints and tools.
+	MaxNotificationBatchSize = 200
+
+	// DefaultWarningsAndAlertsLimit is the default limit for the warnings-and-alerts view.
+	DefaultWarningsAndAlertsLimit = 50
+
+	// MaxWarningsAndAlertsLimit is the maximum limit accepted by the warnings-and-alerts view.
+	MaxWarningsAndAlertsLimit = 200
+)
+
+// ErrInvalidNotificationInput is returned when a notification request fails
+// input validation (mapped to HTTP 400 Bad Request by REST handlers).
+var ErrInvalidNotificationInput = errors.New("invalid notification input")
+
+// notificationInputError wraps a validation error so errors.Is(err, ErrInvalidNotificationInput)
+// matches while preserving the underlying error message verbatim.
+type notificationInputError struct {
+	err error
+}
+
+func (e notificationInputError) Error() string   { return e.err.Error() }
+func (e notificationInputError) Unwrap() []error { return []error{ErrInvalidNotificationInput, e.err} }
+
+func invalidNotificationInput(err error) error {
+	return notificationInputError{err: err}
+}
+
 // Package-level variables for notification directories (overridable in tests)
 var (
 	notificationsDir        = "/boot/config/plugins/dynamix/notifications/unread"
 	notificationsArchiveDir = "/boot/config/plugins/dynamix/notifications/archive"
+
+	// notificationWriteMu serializes all notification directory mutations and
+	// if_unique check-and-create operations in-process.
+	notificationWriteMu sync.Mutex
 )
 
 func init() {
@@ -26,6 +63,52 @@ func init() {
 	// controller operations (create/archive/delete) target the same directories
 	// the notification collector watches.
 	notificationsDir, notificationsArchiveDir = collectors.ResolveNotificationDirs(constants.DynamixCfg)
+}
+
+// SetNotificationDirsForTest overrides the unread and archive directories used
+// by notification controllers and returns a restore function. Intended for
+// deterministic temp-directory tests in other packages (e.g., api and mcp).
+func SetNotificationDirsForTest(unread, archive string) func() {
+	notificationWriteMu.Lock()
+	oldUnread, oldArchive := notificationsDir, notificationsArchiveDir
+	notificationsDir, notificationsArchiveDir = unread, archive
+	notificationWriteMu.Unlock()
+
+	return func() {
+		notificationWriteMu.Lock()
+		notificationsDir, notificationsArchiveDir = oldUnread, oldArchive
+		notificationWriteMu.Unlock()
+	}
+}
+
+// CollectNotificationList reads the live unread and archive notification
+// directories from disk and returns a fresh NotificationList snapshot.
+func CollectNotificationList() *dto.NotificationList {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+	return collectNotificationListLocked()
+}
+
+func collectNotificationListLocked() *dto.NotificationList {
+	return collectors.CollectNotificationList(notificationsDir, notificationsArchiveDir)
+}
+
+type notificationFingerprint struct {
+	importance  string
+	title       string
+	subject     string
+	description string
+	link        string
+}
+
+func makeNotificationFingerprint(importance, title, subject, description, link string) notificationFingerprint {
+	return notificationFingerprint{
+		importance:  lib.NormalizeNotificationImportance(importance),
+		title:       strings.TrimSpace(title),
+		subject:     strings.TrimSpace(subject),
+		description: strings.TrimSpace(description),
+		link:        strings.TrimSpace(link),
+	}
 }
 
 // CreateNotification creates a new notification file in the same format as the
@@ -36,11 +119,19 @@ func init() {
 // first. Files are written atomically so a failed write (e.g. ENOSPC) never
 // leaves a partial .notify file behind. See issue #134.
 func CreateNotification(title, subject, description, importance, link string) error {
+	_, err := CreateNotificationWithOptions(title, subject, description, importance, link, false)
+	return err
+}
+
+// CreateNotificationWithOptions creates a notification and, when ifUnique is
+// true, suppresses creation if an equivalent unread notification (matching the
+// normalized 5-field fingerprint) already exists on disk. The check-and-create
+// runs under an in-process mutex so concurrent callers never race.
+func CreateNotificationWithOptions(title, subject, description, importance, link string, ifUnique bool) (*dto.NotificationCreateResponse, error) {
 	if err := lib.ValidateNotificationImportance(importance); err != nil {
-		return err
+		return nil, invalidNotificationInput(err)
 	}
 
-	timestamp := time.Now()
 	event := safeFilename(title)
 	if len(event) > 50 {
 		event = event[:50]
@@ -48,17 +139,35 @@ func CreateNotification(title, subject, description, importance, link string) er
 
 	// Validate sanitized title to prevent path traversal
 	if err := validateFilename(event); err != nil {
-		return fmt.Errorf("invalid title: %w", err)
+		return nil, invalidNotificationInput(fmt.Errorf("invalid title: %w", err))
 	}
 
-	filename := fmt.Sprintf("%s_%d.notify", event, timestamp.Unix())
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
 
+	if ifUnique {
+		target := makeNotificationFingerprint(importance, title, subject, description, link)
+		existing := collectors.CollectNotificationsFromDir(notificationsDir, "unread")
+		for _, n := range existing {
+			if makeNotificationFingerprint(n.Importance, n.Title, n.Subject, n.Description, n.Link) == target {
+				return &dto.NotificationCreateResponse{
+					Created:      false,
+					Deduplicated: true,
+					ExistingID:   n.ID,
+					Message:      "Duplicate unread notification already exists",
+				}, nil
+			}
+		}
+	}
+
+	timestamp := time.Now()
+	filename := uniqueNotificationFilenameLocked(event, timestamp.Unix())
 	path := filepath.Join(notificationsDir, filename)
 
 	// Verify the final path is within the notifications directory
 	cleanPath := filepath.Clean(path)
-	if !strings.HasPrefix(cleanPath, notificationsDir) {
-		return fmt.Errorf("invalid notification path: path escapes notifications directory")
+	if filepath.Dir(cleanPath) != filepath.Clean(notificationsDir) {
+		return nil, invalidNotificationInput(errors.New("invalid notification path: path escapes notifications directory"))
 	}
 
 	fields := fmt.Sprintf("timestamp=%d\nevent=%s\nsubject=%s\ndescription=%s\nimportance=%s\n",
@@ -76,18 +185,51 @@ func CreateNotification(title, subject, description, importance, link string) er
 	unread := fields + fmt.Sprintf("link=%s\n", iniQuote(link))
 	if err := writeFileAtomic(notificationsDir, filename, []byte(unread)); err != nil {
 		logger.Error("Failed to create notification: %v", err)
-		return fmt.Errorf("failed to create notification: %w", err)
+		return nil, fmt.Errorf("failed to create notification: %w", err)
 	}
 
 	logger.Info("Created notification: %s", filename)
-	return nil
+	return &dto.NotificationCreateResponse{
+		Created: true,
+		ID:      filename,
+		Message: "Notification created successfully",
+	}, nil
+}
+
+// uniqueNotificationFilenameLocked selects the stock <event>_<unix>.notify name
+// when unused and appends a numeric disambiguator only when another notification
+// already occupies that filename in unread or archive during the same second.
+func uniqueNotificationFilenameLocked(event string, epoch int64) string {
+	base := fmt.Sprintf("%s_%d.notify", event, epoch)
+	if !notificationFileExists(base) {
+		return base
+	}
+	for seq := 1; ; seq++ {
+		candidate := fmt.Sprintf("%s_%d_%d.notify", event, epoch, seq)
+		if !notificationFileExists(candidate) {
+			return candidate
+		}
+	}
+}
+
+func notificationFileExists(name string) bool {
+	if _, err := os.Stat(filepath.Join(notificationsDir, name)); err == nil {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(notificationsArchiveDir, name)); err == nil {
+		return true
+	}
+	return false
 }
 
 // ArchiveNotification moves a notification to the archive directory
 func ArchiveNotification(id string) error {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return err
+		return invalidNotificationInput(err)
 	}
 
 	src := filepath.Join(notificationsDir, id)
@@ -115,9 +257,12 @@ func ArchiveNotification(id string) error {
 
 // UnarchiveNotification moves a notification from archive back to active
 func UnarchiveNotification(id string) error {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return err
+		return invalidNotificationInput(err)
 	}
 
 	src := filepath.Join(notificationsArchiveDir, id)
@@ -126,6 +271,11 @@ func UnarchiveNotification(id string) error {
 	// Check if source file exists
 	if _, err := os.Stat(src); os.IsNotExist(err) {
 		return fmt.Errorf("archived notification not found: %s", id)
+	}
+
+	// #nosec G301 - Unraid standard permissions (0755 for directories)
+	if err := os.MkdirAll(notificationsDir, 0755); err != nil {
+		return fmt.Errorf("failed to create notifications directory: %w", err)
 	}
 
 	if err := os.Rename(src, dst); err != nil {
@@ -139,9 +289,12 @@ func UnarchiveNotification(id string) error {
 
 // DeleteNotification deletes a notification file
 func DeleteNotification(id string, isArchived bool) error {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return err
+		return invalidNotificationInput(err)
 	}
 
 	dir := notificationsDir
@@ -166,35 +319,424 @@ func DeleteNotification(id string, isArchived bool) error {
 
 // ArchiveAllNotifications archives all unread notifications
 func ArchiveAllNotifications() error {
+	_, err := ArchiveAllNotificationsFiltered("")
+	return err
+}
+
+// ArchiveAllNotificationsFiltered archives all unread notifications matching
+// importance (when non-empty, normalizing "normal" <-> "info"), or all unread
+// notifications when importance is empty.
+func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkResponse, error) {
+	wantImportance := ""
+	if importance != "" {
+		if err := lib.ValidateNotificationImportance(importance); err != nil {
+			return nil, invalidNotificationInput(err)
+		}
+		wantImportance = lib.NormalizeNotificationImportance(importance)
+	}
+
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
 	files, err := os.ReadDir(notificationsDir)
 	if err != nil {
-		return fmt.Errorf("failed to read notifications directory: %w", err)
+		return nil, fmt.Errorf("failed to read notifications directory: %w", err)
 	}
 
 	// Ensure archive directory exists
 	// #nosec G301 - Unraid standard permissions (0755 for directories)
 	if err := os.MkdirAll(notificationsArchiveDir, 0755); err != nil {
-		return fmt.Errorf("failed to create archive directory: %w", err)
+		return nil, fmt.Errorf("failed to create archive directory: %w", err)
 	}
 
-	count := 0
+	affected := 0
+	skipped := 0
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), ".notify") {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".notify") {
 			continue
 		}
 
 		src := filepath.Join(notificationsDir, file.Name())
-		dst := filepath.Join(notificationsArchiveDir, file.Name())
+		if wantImportance != "" {
+			parsed := collectors.ParseNotificationFile(src, "unread")
+			if parsed == nil || lib.NormalizeNotificationImportance(parsed.Importance) != wantImportance {
+				continue
+			}
+		}
 
+		dst := filepath.Join(notificationsArchiveDir, file.Name())
 		if err := archiveOrRemove(src, dst); err != nil {
 			logger.Warning("Failed to archive %s: %v", file.Name(), err)
+			skipped++
 			continue
 		}
-		count++
+		affected++
 	}
 
-	logger.Info("Archived %d notifications", count)
-	return nil
+	logger.Info("Archived %d notifications (skipped %d)", affected, skipped)
+	snapshot := collectNotificationListLocked()
+	return &dto.NotificationBulkResponse{
+		Message:       "All notifications archived successfully",
+		AffectedCount: affected,
+		SkippedCount:  skipped,
+		Overview:      snapshot.Overview,
+		Timestamp:     snapshot.Timestamp,
+	}, nil
+}
+
+// UnarchiveAllNotificationsFiltered unarchives all archived notifications
+// matching importance (when non-empty, normalizing "normal" <-> "info"), or all
+// archived notifications when importance is empty. Archive files whose ID still
+// exists in the unread directory (creation-time copies) are skipped so live
+// unread files and their link metadata are never overwritten.
+func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkResponse, error) {
+	wantImportance := ""
+	if importance != "" {
+		if err := lib.ValidateNotificationImportance(importance); err != nil {
+			return nil, invalidNotificationInput(err)
+		}
+		wantImportance = lib.NormalizeNotificationImportance(importance)
+	}
+
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
+	files, err := os.ReadDir(notificationsArchiveDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			snapshot := collectNotificationListLocked()
+			return &dto.NotificationBulkResponse{
+				Message:       "All notifications unarchived successfully",
+				AffectedCount: 0,
+				SkippedCount:  0,
+				Overview:      snapshot.Overview,
+				Timestamp:     snapshot.Timestamp,
+			}, nil
+		}
+		return nil, fmt.Errorf("failed to read archive directory: %w", err)
+	}
+
+	// Ensure unread directory exists
+	// #nosec G301 - Unraid standard permissions (0755 for directories)
+	if err := os.MkdirAll(notificationsDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create notifications directory: %w", err)
+	}
+
+	affected := 0
+	skipped := 0
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".notify") {
+			continue
+		}
+
+		src := filepath.Join(notificationsArchiveDir, file.Name())
+		if wantImportance != "" {
+			parsed := collectors.ParseNotificationFile(src, "archive")
+			if parsed == nil || lib.NormalizeNotificationImportance(parsed.Importance) != wantImportance {
+				continue
+			}
+		}
+
+		dst := filepath.Join(notificationsDir, file.Name())
+		if _, err := os.Stat(dst); err == nil {
+			// Skip creation-time archive copy whose ID is still present in unread/.
+			skipped++
+			continue
+		} else if !os.IsNotExist(err) {
+			logger.Warning("Failed to inspect unread notification %s: %v", file.Name(), err)
+			skipped++
+			continue
+		}
+
+		if err := os.Rename(src, dst); err != nil {
+			logger.Warning("Failed to unarchive %s: %v", file.Name(), err)
+			skipped++
+			continue
+		}
+		affected++
+	}
+
+	logger.Info("Unarchived %d notifications (skipped %d)", affected, skipped)
+	snapshot := collectNotificationListLocked()
+	return &dto.NotificationBulkResponse{
+		Message:       "All notifications unarchived successfully",
+		AffectedCount: affected,
+		SkippedCount:  skipped,
+		Overview:      snapshot.Overview,
+		Timestamp:     snapshot.Timestamp,
+	}, nil
+}
+
+// PurgeArchivedNotifications removes all .notify files from the archive
+// directory while preserving the directory itself, subdirectories, and any
+// non-.notify files.
+func PurgeArchivedNotifications() (*dto.NotificationBulkResponse, error) {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
+	files, err := os.ReadDir(notificationsArchiveDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			snapshot := collectNotificationListLocked()
+			return &dto.NotificationBulkResponse{
+				Message:       "Archived notifications purged successfully",
+				AffectedCount: 0,
+				SkippedCount:  0,
+				Overview:      snapshot.Overview,
+				Timestamp:     snapshot.Timestamp,
+			}, nil
+		}
+		return nil, fmt.Errorf("failed to read archive directory: %w", err)
+	}
+
+	affected := 0
+	skipped := 0
+	for _, file := range files {
+		if file.IsDir() || !strings.HasSuffix(file.Name(), ".notify") {
+			continue
+		}
+
+		target := filepath.Join(notificationsArchiveDir, file.Name())
+		if err := os.Remove(target); err != nil {
+			logger.Warning("Failed to remove archived notification %s: %v", file.Name(), err)
+			skipped++
+			continue
+		}
+		affected++
+	}
+
+	logger.Info("Purged %d archived notifications (skipped %d)", affected, skipped)
+	snapshot := collectNotificationListLocked()
+	return &dto.NotificationBulkResponse{
+		Message:       "Archived notifications purged successfully",
+		AffectedCount: affected,
+		SkippedCount:  skipped,
+		Overview:      snapshot.Overview,
+		Timestamp:     snapshot.Timestamp,
+	}, nil
+}
+
+// prepareBatchNotificationIDsLocked validates every ID upfront before any
+// mutation occurs and returns deduplicated IDs preserving first-seen order.
+func prepareBatchNotificationIDsLocked(ids []string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, invalidNotificationInput(errors.New("ids must contain at least 1 notification ID"))
+	}
+	if len(ids) > MaxNotificationBatchSize {
+		return nil, invalidNotificationInput(fmt.Errorf("ids cannot exceed %d items (got %d)", MaxNotificationBatchSize, len(ids)))
+	}
+
+	seen := make(map[string]struct{}, len(ids))
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if err := validateNotificationID(id); err != nil {
+			return nil, invalidNotificationInput(err)
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	return unique, nil
+}
+
+// ArchiveNotificationsBatch validates all IDs upfront (aborting with zero
+// mutations if any ID is invalid), deduplicates preserving order, and archives
+// each unread notification continue-on-error.
+func ArchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, error) {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
+	uniqueIDs, err := prepareBatchNotificationIDsLocked(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure archive directory exists
+	// #nosec G301 - Unraid standard permissions (0755 for directories)
+	if err := os.MkdirAll(notificationsArchiveDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create archive directory: %w", err)
+	}
+
+	results := make([]dto.NotificationBatchItemResult, 0, len(uniqueIDs))
+	succeeded, failed, skipped := 0, 0, 0
+	for _, id := range uniqueIDs {
+		src := filepath.Join(notificationsDir, id)
+		dst := filepath.Join(notificationsArchiveDir, id)
+
+		if _, err := os.Stat(src); err != nil {
+			failed++
+			msg := "notification not found"
+			if !os.IsNotExist(err) {
+				msg = "failed to access notification"
+			}
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: msg,
+			})
+			continue
+		}
+
+		if err := archiveOrRemove(src, dst); err != nil {
+			logger.Warning("Failed to archive notification %s in batch: %v", id, err)
+			failed++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: "failed to archive notification",
+			})
+			continue
+		}
+
+		succeeded++
+		results = append(results, dto.NotificationBatchItemResult{
+			ID:     id,
+			Status: "succeeded",
+		})
+	}
+
+	logger.Info("Batch archived notifications: succeeded=%d failed=%d skipped=%d", succeeded, failed, skipped)
+	snapshot := collectNotificationListLocked()
+	return &dto.NotificationBatchResponse{
+		Succeeded: succeeded,
+		Failed:    failed,
+		Skipped:   skipped,
+		Results:   results,
+		Overview:  snapshot.Overview,
+		Timestamp: snapshot.Timestamp,
+	}, nil
+}
+
+// UnarchiveNotificationsBatch validates all IDs upfront (aborting with zero
+// mutations if any ID is invalid), deduplicates preserving order, and unarchives
+// each archived notification continue-on-error. IDs already present in the unread
+// directory (creation-time copies) are skipped without overwriting live unread files.
+func UnarchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, error) {
+	notificationWriteMu.Lock()
+	defer notificationWriteMu.Unlock()
+
+	uniqueIDs, err := prepareBatchNotificationIDsLocked(ids)
+	if err != nil {
+		return nil, err
+	}
+
+	// Ensure unread directory exists
+	// #nosec G301 - Unraid standard permissions (0755 for directories)
+	if err := os.MkdirAll(notificationsDir, 0755); err != nil {
+		return nil, fmt.Errorf("failed to create notifications directory: %w", err)
+	}
+
+	results := make([]dto.NotificationBatchItemResult, 0, len(uniqueIDs))
+	succeeded, failed, skipped := 0, 0, 0
+	for _, id := range uniqueIDs {
+		src := filepath.Join(notificationsArchiveDir, id)
+		dst := filepath.Join(notificationsDir, id)
+
+		if _, err := os.Stat(dst); err == nil {
+			skipped++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "skipped",
+				Message: "notification already exists in unread",
+			})
+			continue
+		} else if !os.IsNotExist(err) {
+			failed++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: "failed to inspect unread notification",
+			})
+			continue
+		}
+
+		if _, err := os.Stat(src); err != nil {
+			failed++
+			msg := "archived notification not found"
+			if !os.IsNotExist(err) {
+				msg = "failed to access archived notification"
+			}
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: msg,
+			})
+			continue
+		}
+
+		if err := os.Rename(src, dst); err != nil {
+			logger.Warning("Failed to unarchive notification %s in batch: %v", id, err)
+			failed++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: "failed to unarchive notification",
+			})
+			continue
+		}
+
+		succeeded++
+		results = append(results, dto.NotificationBatchItemResult{
+			ID:     id,
+			Status: "succeeded",
+		})
+	}
+
+	logger.Info("Batch unarchived notifications: succeeded=%d failed=%d skipped=%d", succeeded, failed, skipped)
+	snapshot := collectNotificationListLocked()
+	return &dto.NotificationBatchResponse{
+		Succeeded: succeeded,
+		Failed:    failed,
+		Skipped:   skipped,
+		Results:   results,
+		Overview:  snapshot.Overview,
+		Timestamp: snapshot.Timestamp,
+	}, nil
+}
+
+// FilterWarningsAndAlerts filters notifications to unread warning and alert
+// items, sorts them newest-first, deduplicates by the canonical 5-field
+// fingerprint keeping the newest entry per fingerprint, and truncates to limit.
+// The input slice is never mutated.
+func FilterWarningsAndAlerts(notifications []dto.Notification, limit int) ([]dto.Notification, int) {
+	if limit <= 0 {
+		limit = DefaultWarningsAndAlertsLimit
+	}
+
+	candidates := make([]dto.Notification, 0, len(notifications))
+	for _, n := range notifications {
+		if n.Type != "unread" {
+			continue
+		}
+		imp := lib.NormalizeNotificationImportance(n.Importance)
+		if imp != "warning" && imp != "alert" {
+			continue
+		}
+		candidates = append(candidates, n)
+	}
+
+	slices.SortStableFunc(candidates, func(a, b dto.Notification) int {
+		return b.Timestamp.Compare(a.Timestamp)
+	})
+
+	seen := make(map[notificationFingerprint]struct{}, len(candidates))
+	deduped := []dto.Notification{}
+	for _, n := range candidates {
+		fp := makeNotificationFingerprint(n.Importance, n.Title, n.Subject, n.Description, n.Link)
+		if _, dup := seen[fp]; dup {
+			continue
+		}
+		seen[fp] = struct{}{}
+		deduped = append(deduped, n)
+	}
+
+	totalUnique := len(deduped)
+	if len(deduped) > limit {
+		deduped = deduped[:limit]
+	}
+	return deduped, totalUnique
 }
 
 var (
@@ -317,6 +859,11 @@ func validateNotificationID(id string) error {
 		return fmt.Errorf("notification ID cannot be empty")
 	}
 
+	// Reject null bytes (CWE-158)
+	if strings.ContainsRune(id, 0) {
+		return fmt.Errorf("invalid notification ID: null bytes not allowed")
+	}
+
 	// Check for parent directory references first (most specific attack)
 	if strings.Contains(id, "..") {
 		return fmt.Errorf("invalid notification ID: parent directory references not allowed")
@@ -332,16 +879,20 @@ func validateNotificationID(id string) error {
 		return fmt.Errorf("invalid notification ID: path separators not allowed")
 	}
 
-	// Validate file extension (must be .notify)
-	if !strings.HasSuffix(id, ".notify") {
+	// Validate file extension (must be .notify) and reject bare ".notify"
+	if !strings.HasSuffix(id, ".notify") || id == ".notify" {
 		return fmt.Errorf("invalid notification ID: must have .notify extension")
 	}
 
-	// Additional security: ensure the resolved path stays within the notifications directory
-	// This prevents symlink attacks and other edge cases
-	cleanPath := filepath.Clean(filepath.Join(notificationsDir, id))
-	if !strings.HasPrefix(cleanPath, notificationsDir) {
+	// Additional security: ensure the resolved paths stay directly inside the
+	// unread and archive directories without prefix-collision ambiguity.
+	cleanUnread := filepath.Clean(filepath.Join(notificationsDir, id))
+	if filepath.Dir(cleanUnread) != filepath.Clean(notificationsDir) {
 		return fmt.Errorf("invalid notification ID: path escapes notifications directory")
+	}
+	cleanArchive := filepath.Clean(filepath.Join(notificationsArchiveDir, id))
+	if filepath.Dir(cleanArchive) != filepath.Clean(notificationsArchiveDir) {
+		return fmt.Errorf("invalid notification ID: path escapes archive directory")
 	}
 
 	return nil
