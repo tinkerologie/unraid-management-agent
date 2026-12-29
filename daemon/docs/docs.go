@@ -2592,6 +2592,86 @@ const docTemplate = `{
                 }
             }
         },
+        "/docker/{id}/logs/stream": {
+            "get": {
+                "description": "Streams an initial tail (?lines=0..500, default 50) followed by live stdout/stderr (or TTY) log lines from a Docker container over Server-Sent Events (text/event-stream). Supports optional ?since= and ?timestamps=true query parameters, emits periodic heartbeat keepalives, truncates lines exceeding 64 KiB (truncated: true), and emits event: eof when the container log stream ends.",
+                "produces": [
+                    "text/event-stream"
+                ],
+                "tags": [
+                    "Docker"
+                ],
+                "summary": "Stream Docker container logs live via SSE",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Container ID or name",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "maximum": 500,
+                        "minimum": 0,
+                        "type": "integer",
+                        "default": 50,
+                        "description": "Number of initial tail lines (0-500, default 50)",
+                        "name": "lines",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Only logs since this timestamp (RFC3339/RFC3339Nano or non-negative Unix seconds)",
+                        "name": "since",
+                        "in": "query"
+                    },
+                    {
+                        "type": "boolean",
+                        "description": "Parse and include RFC3339Nano timestamps on each log event (true or false)",
+                        "name": "timestamps",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Server-Sent Events stream (event: log, heartbeat, eof, error)",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid container reference or query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Container not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Maximum concurrent SSE log streams reached",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to open Docker container log stream",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/docker/{id}/networks/attach": {
             "post": {
                 "description": "Connect an existing Docker container to an existing Docker network with optional gateway priority (nonzero requires Docker Engine API \u003e= 1.48). Requires confirm=true.",
@@ -4065,6 +4145,74 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Error reading log",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/logs/{filename}/stream": {
+            "get": {
+                "description": "Streams an initial tail (?lines=0..500, default 50) followed by live appended lines from an allowlisted Unraid system or plugin log file over Server-Sent Events (text/event-stream). Emits periodic heartbeat keepalives, truncates lines exceeding 64 KiB (truncated: true), and detects file truncation or rename rotation (emitting event: rotated).",
+                "produces": [
+                    "text/event-stream"
+                ],
+                "tags": [
+                    "Logs"
+                ],
+                "summary": "Stream a system log file live via SSE",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Log filename from the known-logs allowlist",
+                        "name": "filename",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "maximum": 500,
+                        "minimum": 0,
+                        "type": "integer",
+                        "default": 50,
+                        "description": "Number of initial tail lines (0-500, default 50)",
+                        "name": "lines",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Server-Sent Events stream (event: log, heartbeat, rotated, error)",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid filename, query parameter, or non-regular file",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Log file not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "429": {
+                        "description": "Maximum concurrent SSE log streams reached",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to open log file",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }

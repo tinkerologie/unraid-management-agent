@@ -156,6 +156,7 @@ type Server struct {
 	sseHeartbeatInterval    time.Duration
 	sseWriteTimeout         time.Duration
 	sseRotationPollInterval time.Duration
+	dockerLogStreamFn       func(ctx context.Context, containerRef string, opts controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error)
 
 	// Embedded cache store for lock-free atomic access to collector data
 	*CacheStore
@@ -287,6 +288,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/docker/{id}", s.handleDockerInfo).Methods("GET")
 	api.HandleFunc("/docker/{id}/check-update", s.handleDockerCheckUpdate).Methods("GET")
 	api.HandleFunc("/docker/{id}/size", s.handleDockerSize).Methods("GET")
+	api.HandleFunc("/docker/{id}/logs/stream", s.handleDockerLogStream).Methods("GET")
 	api.HandleFunc("/docker/{id}/logs", s.handleDockerLogs).Methods("GET")
 	api.HandleFunc("/docker/{id}/icon", s.handleDockerIcon).Methods("GET")
 	api.HandleFunc("/docker/{id}/update", s.handleDockerUpdate).Methods("POST")
