@@ -982,6 +982,28 @@ definitions:
         description: Enabled controls whether autostart is turned on (true) or off
           (false).
         type: boolean
+      wait_seconds:
+        description: |-
+          WaitSeconds optionally sets the post-start wait delay in seconds (0..3600).
+          When omitted and Enabled is true, any existing wait delay is preserved.
+          Passing 0 explicitly clears the wait delay.
+        example: 15
+        type: integer
+    type: object
+  dto.ContainerBatchUpdateRequest:
+    properties:
+      containers:
+        description: |-
+          Containers is the ordered list of 1..100 container IDs or names to update.
+          Duplicate references are deduplicated while preserving their first-seen order.
+        items:
+          type: string
+        type: array
+      force:
+        description: Force recreates each requested container even if its image did
+          not change.
+        example: false
+        type: boolean
     type: object
   dto.ContainerBulkUpdateResult:
     properties:
@@ -1003,6 +1025,17 @@ definitions:
     type: object
   dto.ContainerDetail:
     properties:
+      auto_start:
+        description: Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart
+          file (#416).
+        example: true
+        type: boolean
+      auto_start_order:
+        example: 1
+        type: integer
+      auto_start_wait:
+        example: 15
+        type: integer
       catalog_link:
         description: CatalogLink comes from the native Unraid user template. Omitted
           means unknown.
@@ -1060,9 +1093,15 @@ definitions:
       ip_address:
         example: 172.17.0.2
         type: string
+      is_orphaned:
+        type: boolean
       mac_address:
         description: Container MAC (Docker 29 / Unraid 7.3 fixed-MAC support)
         example: 02:42:ac:11:00:02
+        type: string
+      managed_by:
+        description: Native DockerMan template metadata and management origin (#418).
+        example: dockerman
         type: string
       memory_display:
         example: 1 GiB / 8 GiB
@@ -1111,11 +1150,20 @@ definitions:
         items:
           $ref: '#/definitions/dto.PortMapping'
         type: array
+      project_url:
+        example: https://www.plex.tv/
+        type: string
+      registry_url:
+        example: https://hub.docker.com/r/plexinc/pms-docker
+        type: string
       restart_count:
         example: 0
         type: integer
       restart_policy:
         example: unless-stopped
+        type: string
+      shell:
+        example: bash
         type: string
       source_status:
         $ref: '#/definitions/dto.SourceStatus'
@@ -1124,6 +1172,18 @@ definitions:
         type: string
       status:
         example: Up 2 days
+        type: string
+      support_url:
+        example: https://forums.unraid.net/topic/12345
+        type: string
+      tailscale:
+        $ref: '#/definitions/dto.ContainerTailscaleStatus'
+      tailscale_enabled:
+        description: Tailscale-in-Docker telemetry — local-only status from Unraid
+          7.x Tailscale integration (#417).
+        type: boolean
+      template_path:
+        example: /boot/config/plugins/dockerMan/templates-user/my-plex.xml
         type: string
       timestamp:
         type: string
@@ -1148,6 +1208,9 @@ definitions:
         items:
           $ref: '#/definitions/dto.VolumeMapping'
         type: array
+      web_ui_url:
+        example: http://192.168.1.100:32400/web
+        type: string
     type: object
   dto.ContainerHealthStatus:
     properties:
@@ -1160,6 +1223,17 @@ definitions:
     type: object
   dto.ContainerInfo:
     properties:
+      auto_start:
+        description: Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart
+          file (#416).
+        example: true
+        type: boolean
+      auto_start_order:
+        example: 1
+        type: integer
+      auto_start_wait:
+        example: 15
+        type: integer
       compose_config_files:
         items:
           type: string
@@ -1207,9 +1281,15 @@ definitions:
       ip_address:
         example: 172.17.0.2
         type: string
+      is_orphaned:
+        type: boolean
       mac_address:
         description: Container MAC (Docker 29 / Unraid 7.3 fixed-MAC support)
         example: 02:42:ac:11:00:02
+        type: string
+      managed_by:
+        description: Native DockerMan template metadata and management origin (#418).
+        example: dockerman
         type: string
       memory_display:
         example: 1 GiB / 8 GiB
@@ -1258,11 +1338,20 @@ definitions:
         items:
           $ref: '#/definitions/dto.PortMapping'
         type: array
+      project_url:
+        example: https://www.plex.tv/
+        type: string
+      registry_url:
+        example: https://hub.docker.com/r/plexinc/pms-docker
+        type: string
       restart_count:
         example: 0
         type: integer
       restart_policy:
         example: unless-stopped
+        type: string
+      shell:
+        example: bash
         type: string
       source_status:
         $ref: '#/definitions/dto.SourceStatus'
@@ -1271,6 +1360,18 @@ definitions:
         type: string
       status:
         example: Up 2 days
+        type: string
+      support_url:
+        example: https://forums.unraid.net/topic/12345
+        type: string
+      tailscale:
+        $ref: '#/definitions/dto.ContainerTailscaleStatus'
+      tailscale_enabled:
+        description: Tailscale-in-Docker telemetry — local-only status from Unraid
+          7.x Tailscale integration (#417).
+        type: boolean
+      template_path:
+        example: /boot/config/plugins/dockerMan/templates-user/my-plex.xml
         type: string
       timestamp:
         type: string
@@ -1295,6 +1396,9 @@ definitions:
         items:
           $ref: '#/definitions/dto.VolumeMapping'
         type: array
+      web_ui_url:
+        example: http://192.168.1.100:32400/web
+        type: string
     type: object
   dto.ContainerLogs:
     properties:
@@ -1377,6 +1481,9 @@ definitions:
       size_display:
         example: 1.0 GiB
         type: string
+      size_log_bytes:
+        example: 1048576
+        type: integer
       size_root_fs_bytes:
         example: 1073741824
         type: integer
@@ -1384,6 +1491,67 @@ definitions:
         example: 104857600
         type: integer
       timestamp:
+        type: string
+    type: object
+  dto.ContainerTailscaleExitNodeStatus:
+    properties:
+      id:
+        example: n123456CNTRL
+        type: string
+      online:
+        example: true
+        type: boolean
+      tailscale_ips:
+        items:
+          type: string
+        type: array
+    type: object
+  dto.ContainerTailscaleStatus:
+    properties:
+      backend_state:
+        example: Running
+        type: string
+      dns_name:
+        example: plex.tail12345.ts.net
+        type: string
+      exit_node_status:
+        $ref: '#/definitions/dto.ContainerTailscaleExitNodeStatus'
+      hostname:
+        example: plex
+        type: string
+      is_exit_node:
+        example: false
+        type: boolean
+      key_expired:
+        example: false
+        type: boolean
+      key_expiry:
+        type: string
+      key_expiry_days:
+        example: 120
+        type: integer
+      needs_auth:
+        example: false
+        type: boolean
+      online:
+        example: true
+        type: boolean
+      primary_routes:
+        items:
+          type: string
+        type: array
+      relay:
+        example: nyc
+        type: string
+      tailscale_ips:
+        items:
+          type: string
+        type: array
+      version:
+        example: 1.80.3
+        type: string
+      web_ui_url:
+        example: https://plex.tail12345.ts.net
         type: string
     type: object
   dto.ContainerUpdateInfo:
@@ -1725,6 +1893,25 @@ definitions:
       total_memory_usage_mb:
         example: 8192
         type: number
+    type: object
+  dto.DockerAutostartEntry:
+    properties:
+      auto_start:
+        example: true
+        type: boolean
+      id:
+        example: plex
+        type: string
+      wait_seconds:
+        example: 15
+        type: integer
+    type: object
+  dto.DockerAutostartOrderRequest:
+    properties:
+      containers:
+        items:
+          $ref: '#/definitions/dto.DockerAutostartEntry'
+        type: array
     type: object
   dto.DockerNetworkInfo:
     properties:
@@ -7878,16 +8065,17 @@ paths:
     post:
       consumes:
       - application/json
-      description: Enable or disable autostart for a Docker container. Uses the Unraid
-        autostart file (/var/lib/docker/unraid-autostart). The change persists across
-        reboots.
+      description: Enable or disable autostart for a Docker container with an optional
+        post-start wait delay (0..3600s). Uses the Unraid autostart file (/var/lib/docker/unraid-autostart).
+        When enabled=true and wait_seconds is omitted, preserves any existing wait
+        delay; passing wait_seconds=0 clears it.
       parameters:
       - description: Container ID or name
         in: path
         name: id
         required: true
         type: string
-      - description: Enabled flag
+      - description: Enabled flag and optional wait_seconds (0..3600)
         in: body
         name: request
         required: true
@@ -7901,7 +8089,12 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
         "400":
-          description: Invalid container ID or request body
+          description: Invalid container reference, request body, or wait_seconds
+            out of range
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Container not found
           schema:
             $ref: '#/definitions/dto.Response'
         "500":
@@ -8327,6 +8520,44 @@ paths:
       summary: Update a specific container
       tags:
       - Docker
+  /docker/autostart:
+    put:
+      consumes:
+      - application/json
+      description: Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart)
+        in the exact requested order with optional per-container wait delays (0..3600s).
+        Removes the autostart file cleanly when zero entries have auto_start=true.
+        Does not modify WebGUI userprefs.cfg.
+      parameters:
+      - description: Ordered list of container autostart entries
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.DockerAutostartOrderRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Autostart order updated (data contains DockerAutostartOrderResult)
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "400":
+          description: Invalid request body, empty/invalid/duplicate container ref,
+            or wait_seconds out of range
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: One or more containers not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to update autostart order
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Configure Docker autostart order and wait delays
+      tags:
+      - Docker
   /docker/networks:
     get:
       description: Serves the cached Docker network list. Returns an empty list when
@@ -8377,6 +8608,48 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Get Docker aggregate statistics
+      tags:
+      - Docker
+  /docker/update:
+    post:
+      consumes:
+      - application/json
+      description: Validate 1-100 container references up front, deduplicate repeated
+        entries while preserving order, clear HTTP read/write deadlines for long image
+        pulls, and sequentially update each container with continue-on-error semantics.
+        Triggers one coalesced Docker and update-status refresh at completion.
+      parameters:
+      - description: Selected containers to update and optional force flag
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.ContainerBatchUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Selective batch update results
+          schema:
+            $ref: '#/definitions/dto.ContainerBulkUpdateResult'
+        "400":
+          description: Invalid JSON body, empty or >100 container list, or invalid
+            container reference
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Write access disabled by network write lock
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to update containers
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Update a selected subset of containers
       tags:
       - Docker
   /docker/update-all:

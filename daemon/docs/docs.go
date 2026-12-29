@@ -1834,6 +1834,58 @@ const docTemplate = `{
                 }
             }
         },
+        "/docker/autostart": {
+            "put": {
+                "description": "Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart) in the exact requested order with optional per-container wait delays (0..3600s). Removes the autostart file cleanly when zero entries have auto_start=true. Does not modify WebGUI userprefs.cfg.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Docker"
+                ],
+                "summary": "Configure Docker autostart order and wait delays",
+                "parameters": [
+                    {
+                        "description": "Ordered list of container autostart entries",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.DockerAutostartOrderRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Autostart order updated (data contains DockerAutostartOrderResult)",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request body, empty/invalid/duplicate container ref, or wait_seconds out of range",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "One or more containers not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to update autostart order",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/docker/networks": {
             "get": {
                 "description": "Serves the cached Docker network list. Returns an empty list when no cache is available yet.",
@@ -1902,6 +1954,64 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal error",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/docker/update": {
+            "post": {
+                "description": "Validate 1-100 container references up front, deduplicate repeated entries while preserving order, clear HTTP read/write deadlines for long image pulls, and sequentially update each container with continue-on-error semantics. Triggers one coalesced Docker and update-status refresh at completion.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Docker"
+                ],
+                "summary": "Update a selected subset of containers",
+                "parameters": [
+                    {
+                        "description": "Selected containers to update and optional force flag",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.ContainerBatchUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Selective batch update results",
+                        "schema": {
+                            "$ref": "#/definitions/dto.ContainerBulkUpdateResult"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid JSON body, empty or \u003e100 container list, or invalid container reference",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Write access disabled by network write lock",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to update containers",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -2024,7 +2134,7 @@ const docTemplate = `{
         },
         "/docker/{id}/autostart": {
             "post": {
-                "description": "Enable or disable autostart for a Docker container. Uses the Unraid autostart file (/var/lib/docker/unraid-autostart). The change persists across reboots.",
+                "description": "Enable or disable autostart for a Docker container with an optional post-start wait delay (0..3600s). Uses the Unraid autostart file (/var/lib/docker/unraid-autostart). When enabled=true and wait_seconds is omitted, preserves any existing wait delay; passing wait_seconds=0 clears it.",
                 "consumes": [
                     "application/json"
                 ],
@@ -2044,7 +2154,7 @@ const docTemplate = `{
                         "required": true
                     },
                     {
-                        "description": "Enabled flag",
+                        "description": "Enabled flag and optional wait_seconds (0..3600)",
                         "name": "request",
                         "in": "body",
                         "required": true,
@@ -2061,7 +2171,13 @@ const docTemplate = `{
                         }
                     },
                     "400": {
-                        "description": "Invalid container ID or request body",
+                        "description": "Invalid container reference, request body, or wait_seconds out of range",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Container not found",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -8254,6 +8370,28 @@ const docTemplate = `{
                 "enabled": {
                     "description": "Enabled controls whether autostart is turned on (true) or off (false).",
                     "type": "boolean"
+                },
+                "wait_seconds": {
+                    "description": "WaitSeconds optionally sets the post-start wait delay in seconds (0..3600).\nWhen omitted and Enabled is true, any existing wait delay is preserved.\nPassing 0 explicitly clears the wait delay.",
+                    "type": "integer",
+                    "example": 15
+                }
+            }
+        },
+        "dto.ContainerBatchUpdateRequest": {
+            "type": "object",
+            "properties": {
+                "containers": {
+                    "description": "Containers is the ordered list of 1..100 container IDs or names to update.\nDuplicate references are deduplicated while preserving their first-seen order.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "force": {
+                    "description": "Force recreates each requested container even if its image did not change.",
+                    "type": "boolean",
+                    "example": false
                 }
             }
         },
@@ -8286,6 +8424,19 @@ const docTemplate = `{
         "dto.ContainerDetail": {
             "type": "object",
             "properties": {
+                "auto_start": {
+                    "description": "Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart file (#416).",
+                    "type": "boolean",
+                    "example": true
+                },
+                "auto_start_order": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "auto_start_wait": {
+                    "type": "integer",
+                    "example": 15
+                },
                 "catalog_link": {
                     "description": "CatalogLink comes from the native Unraid user template. Omitted means unknown.",
                     "type": "string",
@@ -8354,10 +8505,18 @@ const docTemplate = `{
                     "type": "string",
                     "example": "172.17.0.2"
                 },
+                "is_orphaned": {
+                    "type": "boolean"
+                },
                 "mac_address": {
                     "description": "Container MAC (Docker 29 / Unraid 7.3 fixed-MAC support)",
                     "type": "string",
                     "example": "02:42:ac:11:00:02"
+                },
+                "managed_by": {
+                    "description": "Native DockerMan template metadata and management origin (#418).",
+                    "type": "string",
+                    "example": "dockerman"
                 },
                 "memory_display": {
                     "type": "string",
@@ -8422,6 +8581,14 @@ const docTemplate = `{
                         "$ref": "#/definitions/dto.PortMapping"
                     }
                 },
+                "project_url": {
+                    "type": "string",
+                    "example": "https://www.plex.tv/"
+                },
+                "registry_url": {
+                    "type": "string",
+                    "example": "https://hub.docker.com/r/plexinc/pms-docker"
+                },
                 "restart_count": {
                     "type": "integer",
                     "example": 0
@@ -8429,6 +8596,10 @@ const docTemplate = `{
                 "restart_policy": {
                     "type": "string",
                     "example": "unless-stopped"
+                },
+                "shell": {
+                    "type": "string",
+                    "example": "bash"
                 },
                 "source_status": {
                     "$ref": "#/definitions/dto.SourceStatus"
@@ -8440,6 +8611,21 @@ const docTemplate = `{
                 "status": {
                     "type": "string",
                     "example": "Up 2 days"
+                },
+                "support_url": {
+                    "type": "string",
+                    "example": "https://forums.unraid.net/topic/12345"
+                },
+                "tailscale": {
+                    "$ref": "#/definitions/dto.ContainerTailscaleStatus"
+                },
+                "tailscale_enabled": {
+                    "description": "Tailscale-in-Docker telemetry — local-only status from Unraid 7.x Tailscale integration (#417).",
+                    "type": "boolean"
+                },
+                "template_path": {
+                    "type": "string",
+                    "example": "/boot/config/plugins/dockerMan/templates-user/my-plex.xml"
                 },
                 "timestamp": {
                     "type": "string"
@@ -8469,6 +8655,10 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/dto.VolumeMapping"
                     }
+                },
+                "web_ui_url": {
+                    "type": "string",
+                    "example": "http://192.168.1.100:32400/web"
                 }
             }
         },
@@ -8489,6 +8679,19 @@ const docTemplate = `{
         "dto.ContainerInfo": {
             "type": "object",
             "properties": {
+                "auto_start": {
+                    "description": "Autostart metadata — parsed from Unraid's /var/lib/docker/unraid-autostart file (#416).",
+                    "type": "boolean",
+                    "example": true
+                },
+                "auto_start_order": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "auto_start_wait": {
+                    "type": "integer",
+                    "example": 15
+                },
                 "compose_config_files": {
                     "type": "array",
                     "items": {
@@ -8544,10 +8747,18 @@ const docTemplate = `{
                     "type": "string",
                     "example": "172.17.0.2"
                 },
+                "is_orphaned": {
+                    "type": "boolean"
+                },
                 "mac_address": {
                     "description": "Container MAC (Docker 29 / Unraid 7.3 fixed-MAC support)",
                     "type": "string",
                     "example": "02:42:ac:11:00:02"
+                },
+                "managed_by": {
+                    "description": "Native DockerMan template metadata and management origin (#418).",
+                    "type": "string",
+                    "example": "dockerman"
                 },
                 "memory_display": {
                     "type": "string",
@@ -8612,6 +8823,14 @@ const docTemplate = `{
                         "$ref": "#/definitions/dto.PortMapping"
                     }
                 },
+                "project_url": {
+                    "type": "string",
+                    "example": "https://www.plex.tv/"
+                },
+                "registry_url": {
+                    "type": "string",
+                    "example": "https://hub.docker.com/r/plexinc/pms-docker"
+                },
                 "restart_count": {
                     "type": "integer",
                     "example": 0
@@ -8619,6 +8838,10 @@ const docTemplate = `{
                 "restart_policy": {
                     "type": "string",
                     "example": "unless-stopped"
+                },
+                "shell": {
+                    "type": "string",
+                    "example": "bash"
                 },
                 "source_status": {
                     "$ref": "#/definitions/dto.SourceStatus"
@@ -8630,6 +8853,21 @@ const docTemplate = `{
                 "status": {
                     "type": "string",
                     "example": "Up 2 days"
+                },
+                "support_url": {
+                    "type": "string",
+                    "example": "https://forums.unraid.net/topic/12345"
+                },
+                "tailscale": {
+                    "$ref": "#/definitions/dto.ContainerTailscaleStatus"
+                },
+                "tailscale_enabled": {
+                    "description": "Tailscale-in-Docker telemetry — local-only status from Unraid 7.x Tailscale integration (#417).",
+                    "type": "boolean"
+                },
+                "template_path": {
+                    "type": "string",
+                    "example": "/boot/config/plugins/dockerMan/templates-user/my-plex.xml"
                 },
                 "timestamp": {
                     "type": "string"
@@ -8659,6 +8897,10 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/dto.VolumeMapping"
                     }
+                },
+                "web_ui_url": {
+                    "type": "string",
+                    "example": "http://192.168.1.100:32400/web"
                 }
             }
         },
@@ -8776,6 +9018,10 @@ const docTemplate = `{
                     "type": "string",
                     "example": "1.0 GiB"
                 },
+                "size_log_bytes": {
+                    "type": "integer",
+                    "example": 1048576
+                },
                 "size_root_fs_bytes": {
                     "type": "integer",
                     "example": 1073741824
@@ -8786,6 +9032,92 @@ const docTemplate = `{
                 },
                 "timestamp": {
                     "type": "string"
+                }
+            }
+        },
+        "dto.ContainerTailscaleExitNodeStatus": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "example": "n123456CNTRL"
+                },
+                "online": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "tailscale_ips": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "dto.ContainerTailscaleStatus": {
+            "type": "object",
+            "properties": {
+                "backend_state": {
+                    "type": "string",
+                    "example": "Running"
+                },
+                "dns_name": {
+                    "type": "string",
+                    "example": "plex.tail12345.ts.net"
+                },
+                "exit_node_status": {
+                    "$ref": "#/definitions/dto.ContainerTailscaleExitNodeStatus"
+                },
+                "hostname": {
+                    "type": "string",
+                    "example": "plex"
+                },
+                "is_exit_node": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "key_expired": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "key_expiry": {
+                    "type": "string"
+                },
+                "key_expiry_days": {
+                    "type": "integer",
+                    "example": 120
+                },
+                "needs_auth": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "online": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "primary_routes": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "relay": {
+                    "type": "string",
+                    "example": "nyc"
+                },
+                "tailscale_ips": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "version": {
+                    "type": "string",
+                    "example": "1.80.3"
+                },
+                "web_ui_url": {
+                    "type": "string",
+                    "example": "https://plex.tail12345.ts.net"
                 }
             }
         },
@@ -9242,6 +9574,34 @@ const docTemplate = `{
                 "total_memory_usage_mb": {
                     "type": "number",
                     "example": 8192
+                }
+            }
+        },
+        "dto.DockerAutostartEntry": {
+            "type": "object",
+            "properties": {
+                "auto_start": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "id": {
+                    "type": "string",
+                    "example": "plex"
+                },
+                "wait_seconds": {
+                    "type": "integer",
+                    "example": 15
+                }
+            }
+        },
+        "dto.DockerAutostartOrderRequest": {
+            "type": "object",
+            "properties": {
+                "containers": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.DockerAutostartEntry"
+                    }
                 }
             }
         },

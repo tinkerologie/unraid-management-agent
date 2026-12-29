@@ -48,6 +48,7 @@ func TestReadOnlyModeBlocksWriteTools(t *testing.T) {
 		{"execute_user_script", map[string]any{"script_name": "test", "confirm": true}},
 		// registerNewControlTools
 		{"update_container", map[string]any{"container_id": "abc", "confirm": true}},
+		{"update_containers", map[string]any{"containers": []string{"abc"}, "confirm": true}},
 		{"create_vm_snapshot", map[string]any{"vm_name": "vm1", "snapshot_name": "snap1"}},
 		{"delete_vm_snapshot", map[string]any{"vm_name": "vm1", "snapshot_name": "snap1", "confirm": true}},
 		{"clear_disk_stats", map[string]any{}},

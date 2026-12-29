@@ -2120,6 +2120,9 @@ func (s *Server) registerNewControlTools() {
 		return jsonResult(result)
 	})
 
+	// Update selected subset of containers
+	s.registerDockerBatchUpdateTools()
+
 	// Update all containers
 	addWriteTool(s, &mcp.Tool{
 		Name:        "update_all_containers",

@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (133 total)
+## Available Tools (146 total)
 
 ### System Monitoring Tools
 
@@ -211,20 +211,20 @@ Thus, the sum of the counts can be less than the number of disk entries.
 
 ### Docker Tools
 
-| Tool                        | Description                                                                                                                                                                                                                                                    |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status and Compose labels)                                                                                                            |
-| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                                                                            |
-| `get_container_info`        | Detailed information about a specific container (includes update status)                                                                                                                                                                                       |
-| `get_container_config`      | Live inspected container configuration (`security`, `image_info`, `health`, `env`, `labels`, `cmd`, `entrypoint`, normalized `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true` (read-only) |
-| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                                                                              |
-| `search_containers`         | Search containers by name or state                                                                                                                                                                                                                             |
-| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                                                                           |
-| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                                                                      |
-| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                                                                        |
-| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                                                                   |
-| `get_container_size`        | Get disk usage (image size + rw layer) of a container                                                                                                                                                                                                          |
-| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                                                                    |
+| Tool                        | Description                                                                                                                                                                                                                                                        |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status, autostart order/wait, local Tailscale status, native DockerMan template metadata, `managed_by`/`is_orphaned`, and Compose labels) |
+| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                                                                                |
+| `get_container_info`        | Detailed information about a specific container (includes update status, autostart order/wait, local Tailscale status, native template metadata, and `managed_by`/`is_orphaned`)                                                                                   |
+| `get_container_config`      | Live inspected container configuration (`security`, `image_info`, `health`, `env`, `labels`, `cmd`, `entrypoint`, normalized `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true` (read-only)     |
+| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                                                                                  |
+| `search_containers`         | Search containers by name or state                                                                                                                                                                                                                                 |
+| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                                                                               |
+| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                                                                          |
+| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                                                                            |
+| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                                                                       |
+| `get_container_size`        | Get disk usage of a container (`size_rw_bytes`, `size_root_fs_bytes`, `image_size_bytes`, and nullable `size_log_bytes` summing primary + rotated log files on local Docker sockets)                                                                               |
+| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                                                                        |
 
 > **Update status fields:** `list_containers` and `get_container_info` now include the following fields populated from the cached update check results:
 >
@@ -466,31 +466,34 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Control Tools (Require Confirmation)
 
-| Tool                        | Description                                                                               | Actions                                                    |
-| --------------------------- | ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `container_action`          | Docker container control                                                                  | start, stop, restart, pause, unpause                       |
-| `update_container`          | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)       | Requires `confirm: true` (unless `dry_run: true`)          |
-| `docker_compose_recreate`   | Recreate a Compose-managed container from its label-derived Compose definition            | Requires `confirm: true`                                   |
-| `attach_container_network`  | Attach an existing container to an existing Docker network with optional `gw_priority`    | Requires `confirm: true`                                   |
-| `update_all_containers`     | Update all containers with available updates                                              | Requires `confirm: true`                                   |
-| `vm_action`                 | Virtual machine control                                                                   | start, stop, restart, pause, resume, hibernate, force-stop |
-| `create_vm_snapshot`        | Create a snapshot of a VM                                                                 | Requires `confirm: true`                                   |
-| `delete_vm_snapshot`        | Delete a VM snapshot                                                                      | Requires `confirm: true`                                   |
-| `restore_vm_snapshot`       | Restore a VM snapshot                                                                     | Requires `confirm: true`                                   |
-| `clone_vm`                  | Clone a VM to a new name                                                                  | Requires `confirm: true`                                   |
-| `array_action`              | Array control (**use with caution**)                                                      | start, stop                                                |
-| `parity_check_action`       | Start parity check                                                                        | correcting or non-correcting                               |
-| `parity_check_stop`         | Stop a running parity check                                                               | -                                                          |
-| `parity_check_pause`        | Pause a running parity check                                                              | -                                                          |
-| `parity_check_resume`       | Resume a paused parity check                                                              | -                                                          |
-| `disk_spin_down`            | Spin down a specific disk                                                                 | -                                                          |
-| `disk_spin_up`              | Spin up a specific disk                                                                   | -                                                          |
-| `service_action`            | Start, stop, or restart a system service                                                  | start, stop, restart — requires `confirm: true`            |
-| `execute_user_script`       | Execute a user script with optional ordered positional `args` (**requires confirmation**) | -                                                          |
-| `collector_action`          | Enable or disable a data collector                                                        | enable, disable                                            |
-| `update_collector_interval` | Update a collector's polling interval                                                     | -                                                          |
-| `system_reboot`             | Reboot the server (**requires confirmation**)                                             | -                                                          |
-| `system_shutdown`           | Shutdown the server (**requires confirmation**)                                           | -                                                          |
+| Tool                         | Description                                                                                            | Actions                                                    |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| `container_action`           | Docker container control                                                                               | start, stop, restart, pause, unpause                       |
+| `set_container_autostart`    | Enable/disable container autostart with optional `wait_seconds` (0–3600; omitted preserves existing)   | Non-destructive (`idempotentHint: true`)                   |
+| `set_docker_autostart_order` | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) in `unraid-autostart` | Non-destructive (`idempotentHint: true`)                   |
+| `update_container`           | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)                    | Requires `confirm: true` (unless `dry_run: true`)          |
+| `update_containers`          | Sequentially update a selected subset of 1–100 containers (`containers`, optional `force`)             | Requires `confirm: true`                                   |
+| `docker_compose_recreate`    | Recreate a Compose-managed container from its label-derived Compose definition                         | Requires `confirm: true`                                   |
+| `attach_container_network`   | Attach an existing container to an existing Docker network with optional `gw_priority`                 | Requires `confirm: true`                                   |
+| `update_all_containers`      | Update all containers with available updates                                                           | Requires `confirm: true`                                   |
+| `vm_action`                  | Virtual machine control                                                                                | start, stop, restart, pause, resume, hibernate, force-stop |
+| `create_vm_snapshot`         | Create a snapshot of a VM                                                                              | Requires `confirm: true`                                   |
+| `delete_vm_snapshot`         | Delete a VM snapshot                                                                                   | Requires `confirm: true`                                   |
+| `restore_vm_snapshot`        | Restore a VM snapshot                                                                                  | Requires `confirm: true`                                   |
+| `clone_vm`                   | Clone a VM to a new name                                                                               | Requires `confirm: true`                                   |
+| `array_action`               | Array control (**use with caution**)                                                                   | start, stop                                                |
+| `parity_check_action`        | Start parity check                                                                                     | correcting or non-correcting                               |
+| `parity_check_stop`          | Stop a running parity check                                                                            | -                                                          |
+| `parity_check_pause`         | Pause a running parity check                                                                           | -                                                          |
+| `parity_check_resume`        | Resume a paused parity check                                                                           | -                                                          |
+| `disk_spin_down`             | Spin down a specific disk                                                                              | -                                                          |
+| `disk_spin_up`               | Spin up a specific disk                                                                                | -                                                          |
+| `service_action`             | Start, stop, or restart a system service                                                               | start, stop, restart — requires `confirm: true`            |
+| `execute_user_script`        | Execute a user script with optional ordered positional `args` (**requires confirmation**)              | -                                                          |
+| `collector_action`           | Enable or disable a data collector                                                                     | enable, disable                                            |
+| `update_collector_interval`  | Update a collector's polling interval                                                                  | -                                                          |
+| `system_reboot`              | Reboot the server (**requires confirmation**)                                                          | -                                                          |
+| `system_shutdown`            | Shutdown the server (**requires confirmation**)                                                        | -                                                          |
 
 > **⚠️ Warning:** Destructive actions (array stop, reboot, shutdown, user scripts) require `confirm: true`.
 
@@ -535,7 +538,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (79 tools)
+### Read-Only Tools (88 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -558,7 +561,7 @@ get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (25 tools) — `destructiveHint: true`
+### Destructive Tools (32 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
@@ -566,6 +569,7 @@ These tools make changes that may be difficult or impossible to reverse:
 | -------------------------- | ---------------------- | --------------------------------------------------- |
 | `container_action`         | `idempotentHint: true` | No                                                  |
 | `update_container`         | `idempotentHint: true` | Yes (`confirm: true`, optional for `dry_run: true`) |
+| `update_containers`        | —                      | Yes (`confirm: true`)                               |
 | `docker_compose_recreate`  | —                      | Yes (`confirm: true`)                               |
 | `attach_container_network` | —                      | Yes (`confirm: true`)                               |
 | `update_all_containers`    | —                      | Yes (`confirm: true`)                               |
@@ -594,23 +598,25 @@ These tools make changes that may be difficult or impossible to reverse:
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (11 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (26 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
-| Tool                        | Additional Hints       |
-| --------------------------- | ---------------------- |
-| `parity_check_action`       | `idempotentHint: true` |
-| `parity_check_stop`         | `idempotentHint: true` |
-| `parity_check_pause`        | `idempotentHint: true` |
-| `parity_check_resume`       | `idempotentHint: true` |
-| `disk_spin_down`            | `idempotentHint: true` |
-| `disk_spin_up`              | `idempotentHint: true` |
-| `collector_action`          | `idempotentHint: true` |
-| `update_collector_interval` | `idempotentHint: true` |
-| `refresh_plugin_updates`    | `idempotentHint: true` |
-| `cancel_plugin_operation`   | —                      |
-| `enable_alert_template`     | `idempotentHint: true` |
+| Tool                         | Additional Hints       |
+| ---------------------------- | ---------------------- |
+| `set_container_autostart`    | `idempotentHint: true` |
+| `set_docker_autostart_order` | `idempotentHint: true` |
+| `parity_check_action`        | `idempotentHint: true` |
+| `parity_check_stop`          | `idempotentHint: true` |
+| `parity_check_pause`         | `idempotentHint: true` |
+| `parity_check_resume`        | `idempotentHint: true` |
+| `disk_spin_down`             | `idempotentHint: true` |
+| `disk_spin_up`               | `idempotentHint: true` |
+| `collector_action`           | `idempotentHint: true` |
+| `update_collector_interval`  | `idempotentHint: true` |
+| `refresh_plugin_updates`     | `idempotentHint: true` |
+| `cancel_plugin_operation`    | —                      |
+| `enable_alert_template`      | `idempotentHint: true` |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,
 > it can automatically decide whether to ask for user confirmation before calling

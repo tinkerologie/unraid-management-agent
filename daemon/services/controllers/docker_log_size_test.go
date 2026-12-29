@@ -29,7 +29,7 @@ func startUnixDockerSizeServer(t *testing.T, logPaths map[string]string) string 
 			}
 			w.Header().Set("Content-Type", "application/json")
 			payload, _ := json.Marshal(map[string]any{
-				"Id":         "abcdef1234567890abcdef1234567890",
+				"Id":         "abcdef1234567890abcdef1234567890", // pragma: allowlist secret
 				"Name":       "/" + ref,
 				"Image":      "sha256:image1",
 				"LogPath":    logPath,

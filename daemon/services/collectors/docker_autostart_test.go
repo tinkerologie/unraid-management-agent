@@ -24,9 +24,9 @@ func TestDockerCollectorPopulatesAutostartMetadata(t *testing.T) {
 		"  plex   30  ",
 		"sonarr\r",
 		"radarr 0",
-		"plex 99",        // duplicate: first entry must win
+		"plex 99",         // duplicate: first entry must win
 		"bazarr notanint", // malformed wait: autostart still true, wait 0
-		"lidarr -5",      // negative wait: autostart still true, wait 0
+		"lidarr -5",       // negative wait: autostart still true, wait 0
 		"",
 	}, "\n")
 	if err := os.WriteFile(autostartPath, []byte(content), 0o644); err != nil {
