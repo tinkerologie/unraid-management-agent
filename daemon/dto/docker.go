@@ -9,6 +9,13 @@ const (
 	UpdateStatusUnknown   = "unknown"
 )
 
+// Container management origin values for ContainerInfo.ManagedBy.
+const (
+	ContainerManagedByDockerMan = "dockerman"
+	ContainerManagedByCompose   = "compose"
+	ContainerManagedByOther     = "other"
+)
+
 // ContainerInfo contains Docker container information
 type ContainerInfo struct {
 	// FullID identifies the collected container across replacements. Public responses use ID.
@@ -54,7 +61,16 @@ type ContainerInfo struct {
 	UpdateStatus    string     `json:"update_status" example:"up_to_date"` // see UpdateStatus* constants
 	UpdateAvailable *bool      `json:"update_available,omitempty"`         // null when not yet checked / registry unreachable (field omitted in JSON)
 	UpdateChecked   *time.Time `json:"update_checked,omitempty"`
-	Timestamp       time.Time  `json:"timestamp"`
+	// Native DockerMan template metadata and management origin (#418).
+	ManagedBy    string    `json:"managed_by,omitempty" example:"dockerman"`
+	IsOrphaned   bool      `json:"is_orphaned"`
+	TemplatePath string    `json:"template_path,omitempty" example:"/boot/config/plugins/dockerMan/templates-user/my-plex.xml"`
+	WebUIURL     string    `json:"web_ui_url,omitempty" example:"http://192.168.1.100:32400/web"`
+	SupportURL   string    `json:"support_url,omitempty" example:"https://forums.unraid.net/topic/12345"`
+	ProjectURL   string    `json:"project_url,omitempty" example:"https://www.plex.tv/"`
+	RegistryURL  string    `json:"registry_url,omitempty" example:"https://hub.docker.com/r/plexinc/pms-docker"`
+	Shell        string    `json:"shell,omitempty" example:"bash"`
+	Timestamp    time.Time `json:"timestamp"`
 
 	SourceStatus *SourceStatus `json:"source_status,omitempty"`
 }
@@ -323,6 +339,7 @@ type ContainerSizeInfo struct {
 	SizeRw        int64     `json:"size_rw_bytes" example:"104857600"`
 	SizeRootFs    int64     `json:"size_root_fs_bytes" example:"1073741824"`
 	ImageSize     int64     `json:"image_size_bytes" example:"536870912"`
+	SizeLog       *int64    `json:"size_log_bytes,omitempty" example:"1048576"`
 	SizeDisplay   string    `json:"size_display" example:"1.0 GiB"`
 	Timestamp     time.Time `json:"timestamp"`
 }
