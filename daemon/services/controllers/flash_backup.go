@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"compress/flate"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -240,10 +241,11 @@ func (c *FlashBackupController) SaveBackupWithReady(
 		level = *req.CompressionLevel
 	}
 
-	resolvedDest, err := c.validateDestinationDir(req.DestinationDir)
+	destRoot, resolvedDest, err := c.openValidatedDestinationDir(req.DestinationDir)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = destRoot.Close() }()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -284,11 +286,10 @@ func (c *FlashBackupController) SaveBackupWithReady(
 	filename := c.buildBackupFilename(nowTS)
 	finalPath := filepath.Join(resolvedDest, filename)
 
-	tmp, err := os.CreateTemp(resolvedDest, ".flash-backup-*.tmp")
+	tmp, tmpName, err := createTempBackupFile(destRoot)
 	if err != nil {
 		return nil, fmt.Errorf("create temporary backup file in %q: %w", resolvedDest, err)
 	}
-	tmpPath := tmp.Name()
 	tmpClosed := false
 	cleanup := true
 	defer func() {
@@ -296,7 +297,7 @@ func (c *FlashBackupController) SaveBackupWithReady(
 			_ = tmp.Close()
 		}
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			_ = destRoot.Remove(tmpName)
 		}
 	}()
 
@@ -304,7 +305,7 @@ func (c *FlashBackupController) SaveBackupWithReady(
 		if !isTolerableChmodErr(err) {
 			return nil, fmt.Errorf("set permissions on temporary backup file: %w", err)
 		}
-		logger.Debug("FlashBackup: unable to chmod 0600 on %s (tolerable on filesystem): %v", tmpPath, err)
+		logger.Debug("FlashBackup: unable to chmod 0600 on %s (tolerable on filesystem): %v", tmpName, err)
 	}
 
 	hasher := sha256.New()
@@ -328,12 +329,12 @@ func (c *FlashBackupController) SaveBackupWithReady(
 	}
 	tmpClosed = true
 
-	if err := os.Rename(tmpPath, finalPath); err != nil {
+	if err := destRoot.Rename(tmpName, filename); err != nil {
 		return nil, fmt.Errorf("commit flash backup archive to %q: %w", finalPath, err)
 	}
 	cleanup = false
 
-	if err := syncBackupDir(resolvedDest); err != nil {
+	if err := syncBackupRoot(destRoot); err != nil {
 		logger.Debug("FlashBackup: unable to sync destination directory %s: %v", resolvedDest, err)
 	}
 
@@ -347,51 +348,90 @@ func (c *FlashBackupController) SaveBackupWithReady(
 	}, nil
 }
 
-func (c *FlashBackupController) validateDestinationDir(rawDest string) (string, error) {
+func (c *FlashBackupController) openValidatedDestinationDir(rawDest string) (*os.Root, string, error) {
 	if rawDest == "" || strings.TrimSpace(rawDest) == "" {
-		return "", fmt.Errorf("%w: destination_dir is required", ErrInvalidRequest)
+		return nil, "", fmt.Errorf("%w: destination_dir is required", ErrInvalidRequest)
 	}
 	if strings.ContainsRune(rawDest, '\x00') {
-		return "", fmt.Errorf("%w: destination_dir contains null byte", ErrInvalidRequest)
+		return nil, "", fmt.Errorf("%w: destination_dir contains null byte", ErrInvalidRequest)
 	}
 	if !filepath.IsAbs(rawDest) {
-		return "", fmt.Errorf("%w: destination_dir must be an absolute path under %s/", ErrInvalidRequest, c.mountRoot)
+		return nil, "", fmt.Errorf("%w: destination_dir must be an absolute path under %s/", ErrInvalidRequest, c.mountRoot)
 	}
 	for _, seg := range strings.Split(filepath.ToSlash(rawDest), "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("%w: destination_dir must not contain path traversal segments", ErrInvalidRequest)
+			return nil, "", fmt.Errorf("%w: destination_dir must not contain path traversal segments", ErrInvalidRequest)
 		}
 	}
 
 	resolvedMountRoot, err := filepath.EvalSymlinks(c.mountRoot)
 	if err != nil {
-		return "", fmt.Errorf("%w: mount root %q is not accessible", ErrInvalidRequest, c.mountRoot)
+		return nil, "", fmt.Errorf("%w: mount root %q is not accessible", ErrInvalidRequest, c.mountRoot)
 	}
 	resolvedMountRoot = filepath.Clean(resolvedMountRoot)
 
 	resolvedDest, err := filepath.EvalSymlinks(rawDest)
 	if err != nil {
-		return "", fmt.Errorf("%w: destination_dir does not exist or cannot be resolved", ErrInvalidRequest)
+		return nil, "", fmt.Errorf("%w: destination_dir does not exist or cannot be resolved", ErrInvalidRequest)
 	}
 	resolvedDest = filepath.Clean(resolvedDest)
 
-	info, err := os.Stat(resolvedDest)
-	if err != nil || !info.IsDir() {
-		return "", fmt.Errorf("%w: destination_dir must be an existing directory", ErrInvalidRequest)
+	mountPrefix := resolvedMountRoot
+	if !strings.HasSuffix(mountPrefix, string(filepath.Separator)) {
+		mountPrefix += string(filepath.Separator)
 	}
-
-	if !isStrictSubpath(resolvedMountRoot, resolvedDest) {
-		return "", fmt.Errorf("%w: destination_dir must resolve strictly inside %s/", ErrInvalidRequest, c.mountRoot)
+	if !strings.HasPrefix(resolvedDest, mountPrefix) || !isStrictSubpath(resolvedMountRoot, resolvedDest) {
+		return nil, "", fmt.Errorf("%w: destination_dir must resolve strictly inside %s/", ErrInvalidRequest, c.mountRoot)
 	}
 
 	if resolvedBoot, err := filepath.EvalSymlinks(c.bootDir); err == nil {
 		resolvedBoot = filepath.Clean(resolvedBoot)
 		if resolvedDest == resolvedBoot || isStrictSubpath(resolvedBoot, resolvedDest) {
-			return "", fmt.Errorf("%w: destination_dir must not be inside %s", ErrInvalidRequest, c.bootDir)
+			return nil, "", fmt.Errorf("%w: destination_dir must not be inside %s", ErrInvalidRequest, c.bootDir)
 		}
 	}
 
-	return resolvedDest, nil
+	relDest, err := filepath.Rel(resolvedMountRoot, resolvedDest)
+	if err != nil || relDest == "." || relDest == ".." || strings.HasPrefix(relDest, ".."+string(filepath.Separator)) {
+		return nil, "", fmt.Errorf("%w: destination_dir must resolve strictly inside %s/", ErrInvalidRequest, c.mountRoot)
+	}
+
+	mountRoot, err := os.OpenRoot(resolvedMountRoot)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: mount root %q is not accessible", ErrInvalidRequest, c.mountRoot)
+	}
+	defer func() { _ = mountRoot.Close() }()
+
+	destRoot, err := mountRoot.OpenRoot(relDest)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: destination_dir must be an existing directory", ErrInvalidRequest)
+	}
+
+	info, err := destRoot.Stat(".")
+	if err != nil || !info.IsDir() {
+		_ = destRoot.Close()
+		return nil, "", fmt.Errorf("%w: destination_dir must be an existing directory", ErrInvalidRequest)
+	}
+
+	return destRoot, resolvedDest, nil
+}
+
+func createTempBackupFile(destRoot *os.Root) (*os.File, string, error) {
+	var randBytes [8]byte
+	for range 16 {
+		if _, err := rand.Read(randBytes[:]); err != nil {
+			return nil, "", fmt.Errorf("generate temporary backup filename: %w", err)
+		}
+		tmpName := ".flash-backup-" + hex.EncodeToString(randBytes[:]) + ".tmp"
+		f, err := destRoot.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, tmpName, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
+	}
+	return nil, "", errors.New("could not allocate unique temporary backup filename")
 }
 
 func isStrictSubpath(parent, child string) bool {
@@ -507,9 +547,8 @@ func isTolerableChmodErr(err error) bool {
 	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS)
 }
 
-func syncBackupDir(dir string) error {
-	//nolint:gosec // G304: dir is a symlink-resolved, validated directory strictly inside mountRoot
-	d, err := os.Open(dir)
+func syncBackupRoot(destRoot *os.Root) error {
+	d, err := destRoot.Open(".")
 	if err != nil {
 		return err
 	}
