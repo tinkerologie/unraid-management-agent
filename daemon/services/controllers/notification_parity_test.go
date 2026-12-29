@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 )
 
 func TestCreateNotificationWithOptions_IfUniqueDeduplication(t *testing.T) {
@@ -632,4 +633,326 @@ func TestNotificationControllers_RejectSymlinkAndDirectoryTargets(t *testing.T) 
 			}
 		}
 	}
+}
+
+func TestCreateNotificationWithOptions_RejectsOversizedContent(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	hugeDesc := strings.Repeat("A", collectors.MaxNotificationFileSize)
+	for _, ifUnique := range []bool{false, true} {
+		if _, err := CreateNotificationWithOptions("Huge Alert", "Sub", hugeDesc, "alert", "/Main", ifUnique); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Fatalf("ifUnique=%v: err = %v, want ErrInvalidNotificationInput", ifUnique, err)
+		}
+	}
+	// Legacy wrapper also returns ErrInvalidNotificationInput and writes nothing.
+	if err := CreateNotification("Huge Alert", "Sub", hugeDesc, "alert", "/Main"); !errors.Is(err, ErrInvalidNotificationInput) {
+		t.Fatalf("CreateNotification(oversized) = %v, want ErrInvalidNotificationInput", err)
+	}
+
+	// Zero .notify files written in unread or archive directories.
+	for _, dir := range []string{notificationsDir, notificationsArchiveDir} {
+		matches, err := filepath.Glob(filepath.Join(dir, "*.notify"))
+		if err != nil {
+			t.Fatalf("Glob(%s): %v", dir, err)
+		}
+		if len(matches) != 0 {
+			t.Errorf("expected 0 .notify files in %s after oversized rejection, got %d (%v)", dir, len(matches), matches)
+		}
+	}
+
+	// Exact boundary size succeeds and parses back cleanly.
+	fixedTS := time.Unix(1751500000, 0).UTC()
+	restoreClock := SetNotificationClockForTest(func() time.Time { return fixedTS })
+	defer restoreClock()
+
+	overhead := len(fmt.Sprintf("timestamp=%d\nevent=%s\nsubject=%s\ndescription=%s\nimportance=%s\nlink=%s\n",
+		fixedTS.Unix(), iniQuote("Exact"), iniQuote("Sub"), iniQuote(""), iniQuote("alert"), iniQuote("/Main")))
+	exactDesc := strings.Repeat("B", collectors.MaxNotificationFileSize-overhead)
+	res, err := CreateNotificationWithOptions("Exact", "Sub", exactDesc, "alert", "/Main", false)
+	if err != nil {
+		t.Fatalf("exact boundary CreateNotificationWithOptions failed: %v", err)
+	}
+	if !res.Created || res.Snapshot == nil || res.Snapshot.Overview.Unread.Alert != 1 {
+		t.Fatalf("unexpected exact boundary result: %+v", res)
+	}
+	parsed := collectors.ParseNotificationFile(filepath.Join(notificationsDir, res.ID), "unread")
+	if parsed == nil || len(parsed.Description) != len(exactDesc) || parsed.Link != "/Main" {
+		t.Fatalf("exact boundary file failed round-trip parse: %+v", parsed)
+	}
+}
+
+func TestLegacyErrorOnlyWrappersSkipSnapshotScan(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	var scanCalls int
+	origCollect := collectNotificationSnapshot
+	collectNotificationSnapshot = func(unreadDir, archiveDir string) *dto.NotificationList {
+		scanCalls++
+		return origCollect(unreadDir, archiveDir)
+	}
+	defer func() { collectNotificationSnapshot = origCollect }()
+
+	// Error-only wrappers MUST NOT scan notification history.
+	if err := CreateNotification("Bg Notice", "Sub", "Desc", "info", "/Main"); err != nil {
+		t.Fatalf("CreateNotification failed: %v", err)
+	}
+	if scanCalls != 0 {
+		t.Fatalf("CreateNotification triggered %d snapshot scans, want 0", scanCalls)
+	}
+
+	matches, err := filepath.Glob(filepath.Join(notificationsDir, "*.notify"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 unread .notify file, got %d (err=%v)", len(matches), err)
+	}
+	id := filepath.Base(matches[0])
+
+	if err := ArchiveNotification(id); err != nil {
+		t.Fatalf("ArchiveNotification failed: %v", err)
+	}
+	if err := UnarchiveNotification(id); err != nil {
+		t.Fatalf("UnarchiveNotification failed: %v", err)
+	}
+	if err := ArchiveAllNotifications(); err != nil {
+		t.Fatalf("ArchiveAllNotifications failed: %v", err)
+	}
+	if err := DeleteNotification(id, true); err != nil {
+		t.Fatalf("DeleteNotification failed: %v", err)
+	}
+	if scanCalls != 0 {
+		t.Fatalf("legacy error-only wrappers triggered %d snapshot scans, want 0", scanCalls)
+	}
+
+	// Snapshot-returning entry points MUST capture a post-mutation snapshot.
+	res, err := CreateNotificationWithOptions("Opt Notice", "Sub", "Desc", "warning", "/Main", false)
+	if err != nil || res.Snapshot == nil {
+		t.Fatalf("CreateNotificationWithOptions = (%+v, %v), want non-nil snapshot", res, err)
+	}
+	if scanCalls != 1 {
+		t.Fatalf("expected 1 scan after CreateNotificationWithOptions, got %d", scanCalls)
+	}
+
+	if snap, err := ArchiveNotificationWithSnapshot(res.ID); err != nil || snap == nil {
+		t.Fatalf("ArchiveNotificationWithSnapshot = (%+v, %v), want non-nil snapshot", snap, err)
+	}
+	if snap, err := UnarchiveNotificationWithSnapshot(res.ID); err != nil || snap == nil {
+		t.Fatalf("UnarchiveNotificationWithSnapshot = (%+v, %v), want non-nil snapshot", snap, err)
+	}
+	if snap, err := DeleteNotificationWithSnapshot(res.ID, false); err != nil || snap == nil {
+		t.Fatalf("DeleteNotificationWithSnapshot = (%+v, %v), want non-nil snapshot", snap, err)
+	}
+	if scanCalls != 4 {
+		t.Fatalf("expected 4 total scans after snapshot wrappers, got %d", scanCalls)
+	}
+
+	// ArchiveAllNotifications on missing unread dir also skips snapshot scan.
+	missingDir := filepath.Join(t.TempDir(), "missing")
+	restoreMissing := SetNotificationDirsForTest(missingDir, notificationsArchiveDir)
+	defer restoreMissing()
+	if err := ArchiveAllNotifications(); err != nil {
+		t.Fatalf("ArchiveAllNotifications(missing dir) failed: %v", err)
+	}
+	if scanCalls != 4 {
+		t.Fatalf("ArchiveAllNotifications(missing dir) triggered scan: got %d, want 4", scanCalls)
+	}
+}
+
+func TestSetNotificationClockForTestAndCollectNotificationList(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	fixed := time.Unix(1751600000, 0).UTC()
+	restore := SetNotificationClockForTest(func() time.Time { return fixed })
+	res, err := CreateNotificationWithOptions("Clock Test", "Sub", "Desc", "info", "", false)
+	restore()
+	if err != nil {
+		t.Fatalf("CreateNotificationWithOptions failed: %v", err)
+	}
+	if !strings.Contains(res.ID, "1751600000") {
+		t.Errorf("expected fixed epoch in ID, got %q", res.ID)
+	}
+
+	// Passing nil resets clock to time.Now cleanly.
+	restoreNil := SetNotificationClockForTest(nil)
+	restoreNil()
+
+	list := CollectNotificationList()
+	if list == nil || list.Overview.Unread.Info != 1 {
+		t.Fatalf("CollectNotificationList() = %+v, want 1 unread info", list)
+	}
+}
+
+func TestNotificationControllers_ErrorAndEdgePaths(t *testing.T) {
+	t.Run("FilterWarningsAndAlerts defaults limit when <= 0", func(t *testing.T) {
+		items := []dto.Notification{
+			{ID: "w1.notify", Type: "unread", Importance: "warning", Title: "W1", Timestamp: time.Unix(1751500001, 0).UTC()},
+		}
+		got, total := FilterWarningsAndAlerts(items, 0)
+		if len(got) != 1 || total != 1 {
+			t.Fatalf("FilterWarningsAndAlerts(limit=0) = (%d, %d), want (1, 1)", len(got), total)
+		}
+	})
+
+	t.Run("missing archive dir returns empty bulk results for unarchive-all and purge", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		unreadDir := filepath.Join(tmpDir, "unread")
+		missingArchive := filepath.Join(tmpDir, "missing-archive")
+		if err := os.MkdirAll(unreadDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		restore := SetNotificationDirsForTest(unreadDir, missingArchive)
+		defer restore()
+
+		unarch, err := UnarchiveAllNotificationsFiltered("")
+		if err != nil || unarch.AffectedCount != 0 || unarch.Snapshot == nil {
+			t.Fatalf("UnarchiveAllNotificationsFiltered(missing) = (%+v, %v)", unarch, err)
+		}
+		purged, err := PurgeArchivedNotifications()
+		if err != nil || purged.AffectedCount != 0 || purged.Snapshot == nil {
+			t.Fatalf("PurgeArchivedNotifications(missing) = (%+v, %v)", purged, err)
+		}
+	})
+
+	t.Run("non-regular archive and unread destinations are rejected safely", func(t *testing.T) {
+		cleanup := setupNotificationTestDirs(t)
+		defer cleanup()
+
+		// 1. Broken symlink at archive dst.
+		writeTestNotifyFile(t, notificationsDir, "broken.notify", "warning", "Broken", "S", "D", "", 1751500001)
+		if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), filepath.Join(notificationsArchiveDir, "broken.notify")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ArchiveNotification("broken.notify"); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("ArchiveNotification(broken symlink dst) = %v, want ErrInvalidNotificationInput", err)
+		}
+
+		// 2. Live symlink at archive dst.
+		target := filepath.Join(t.TempDir(), "target.notify")
+		if err := os.WriteFile(target, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeTestNotifyFile(t, notificationsDir, "livesym.notify", "warning", "LiveSym", "S", "D", "", 1751500002)
+		if err := os.Symlink(target, filepath.Join(notificationsArchiveDir, "livesym.notify")); err != nil {
+			t.Fatal(err)
+		}
+		if err := ArchiveNotification("livesym.notify"); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("ArchiveNotification(live symlink dst) = %v, want ErrInvalidNotificationInput", err)
+		}
+
+		// Bulk archive skips both failing items; batch archive marks both failed.
+		bulkRes, err := ArchiveAllNotificationsFiltered("")
+		if err != nil || bulkRes.SkippedCount != 2 || bulkRes.AffectedCount != 0 {
+			t.Errorf("ArchiveAllNotificationsFiltered(symlink dsts) = (%+v, %v), want skipped=2 affected=0", bulkRes, err)
+		}
+		batchRes, err := ArchiveNotificationsBatch([]string{"broken.notify", "livesym.notify"})
+		if err != nil || batchRes.Failed != 2 || batchRes.Succeeded != 0 {
+			t.Errorf("ArchiveNotificationsBatch(symlink dsts) = (%+v, %v), want failed=2 succeeded=0", batchRes, err)
+		}
+
+		// 3. UnarchiveNotification when unread dst is a directory -> ErrInvalidNotificationInput.
+		writeTestNotifyFile(t, notificationsArchiveDir, "dir_dst.notify", "warning", "DirDst", "S", "D", "", 1751500003)
+		if err := os.MkdirAll(filepath.Join(notificationsDir, "dir_dst.notify"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := UnarchiveNotification("dir_dst.notify"); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("UnarchiveNotification(dir dst) = %v, want ErrInvalidNotificationInput", err)
+		}
+	})
+
+	t.Run("directory-is-file error paths for archive and unread dirs", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		unreadDir := filepath.Join(tmpDir, "unread")
+		if err := os.MkdirAll(unreadDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		archiveAsFile := filepath.Join(tmpDir, "archive-is-file")
+		if err := os.WriteFile(archiveAsFile, []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		restore := SetNotificationDirsForTest(unreadDir, archiveAsFile)
+		defer restore()
+
+		// CreateNotificationWithOptions tolerates archive copy failure and writes unread.
+		res, err := CreateNotificationWithOptions("Archive Broken", "Sub", "Desc", "info", "/Main", false)
+		if err != nil || !res.Created {
+			t.Fatalf("CreateNotificationWithOptions with broken archive dir = (%+v, %v)", res, err)
+		}
+		if _, err := ArchiveNotificationWithSnapshot(res.ID); err == nil {
+			t.Error("expected ArchiveNotificationWithSnapshot to fail when archive dir is a file")
+		}
+		if _, err := ArchiveAllNotificationsFiltered(""); err == nil {
+			t.Error("expected ArchiveAllNotificationsFiltered to fail when archive dir is a file")
+		}
+		if _, err := ArchiveNotificationsBatch([]string{res.ID}); err == nil {
+			t.Error("expected ArchiveNotificationsBatch to fail when archive dir is a file")
+		}
+		if _, err := UnarchiveAllNotificationsFiltered(""); err == nil {
+			t.Error("expected UnarchiveAllNotificationsFiltered to fail when archive dir is a file")
+		}
+		if _, err := PurgeArchivedNotifications(); err == nil {
+			t.Error("expected PurgeArchivedNotifications to fail when archive dir is a file")
+		}
+
+		// Now flip: unread dir is a regular file, archive dir is valid.
+		archiveDir := filepath.Join(tmpDir, "real-archive")
+		if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeTestNotifyFile(t, archiveDir, "a1.notify", "warning", "A1", "S", "D", "", 1751500001)
+		unreadAsFile := filepath.Join(tmpDir, "unread-is-file")
+		if err := os.WriteFile(unreadAsFile, []byte("not a dir"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		restore2 := SetNotificationDirsForTest(unreadAsFile, archiveDir)
+		defer restore2()
+
+		if _, err := ArchiveAllNotificationsFiltered(""); err == nil {
+			t.Error("expected ArchiveAllNotificationsFiltered to fail when unread dir is a file")
+		}
+		if _, err := UnarchiveNotificationWithSnapshot("a1.notify"); err == nil {
+			t.Error("expected UnarchiveNotificationWithSnapshot to fail when unread dir is a file")
+		}
+		if _, err := UnarchiveAllNotificationsFiltered(""); err == nil {
+			t.Error("expected UnarchiveAllNotificationsFiltered to fail when unread dir is a file")
+		}
+		if _, err := UnarchiveNotificationsBatch([]string{"a1.notify"}); err == nil {
+			t.Error("expected UnarchiveNotificationsBatch to fail when unread dir is a file")
+		}
+	})
+
+	t.Run("read-only directory rename and remove failures when non-root", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("read-only directory permission checks do not apply as root")
+		}
+		cleanup := setupNotificationTestDirs(t)
+		defer cleanup()
+
+		archiveDir := notificationsArchiveDir
+		writeTestNotifyFile(t, archiveDir, "ro1.notify", "warning", "RO1", "S", "D", "", 1751500001)
+		if err := os.Chmod(archiveDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(archiveDir, 0o755) }()
+
+		if err := DeleteNotification("ro1.notify", true); err == nil {
+			t.Error("expected DeleteNotification in read-only archive dir to fail")
+		}
+		if err := UnarchiveNotification("ro1.notify"); err == nil {
+			t.Error("expected UnarchiveNotification from read-only archive dir to fail")
+		}
+		unarchAll, err := UnarchiveAllNotificationsFiltered("")
+		if err != nil || unarchAll.SkippedCount != 1 {
+			t.Errorf("UnarchiveAllNotificationsFiltered(ro archive) = (%+v, %v), want skipped=1", unarchAll, err)
+		}
+		unarchBatch, err := UnarchiveNotificationsBatch([]string{"ro1.notify"})
+		if err != nil || unarchBatch.Failed != 1 {
+			t.Errorf("UnarchiveNotificationsBatch(ro archive) = (%+v, %v), want failed=1", unarchBatch, err)
+		}
+		purgeRes, err := PurgeArchivedNotifications()
+		if err != nil || purgeRes.SkippedCount != 1 {
+			t.Errorf("PurgeArchivedNotifications(ro archive) = (%+v, %v), want skipped=1", purgeRes, err)
+		}
+	})
 }

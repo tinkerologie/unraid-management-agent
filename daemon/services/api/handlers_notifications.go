@@ -32,6 +32,10 @@ func (s *Server) RefreshNotificationsCache(snapshots ...*dto.NotificationList) *
 	} else {
 		list = controllers.CollectNotificationList()
 	}
+
+	s.notificationsPublishMu.Lock()
+	defer s.notificationsPublishMu.Unlock()
+
 	if s.StoreNotificationsCache(list) {
 		s.markInstalled(constants.TopicNotificationsUpdate.Name, list.Timestamp)
 		if s.ctx != nil && s.ctx.Hub != nil {

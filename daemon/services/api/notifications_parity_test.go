@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +12,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
@@ -704,5 +707,305 @@ func TestRefreshNotificationsCache_PublishesToHubAndGuardsStaleOverwrite(t *test
 	}
 	if cur := server.GetNotificationsCache(); cur != newest {
 		t.Fatalf("newer snapshot not stored: got %+v, want %+v", cur, newest)
+	}
+
+	// Nil and identical-pointer stores return false without overwriting.
+	if server.StoreNotificationsCache(nil) {
+		t.Fatal("expected StoreNotificationsCache(nil) to return false")
+	}
+	if server.StoreNotificationsCache(newest) {
+		t.Fatal("expected StoreNotificationsCache(same pointer) to return false")
+	}
+}
+
+func TestCreateNotification_OversizedContentReturns400AndWritesNothing(t *testing.T) {
+	server, unreadDir, archiveDir := setupNotificationParityEnv(t)
+
+	body := fmt.Sprintf(`{"title":"Big Alert","subject":"Sub","description":%q,"importance":"alert","link":"/Main"}`,
+		strings.Repeat("X", collectors.MaxNotificationFileSize))
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(body))
+	rr := httptest.NewRecorder()
+	server.router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("oversized notification status = %d, want 400 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	for _, dir := range []string{unreadDir, archiveDir} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
+		}
+		if len(entries) != 0 {
+			t.Errorf("expected 0 files in %s after 400 rejection, got %d", dir, len(entries))
+		}
+	}
+}
+
+func TestNotificationEvents_StaleDroppedFromCacheAndWebSocketBroadcast(t *testing.T) {
+	ctx := &domain.Context{
+		Hub: domain.NewEventBus(64),
+		Config: domain.Config{
+			Port:                       8043,
+			AllowUnauthenticatedWrites: true,
+		},
+	}
+	server := NewServer(ctx)
+	server.StartSubscriptions()
+	t.Cleanup(server.Stop)
+	<-server.Ready()
+
+	client := &WSClient{
+		hub:  server.wsHub,
+		send: make(chan dto.WSEvent, 32),
+	}
+	server.wsHub.register <- client
+	t.Cleanup(func() { server.wsHub.unregister <- client })
+
+	// Wait until client is registered in WSHub.
+	deadline := time.Now().Add(time.Second)
+	for server.wsHub.ClientCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if server.wsHub.ClientCount() == 0 {
+		t.Fatal("WSClient did not register in time")
+	}
+
+	t1 := time.Date(2026, 2, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Second)
+	t3 := t2.Add(5 * time.Second)
+
+	newer := &dto.NotificationList{
+		Notifications: []dto.Notification{{ID: "newer.notify", Type: "unread", Importance: "alert"}},
+		Timestamp:     t2,
+	}
+	stale := &dto.NotificationList{
+		Notifications: []dto.Notification{{ID: "stale.notify", Type: "unread", Importance: "info"}},
+		Timestamp:     t1,
+	}
+	newest := &dto.NotificationList{
+		Notifications: []dto.Notification{{ID: "newest.notify", Type: "unread", Importance: "warning"}},
+		Timestamp:     t3,
+	}
+
+	// 1. Install newer via RefreshNotificationsCache -> WS client receives newer.
+	server.RefreshNotificationsCache(newer)
+	select {
+	case ev := <-client.send:
+		got, ok := ev.Data.(*dto.NotificationList)
+		if !ok || got != newer {
+			t.Fatalf("first WS event = %#v, want newer", ev.Data)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for newer WS broadcast")
+	}
+
+	// 2. Publish stale directly to Hub (simulating an in-flight collector scan).
+	// It MUST NOT overwrite the cache AND MUST NOT be broadcast to WS clients.
+	domain.Publish(ctx.Hub, constants.TopicNotificationsUpdate, stale)
+
+	// 3. Publish newest directly to Hub -> the very next WS event MUST be newest (stale dropped).
+	domain.Publish(ctx.Hub, constants.TopicNotificationsUpdate, newest)
+	select {
+	case ev := <-client.send:
+		got, ok := ev.Data.(*dto.NotificationList)
+		if !ok || got != newest {
+			t.Fatalf("second WS event = %#v, want newest (stale should have been dropped)", ev.Data)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for newest WS broadcast")
+	}
+
+	// Wait briefly for subscribeToEvents to catch up and confirm cache holds newest.
+	deadline = time.Now().Add(time.Second)
+	for server.GetNotificationsCache() != newest && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if cur := server.GetNotificationsCache(); cur != newest {
+		t.Fatalf("cache = %+v, want newest", cur)
+	}
+
+	// Direct unit checks on acceptNotificationBroadcast edge cases.
+	var lastTS time.Time
+	if server.acceptNotificationBroadcast(nil, &lastTS) {
+		t.Error("expected acceptNotificationBroadcast(nil) to return false")
+	}
+	lastTS = t3
+	// Even with empty cache, strictly older than lastTS is rejected.
+	emptyServer, _ := setupTestServer()
+	if emptyServer.acceptNotificationBroadcast(stale, &lastTS) {
+		t.Error("expected acceptNotificationBroadcast(stale < lastTS) to return false")
+	}
+}
+
+func TestRefreshNotificationsCache_ConcurrentOrderingPreservesMonotonicity(t *testing.T) {
+	ctx := &domain.Context{
+		Hub: domain.NewEventBus(128),
+		Config: domain.Config{
+			Port:                       8043,
+			AllowUnauthenticatedWrites: true,
+		},
+	}
+	server := NewServer(ctx)
+	hubSub := ctx.Hub.Sub(constants.TopicNotificationsUpdate.Name)
+	defer ctx.Hub.Unsub(hubSub)
+
+	const count = 32
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	snapshots := make([]*dto.NotificationList, count)
+	for i := range count {
+		snapshots[i] = &dto.NotificationList{
+			Notifications: []dto.Notification{{ID: fmt.Sprintf("n%d.notify", i), Type: "unread", Importance: "info"}},
+			Timestamp:     base.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range count {
+		// Interleave arrival order so older and newer snapshots race concurrently.
+		idx := (i * 7) % count
+		snap := snapshots[idx]
+		wg.Go(func() {
+			<-start
+			server.RefreshNotificationsCache(snap)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	// Cache MUST hold the snapshot with the maximum timestamp.
+	maxSnap := snapshots[count-1]
+	if cur := server.GetNotificationsCache(); cur != maxSnap {
+		t.Fatalf("final cache timestamp = %v, want max %v", cur.Timestamp, maxSnap.Timestamp)
+	}
+
+	// Every published Hub event MUST be strictly monotonically non-decreasing in timestamp,
+	// ending at maxSnap.
+	var (
+		prevTS  time.Time
+		lastMsg *dto.NotificationList
+		seen    int
+	)
+	for {
+		select {
+		case raw := <-hubSub:
+			ev, ok := raw.(*dto.NotificationList)
+			if !ok {
+				t.Fatalf("unexpected hub payload type %T", raw)
+			}
+			if !prevTS.IsZero() && ev.Timestamp.Before(prevTS) {
+				t.Fatalf("out-of-order Hub publish detected: %v followed %v", ev.Timestamp, prevTS)
+			}
+			prevTS = ev.Timestamp
+			lastMsg = ev
+			seen++
+		default:
+			goto done
+		}
+	}
+done:
+	if seen == 0 {
+		t.Fatal("expected at least one Hub notification publish")
+	}
+	if lastMsg != maxSnap {
+		t.Fatalf("last published snapshot = %v, want max %v", lastMsg.Timestamp, maxSnap.Timestamp)
+	}
+}
+
+func TestNotificationHandlers_ErrorAndEdgePaths(t *testing.T) {
+	server, unreadDir, _ := setupNotificationParityEnv(t)
+
+	// 1. Warnings-and-alerts with zero Timestamp on cached NotificationList fills in non-zero Timestamp.
+	server.notificationsCache.Store(&dto.NotificationList{
+		Notifications: []dto.Notification{
+			{ID: "w1.notify", Type: "unread", Importance: "warning", Title: "W1"},
+		},
+	})
+	rrZeroTS := httptest.NewRecorder()
+	server.router.ServeHTTP(rrZeroTS, httptest.NewRequest(http.MethodGet, "/api/v1/notifications/warnings-and-alerts", nil))
+	if rrZeroTS.Code != http.StatusOK {
+		t.Fatalf("warnings-and-alerts zero-ts status = %d, want 200", rrZeroTS.Code)
+	}
+	var waResp dto.WarningsAndAlertsResponse
+	if err := json.Unmarshal(rrZeroTS.Body.Bytes(), &waResp); err != nil {
+		t.Fatal(err)
+	}
+	if waResp.Timestamp.IsZero() || waResp.Count != 1 {
+		t.Fatalf("unexpected warnings-and-alerts zero-ts response: %+v", waResp)
+	}
+
+	// 2. parseOptionalBulkImportance: trailing JSON -> 400, oversized body -> 413, read error -> 400.
+	rrTrail := httptest.NewRecorder()
+	server.router.ServeHTTP(rrTrail, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/archive/all", strings.NewReader(`{"importance":"info"}{"extra":1}`)))
+	if rrTrail.Code != http.StatusBadRequest {
+		t.Errorf("bulk trailing JSON status = %d, want 400", rrTrail.Code)
+	}
+
+	oversizedBody := `{"importance":"` + strings.Repeat("a", int(maxStrictJSONBodyBytes)+64) + `"}`
+	rrBig := httptest.NewRecorder()
+	reqBig := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/archive/all", strings.NewReader(oversizedBody))
+	server.handleArchiveAllNotifications(rrBig, reqBig)
+	if rrBig.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("bulk oversized body status = %d, want 413 (body=%s)", rrBig.Code, rrBig.Body.String())
+	}
+
+	rrReadErr := httptest.NewRecorder()
+	reqReadErr := httptest.NewRequest(http.MethodPost, "/api/v1/notifications/archive/all", iotest.ErrReader(errors.New("boom")))
+	server.handleArchiveAllNotifications(rrReadErr, reqReadErr)
+	if rrReadErr.Code != http.StatusBadRequest {
+		t.Errorf("bulk read error status = %d, want 400", rrReadErr.Code)
+	}
+
+	// 3. Batch archive/unarchive invalid JSON -> 400, invalid ID on unarchive -> 400.
+	for _, path := range []string{"/api/v1/notifications/archive/batch", "/api/v1/notifications/unarchive/batch"} {
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{invalid`)))
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%s invalid JSON status = %d, want 400", path, rr.Code)
+		}
+	}
+	rrBadUnarch := httptest.NewRecorder()
+	server.router.ServeHTTP(rrBadUnarch, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/unarchive/batch", strings.NewReader(`{"ids":["../evil.notify"]}`)))
+	if rrBadUnarch.Code != http.StatusBadRequest {
+		t.Errorf("unarchive/batch invalid ID status = %d, want 400", rrBadUnarch.Code)
+	}
+
+	// 4. Internal server errors (500) when notification dirs are invalid (regular files).
+	tmpDir := t.TempDir()
+	archiveAsFile := filepath.Join(tmpDir, "archive-file")
+	if err := os.WriteFile(archiveAsFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restoreBrokenArchive := controllers.SetNotificationDirsForTest(unreadDir, archiveAsFile)
+	defer restoreBrokenArchive()
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/v1/notifications/archive/all", ""},
+		{http.MethodPost, "/api/v1/notifications/unarchive/all", ""},
+		{http.MethodPost, "/api/v1/notifications/archive/batch", `{"ids":["a.notify"]}`},
+		{http.MethodDelete, "/api/v1/notifications/archive", ""},
+	} {
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body)))
+		if rr.Code != http.StatusInternalServerError {
+			t.Errorf("%s %s with broken archive dir: status = %d, want 500 (body=%s)", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	unreadAsFile := filepath.Join(tmpDir, "unread-file")
+	if err := os.WriteFile(unreadAsFile, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restoreBrokenUnread := controllers.SetNotificationDirsForTest(unreadAsFile, tmpDir)
+	defer restoreBrokenUnread()
+
+	rrUnarchBatch500 := httptest.NewRecorder()
+	server.router.ServeHTTP(rrUnarchBatch500, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/unarchive/batch", strings.NewReader(`{"ids":["a.notify"]}`)))
+	if rrUnarchBatch500.Code != http.StatusInternalServerError {
+		t.Errorf("unarchive/batch with broken unread dir: status = %d, want 500 (body=%s)", rrUnarchBatch500.Code, rrUnarchBatch500.Body.String())
 	}
 }

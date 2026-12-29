@@ -553,21 +553,57 @@ func TestParseNotificationFile_RejectsSymlinkDirectoryAndBoundsSize(t *testing.T
 		t.Errorf("CollectNotificationsFromDir returned %d items, want 0", len(list))
 	}
 
-	// Oversized file (>256 KiB) has its read bounded to maxNotificationFileSize.
+	// Nonexistent file returns nil.
+	if got := ParseNotificationFile(filepath.Join(tmpDir, "does_not_exist.notify"), "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(missing) = %+v, want nil", got)
+	}
+
+	// Unreadable regular file returns nil (when running non-root).
+	if os.Geteuid() != 0 {
+		unreadablePath := filepath.Join(tmpDir, "unreadable.notify")
+		if err := os.WriteFile(unreadablePath, []byte("timestamp=1751500000\nevent=\"NoRead\"\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
+		if got := ParseNotificationFile(unreadablePath, "unread"); got != nil {
+			t.Errorf("ParseNotificationFile(unreadable) = %+v, want nil", got)
+		}
+		_ = os.Remove(unreadablePath)
+	}
+
+	// Oversized file (>MaxNotificationFileSize) MUST return nil rather than a
+	// truncated partial notification.
 	bigPath := filepath.Join(tmpDir, "big.notify")
 	bigContent := "timestamp=1751500000\nevent=\"Big\"\nimportance=\"warning\"\ndescription=\"" +
-		strings.Repeat("x", maxNotificationFileSize+4096) + "\"\nlink=\"/AfterLimit\"\n"
+		strings.Repeat("x", MaxNotificationFileSize+4096) + "\"\nlink=\"/AfterLimit\"\n"
 	if err := os.WriteFile(bigPath, []byte(bigContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got := ParseNotificationFile(bigPath, "unread")
+	if got := ParseNotificationFile(bigPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(oversized) = %+v, want nil", got)
+	}
+	if list := CollectNotificationsFromDir(tmpDir, "unread"); len(list) != 0 {
+		t.Errorf("CollectNotificationsFromDir included oversized file: got %d items, want 0", len(list))
+	}
+
+	// Exact boundary (len == MaxNotificationFileSize) MUST parse completely.
+	exactPath := filepath.Join(tmpDir, "exact.notify")
+	prefix := "timestamp=1751500000\nevent=\"Exact\"\nimportance=\"alert\"\ndescription=\""
+	suffix := "\"\nlink=\"/Boundary\"\n"
+	padLen := MaxNotificationFileSize - len(prefix) - len(suffix)
+	exactContent := prefix + strings.Repeat("a", padLen) + suffix
+	if len(exactContent) != MaxNotificationFileSize {
+		t.Fatalf("exactContent len = %d, want %d", len(exactContent), MaxNotificationFileSize)
+	}
+	if err := os.WriteFile(exactPath, []byte(exactContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := ParseNotificationFile(exactPath, "unread")
 	if got == nil {
-		t.Fatal("expected bounded parse of oversized .notify file to succeed")
+		t.Fatal("ParseNotificationFile(exact boundary) returned nil, want parsed notification")
 	}
-	if got.Title != "Big" || got.Importance != "warning" {
-		t.Errorf("unexpected parsed fields: %+v", got)
-	}
-	if got.Link != "" {
-		t.Errorf("expected link past %d byte limit to not be read, got %q", maxNotificationFileSize, got.Link)
+	if got.Title != "Exact" || got.Importance != "alert" || got.Link != "/Boundary" || len(got.Description) != padLen {
+		t.Errorf("unexpected exact-boundary parsed notification: title=%q imp=%q link=%q descLen=%d",
+			got.Title, got.Importance, got.Link, len(got.Description))
 	}
 }

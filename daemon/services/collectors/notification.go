@@ -22,9 +22,10 @@ import (
 const (
 	defaultNotificationsBase = "/boot/config/plugins/dynamix/notifications"
 
-	// maxNotificationFileSize bounds single .notify reads so an oversized or
-	// hostile file cannot exhaust memory when scanning notification directories.
-	maxNotificationFileSize = 256 * 1024 // 256 KiB
+	// MaxNotificationFileSize bounds single .notify files on both read and write
+	// so an oversized or hostile file cannot exhaust memory or be silently
+	// truncated when scanning notification directories.
+	MaxNotificationFileSize = 256 * 1024 // 256 KiB
 )
 
 // Package-level variables for notification directories (overridable in tests)
@@ -148,8 +149,9 @@ func CollectNotificationsFromDir(dir string, notifType string) []dto.Notificatio
 }
 
 // ParseNotificationFile parses a single .notify file and returns a Notification.
-// Symlinks, directories, and other non-regular files are rejected via Lstat,
-// and reads are bounded to maxNotificationFileSize bytes.
+// Symlinks, directories, other non-regular files, and files exceeding
+// MaxNotificationFileSize bytes are skipped and return nil rather than
+// returning a truncated partial notification.
 func ParseNotificationFile(path string, notifType string) *dto.Notification {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -158,6 +160,10 @@ func ParseNotificationFile(path string, notifType string) *dto.Notification {
 	}
 	if !info.Mode().IsRegular() {
 		logger.Debug("Skipping non-regular notification file %q (mode=%s)", path, info.Mode())
+		return nil
+	}
+	if info.Size() > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (%d bytes > %d)", path, info.Size(), MaxNotificationFileSize)
 		return nil
 	}
 
@@ -173,10 +179,18 @@ func ParseNotificationFile(path string, notifType string) *dto.Notification {
 		logger.Debug("Skipping non-regular opened notification file %q: %v", path, err)
 		return nil
 	}
+	if fi.Size() > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (%d bytes > %d)", path, fi.Size(), MaxNotificationFileSize)
+		return nil
+	}
 
-	content, err := io.ReadAll(io.LimitReader(f, maxNotificationFileSize))
+	content, err := io.ReadAll(io.LimitReader(f, MaxNotificationFileSize+1))
 	if err != nil {
 		logger.Debug("Failed to read notification file %q: %v", path, err)
+		return nil
+	}
+	if len(content) > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (read > %d bytes)", path, MaxNotificationFileSize)
 		return nil
 	}
 

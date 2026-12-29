@@ -641,3 +641,52 @@ func TestMCPNotificationSecurityAndPolicies(t *testing.T) {
 		}
 	})
 }
+
+func TestMCPNotifications_EdgeAndErrorPaths(t *testing.T) {
+	t.Run("get_warnings_and_alerts fills zero cached timestamp", func(t *testing.T) {
+		env := setupMCPNotificationsEnv(t, false, false, nil)
+		env.apiServer.StoreNotificationsCache(&dto.NotificationList{
+			Notifications: []dto.Notification{
+				{ID: "w1.notify", Type: "unread", Importance: "warning", Title: "Warn"},
+			},
+		})
+		res, text := callToolJSON(t, env.cs, "get_warnings_and_alerts", nil)
+		if res.IsError {
+			t.Fatalf("unexpected tool error: %s", text)
+		}
+		var out dto.WarningsAndAlertsResponse
+		if err := json.Unmarshal([]byte(text), &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		if out.Count != 1 || out.Timestamp.IsZero() {
+			t.Fatalf("unexpected response: %+v", out)
+		}
+	})
+
+	t.Run("bulk all and purge surface controller errors as tool errors", func(t *testing.T) {
+		env := setupMCPNotificationsEnv(t, false, false, nil)
+		res, text := callToolJSON(t, env.cs, "archive_notifications", map[string]any{
+			"all":        true,
+			"importance": "bogus",
+			"confirm":    true,
+		})
+		if !res.IsError || !strings.Contains(text, "Failed to archive all notifications") {
+			t.Errorf("expected tool error for invalid bulk importance, got isError=%v text=%s", res.IsError, text)
+		}
+
+		// Replace archive dir with a regular file so PurgeArchivedNotifications returns an error.
+		archiveAsFile := filepath.Join(t.TempDir(), "archive-file")
+		if err := os.WriteFile(archiveAsFile, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		restore := controllers.SetNotificationDirsForTest(env.unreadDir, archiveAsFile)
+		defer restore()
+
+		res, text = callToolJSON(t, env.cs, "delete_archived_notifications", map[string]any{
+			"confirm": true,
+		})
+		if !res.IsError || !strings.Contains(text, "Failed to delete archived notifications") {
+			t.Errorf("expected tool error for purge failure, got isError=%v text=%s", res.IsError, text)
+		}
+	})
+}

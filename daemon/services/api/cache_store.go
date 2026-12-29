@@ -121,8 +121,8 @@ func (c *CacheStore) GetNotificationsCache() *dto.NotificationList {
 }
 
 // StoreNotificationsCache installs list into notificationsCache unless a newer
-// snapshot (by Timestamp) is already cached. Returns true if list was stored
-// (or already identical to the current pointer).
+// snapshot (by Timestamp) or the exact same snapshot pointer is already cached.
+// Returns true only when notificationsCache was updated.
 func (c *CacheStore) StoreNotificationsCache(list *dto.NotificationList) bool {
 	if list == nil {
 		return false
@@ -131,7 +131,7 @@ func (c *CacheStore) StoreNotificationsCache(list *dto.NotificationList) bool {
 	defer c.notificationsMu.Unlock()
 	cur := c.notificationsCache.Load()
 	if cur == list {
-		return true
+		return false
 	}
 	if cur != nil && !cur.Timestamp.IsZero() && !list.Timestamp.IsZero() && list.Timestamp.Before(cur.Timestamp) {
 		return false

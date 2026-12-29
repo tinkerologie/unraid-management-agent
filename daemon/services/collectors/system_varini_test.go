@@ -275,3 +275,10 @@ configError="ERROR_KEY_MISSING"
 		}
 	}
 }
+
+func TestSystemCollectorVarIniPathDefaultFallback(t *testing.T) {
+	c := &SystemCollector{}
+	if got := c.varIniPath(); got != constants.VarIni {
+		t.Errorf("(&SystemCollector{}).varIniPath() = %q, want %q", got, constants.VarIni)
+	}
+}

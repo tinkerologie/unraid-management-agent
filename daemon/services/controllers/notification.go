@@ -48,11 +48,13 @@ func invalidNotificationInput(err error) error {
 	return notificationInputError{err: err}
 }
 
-// Package-level variables for notification directories and clock (overridable in tests)
+// Package-level variables for notification directories, clock, and snapshot
+// collection (overridable in tests).
 var (
-	notificationsDir        = "/boot/config/plugins/dynamix/notifications/unread"
-	notificationsArchiveDir = "/boot/config/plugins/dynamix/notifications/archive"
-	notificationNow         = time.Now
+	notificationsDir            = "/boot/config/plugins/dynamix/notifications/unread"
+	notificationsArchiveDir     = "/boot/config/plugins/dynamix/notifications/archive"
+	notificationNow             = time.Now
+	collectNotificationSnapshot = collectors.CollectNotificationList
 
 	// notificationWriteMu serializes all notification directory mutations and
 	// if_unique check-and-create operations in-process.
@@ -111,7 +113,7 @@ func CollectNotificationList() *dto.NotificationList {
 }
 
 func collectNotificationListLocked() *dto.NotificationList {
-	return collectors.CollectNotificationList(notificationsDir, notificationsArchiveDir)
+	return collectNotificationSnapshot(notificationsDir, notificationsArchiveDir)
 }
 
 type notificationFingerprint struct {
@@ -167,7 +169,7 @@ func isRegularNotificationFile(path string) bool {
 // first. Files are written atomically so a failed write (e.g. ENOSPC) never
 // leaves a partial .notify file behind. See issue #134.
 func CreateNotification(title, subject, description, importance, link string) error {
-	_, err := CreateNotificationWithOptions(title, subject, description, importance, link, false)
+	_, err := createNotification(title, subject, description, importance, link, false, false)
 	return err
 }
 
@@ -176,6 +178,10 @@ func CreateNotification(title, subject, description, importance, link string) er
 // normalized 5-field fingerprint) already exists on disk. The check-and-create
 // runs under an in-process mutex so concurrent callers never race.
 func CreateNotificationWithOptions(title, subject, description, importance, link string, ifUnique bool) (*dto.NotificationCreateResponse, error) {
+	return createNotification(title, subject, description, importance, link, ifUnique, true)
+}
+
+func createNotification(title, subject, description, importance, link string, ifUnique, includeSnapshot bool) (*dto.NotificationCreateResponse, error) {
 	if err := lib.ValidateNotificationImportance(importance); err != nil {
 		return nil, invalidNotificationInput(err)
 	}
@@ -207,6 +213,14 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
+	timestamp := notificationNow()
+	fields := fmt.Sprintf("timestamp=%d\nevent=%s\nsubject=%s\ndescription=%s\nimportance=%s\n",
+		timestamp.Unix(), iniQuote(title), iniQuote(subject), iniQuote(description), iniQuote(importance))
+	unread := fields + fmt.Sprintf("link=%s\n", iniQuote(link))
+	if len(unread) > collectors.MaxNotificationFileSize {
+		return nil, invalidNotificationInput(fmt.Errorf("notification content exceeds maximum size of %d bytes", collectors.MaxNotificationFileSize))
+	}
+
 	if ifUnique {
 		target := makeNotificationFingerprint(importance, title, subject, description, link)
 		existing := collectors.CollectNotificationsFromDir(notificationsDir, "unread")
@@ -222,7 +236,6 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 		}
 	}
 
-	timestamp := notificationNow()
 	filename := uniqueNotificationFilenameLocked(event, timestamp.Unix())
 	path := filepath.Join(notificationsDir, filename)
 
@@ -231,9 +244,6 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 	if filepath.Dir(cleanPath) != filepath.Clean(notificationsDir) {
 		return nil, invalidNotificationInput(errors.New("invalid notification path: path escapes notifications directory"))
 	}
-
-	fields := fmt.Sprintf("timestamp=%d\nevent=%s\nsubject=%s\ndescription=%s\nimportance=%s\n",
-		timestamp.Unix(), iniQuote(title), iniQuote(subject), iniQuote(description), iniQuote(importance))
 
 	// The stock script always writes the archive copy (without link) first and
 	// ignores its failure; only the unread copy decides the call's outcome.
@@ -244,14 +254,16 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 		logger.Warning("Failed to write archive copy of notification %q: %v", filename, err)
 	}
 
-	unread := fields + fmt.Sprintf("link=%s\n", iniQuote(link))
 	if err := writeFileAtomic(notificationsDir, filename, []byte(unread)); err != nil {
 		logger.Error("Failed to create notification: %v", err)
 		return nil, fmt.Errorf("failed to create notification: %w", err)
 	}
 
 	logger.Info("Created notification: %q", filename)
-	snapshot := collectNotificationListLocked()
+	var snapshot *dto.NotificationList
+	if includeSnapshot {
+		snapshot = collectNotificationListLocked()
+	}
 	return &dto.NotificationCreateResponse{
 		Created:  true,
 		ID:       filename,
@@ -288,7 +300,7 @@ func notificationFileExists(name string) bool {
 
 // ArchiveNotification moves a notification to the archive directory
 func ArchiveNotification(id string) error {
-	_, err := ArchiveNotificationWithSnapshot(id)
+	_, err := archiveNotification(id, false)
 	return err
 }
 
@@ -296,6 +308,10 @@ func ArchiveNotification(id string) error {
 // and returns the post-mutation NotificationList snapshot captured under the
 // notification write lock.
 func ArchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error) {
+	return archiveNotification(id, true)
+}
+
+func archiveNotification(id string, includeSnapshot bool) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
@@ -327,12 +343,15 @@ func ArchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error) {
 	}
 
 	logger.Info("Archived notification: %q", id)
+	if !includeSnapshot {
+		return nil, nil
+	}
 	return collectNotificationListLocked(), nil
 }
 
 // UnarchiveNotification moves a notification from archive back to active
 func UnarchiveNotification(id string) error {
-	_, err := UnarchiveNotificationWithSnapshot(id)
+	_, err := unarchiveNotification(id, false)
 	return err
 }
 
@@ -340,6 +359,10 @@ func UnarchiveNotification(id string) error {
 // active and returns the post-mutation NotificationList snapshot captured under
 // the notification write lock.
 func UnarchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error) {
+	return unarchiveNotification(id, true)
+}
+
+func unarchiveNotification(id string, includeSnapshot bool) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
@@ -376,12 +399,15 @@ func UnarchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error)
 	}
 
 	logger.Info("Unarchived notification: %q", id)
+	if !includeSnapshot {
+		return nil, nil
+	}
 	return collectNotificationListLocked(), nil
 }
 
 // DeleteNotification deletes a notification file
 func DeleteNotification(id string, isArchived bool) error {
-	_, err := DeleteNotificationWithSnapshot(id, isArchived)
+	_, err := deleteNotification(id, isArchived, false)
 	return err
 }
 
@@ -389,6 +415,10 @@ func DeleteNotification(id string, isArchived bool) error {
 // post-mutation NotificationList snapshot captured under the notification write
 // lock.
 func DeleteNotificationWithSnapshot(id string, isArchived bool) (*dto.NotificationList, error) {
+	return deleteNotification(id, isArchived, true)
+}
+
+func deleteNotification(id string, isArchived, includeSnapshot bool) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
@@ -417,12 +447,15 @@ func DeleteNotificationWithSnapshot(id string, isArchived bool) (*dto.Notificati
 	}
 
 	logger.Info("Deleted notification: %q", id)
+	if !includeSnapshot {
+		return nil, nil
+	}
 	return collectNotificationListLocked(), nil
 }
 
 // ArchiveAllNotifications archives all unread notifications
 func ArchiveAllNotifications() error {
-	_, err := ArchiveAllNotificationsFiltered("")
+	_, err := archiveAllNotificationsFiltered("", false)
 	return err
 }
 
@@ -430,6 +463,10 @@ func ArchiveAllNotifications() error {
 // importance (when non-empty, normalizing "normal" <-> "info"), or all unread
 // notifications when importance is empty.
 func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkResponse, error) {
+	return archiveAllNotificationsFiltered(importance, true)
+}
+
+func archiveAllNotificationsFiltered(importance string, includeSnapshot bool) (*dto.NotificationBulkResponse, error) {
 	wantImportance := ""
 	if importance != "" {
 		if err := lib.ValidateNotificationImportance(importance); err != nil {
@@ -444,6 +481,9 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 	files, err := os.ReadDir(notificationsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if !includeSnapshot {
+				return nil, nil
+			}
 			snapshot := collectNotificationListLocked()
 			return &dto.NotificationBulkResponse{
 				Message:       "All notifications archived successfully",
@@ -491,6 +531,9 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 	}
 
 	logger.Info("Archived %d notifications (skipped %d)", affected, skipped)
+	if !includeSnapshot {
+		return nil, nil
+	}
 	snapshot := collectNotificationListLocked()
 	return &dto.NotificationBulkResponse{
 		Message:       "All notifications archived successfully",
