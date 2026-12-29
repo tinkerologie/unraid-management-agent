@@ -15,7 +15,40 @@ import (
 // SetSystemSettingsController sets the system settings controller used by
 // persistent System Time, Timezone, and SSH MCP tools (primarily for tests).
 func (s *Server) SetSystemSettingsController(ctrl *controllers.SystemSettingsController) {
+	s.systemSettingsMu.Lock()
 	s.systemSettingsController = ctrl
+	s.systemSettingsMu.Unlock()
+}
+
+// GetSystemSettingsController returns the shared system settings controller,
+// lazily initializing a single instance if none is currently set.
+func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsController {
+	s.systemSettingsMu.RLock()
+	ctrl := s.systemSettingsController
+	s.systemSettingsMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.systemSettingsMu.Lock()
+	defer s.systemSettingsMu.Unlock()
+	if s.systemSettingsController != nil {
+		return s.systemSettingsController
+	}
+	if apiServer, ok := s.cacheProvider.(*api.Server); ok {
+		if apiCtrl := apiServer.GetSystemSettingsController(); apiCtrl != nil {
+			s.systemSettingsController = apiCtrl
+			return apiCtrl
+		}
+	}
+	port := 0
+	if s.ctx != nil {
+		port = s.ctx.Port
+	}
+	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+		AgentPort: port,
+	})
+	return s.systemSettingsController
 }
 
 type updateSystemTimeArgs struct {
@@ -33,21 +66,7 @@ type updateSSHSettingsArgs struct {
 }
 
 func (s *Server) getOrDefaultSystemSettingsController() *controllers.SystemSettingsController {
-	if s.systemSettingsController != nil {
-		return s.systemSettingsController
-	}
-	if apiServer, ok := s.cacheProvider.(*api.Server); ok {
-		if ctrl := apiServer.GetSystemSettingsController(); ctrl != nil {
-			return ctrl
-		}
-	}
-	port := 0
-	if s.ctx != nil {
-		port = s.ctx.Port
-	}
-	return controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
-		AgentPort: port,
-	})
+	return s.GetSystemSettingsController()
 }
 
 func systemSettingsErrorResult(prefix string, err error) (*mcp.CallToolResult, any, error) {

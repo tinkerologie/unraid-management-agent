@@ -374,6 +374,36 @@ func TestEmhttpdClient_PostUpdate_ErrorResponses(t *testing.T) {
 		}
 	})
 
+	t.Run("302 redirect to empty 200 path returns EmhttpdError without following redirect", func(t *testing.T) {
+		redirectTargetHits := 0
+		sockPath := startFakeEmhttpdServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/redirected" {
+				redirectTargetHits++
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Location", "/redirected")
+			w.WriteHeader(http.StatusFound)
+		})
+		varIniPath := writeTestVarIni(t, "csrf_token=\"TOKEN123\"\n")
+
+		client := NewEmhttpdClient(sockPath, varIniPath)
+		err := client.PostUpdate(context.Background(), url.Values{"setDateTime": {"apply"}})
+		if err == nil {
+			t.Fatal("expected *EmhttpdError for 302 redirect, got nil")
+		}
+		var emErr *EmhttpdError
+		if !errors.As(err, &emErr) {
+			t.Fatalf("expected *EmhttpdError, got %T: %v", err, err)
+		}
+		if emErr.StatusCode != http.StatusFound {
+			t.Errorf("StatusCode = %d, want 302", emErr.StatusCode)
+		}
+		if redirectTargetHits != 0 {
+			t.Errorf("redirect target was followed %d times, want 0", redirectTargetHits)
+		}
+	})
+
 	t.Run("large response body is bounded", func(t *testing.T) {
 		sockPath := startFakeEmhttpdServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)

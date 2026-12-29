@@ -589,3 +589,59 @@ func TestMCPSystemSettings_SetSystemSettingsControllerWithMockCache(t *testing.T
 		t.Errorf("unexpected SSHSettings via SetSystemSettingsController: %+v", got)
 	}
 }
+
+func TestMCPSystemSettings_ControllerSingletonAndRaceSafe(t *testing.T) {
+	t.Run("non-api cache provider initializes a single shared controller", func(t *testing.T) {
+		server := NewServer(&domain.Context{Version: "test", Port: 8043}, newMockCacheProvider())
+
+		first := server.GetSystemSettingsController()
+		second := server.GetSystemSettingsController()
+		if first == nil || first != second {
+			t.Fatalf("expected identical non-nil controller across calls: first=%p second=%p", first, second)
+		}
+
+		// Clearing and racing concurrent getters must lazily allocate exactly one controller.
+		server.SetSystemSettingsController(nil)
+
+		const goroutines = 16
+		results := make([]*controllers.SystemSettingsController, goroutines)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range goroutines {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				results[idx] = server.GetSystemSettingsController()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if results[0] == nil {
+			t.Fatal("expected non-nil lazily initialized controller")
+		}
+		for i := 1; i < goroutines; i++ {
+			if results[i] != results[0] {
+				t.Fatalf("goroutine %d got different controller pointer %p, want %p", i, results[i], results[0])
+			}
+		}
+		if got := server.getOrDefaultSystemSettingsController(); got != results[0] {
+			t.Fatalf("getOrDefaultSystemSettingsController returned %p, want %p", got, results[0])
+		}
+	})
+
+	t.Run("api server cache provider shares the exact same controller pointer", func(t *testing.T) {
+		ctx := &domain.Context{
+			Hub:    domain.NewEventBus(8),
+			Config: domain.Config{Version: "test", Port: 8043},
+		}
+		apiSrv := api.NewServer(ctx)
+		t.Cleanup(apiSrv.Stop)
+
+		mcpSrv := NewServer(ctx, apiSrv)
+		if mcpSrv.GetSystemSettingsController() != apiSrv.GetSystemSettingsController() {
+			t.Fatalf("MCP controller %p != API controller %p", mcpSrv.GetSystemSettingsController(), apiSrv.GetSystemSettingsController())
+		}
+	})
+}

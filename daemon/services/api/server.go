@@ -81,6 +81,7 @@ type Server struct {
 	fanController            *controllers.FanController
 	cpuController            *controllers.CPUController
 	tuningController         *controllers.TuningController
+	systemSettingsMu         sync.RWMutex
 	systemSettingsController *controllers.SystemSettingsController
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
@@ -978,11 +979,33 @@ func (s *Server) SetSystemSettingsController(ctrl *controllers.SystemSettingsCon
 	if ctrl != nil {
 		ctrl.SetOnSettingsUpdatedIfNil(s.refreshNetworkServicesCache)
 	}
+	s.systemSettingsMu.Lock()
 	s.systemSettingsController = ctrl
+	s.systemSettingsMu.Unlock()
 }
 
-// GetSystemSettingsController returns the system settings controller.
+// GetSystemSettingsController returns the shared system settings controller,
+// lazily initializing a single instance if none is currently set.
 func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsController {
+	s.systemSettingsMu.RLock()
+	ctrl := s.systemSettingsController
+	s.systemSettingsMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.systemSettingsMu.Lock()
+	defer s.systemSettingsMu.Unlock()
+	if s.systemSettingsController == nil {
+		port := 0
+		if s.ctx != nil {
+			port = s.ctx.Port
+		}
+		s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			AgentPort:         port,
+			OnSettingsUpdated: s.refreshNetworkServicesCache,
+		})
+	}
 	return s.systemSettingsController
 }
 

@@ -391,3 +391,45 @@ func TestTimeSettingsHTTP_UpdateAndCacheRefreshAndMiddleware(t *testing.T) {
 		}
 	})
 }
+
+func TestAPI_SystemSettingsController_SingletonAndRaceSafe(t *testing.T) {
+	server, _ := setupTestServer()
+	t.Cleanup(server.Stop)
+
+	first := server.GetSystemSettingsController()
+	second := server.GetSystemSettingsController()
+	if first == nil || first != second {
+		t.Fatalf("expected identical non-nil controller across calls: first=%p second=%p", first, second)
+	}
+
+	// Clearing the controller and racing concurrent getters must lazily initialize
+	// a single shared controller without races or duplicate allocations.
+	server.SetSystemSettingsController(nil)
+
+	const goroutines = 16
+	results := make([]*controllers.SystemSettingsController, goroutines)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range goroutines {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = server.GetSystemSettingsController()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if results[0] == nil {
+		t.Fatal("expected non-nil lazily initialized controller")
+	}
+	for i := 1; i < goroutines; i++ {
+		if results[i] != results[0] {
+			t.Fatalf("goroutine %d got different controller pointer %p, want %p", i, results[i], results[0])
+		}
+	}
+	if got := server.getOrDefaultSystemSettingsController(); got != results[0] {
+		t.Fatalf("getOrDefaultSystemSettingsController returned %p, want %p", got, results[0])
+	}
+}

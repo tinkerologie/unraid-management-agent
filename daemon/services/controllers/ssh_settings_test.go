@@ -748,3 +748,40 @@ func TestSystemSettingsController_ConcurrentTimeAndSSHUpdatesSerialized(t *testi
 		t.Fatalf("maxConcurrent emhttpd calls = %d, want 1 (mutations must be serialized by c.mu)", maxConcurrent.Load())
 	}
 }
+
+func TestSystemSettingsController_UpdateSSHSettings_AvoidsRedundantProcessScan(t *testing.T) {
+	h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
+
+	var scanCalls atomic.Int32
+	ctrl := NewSystemSettingsController(SystemSettingsOptions{
+		VarIniPath:        h.varIniPath,
+		EmhttpdSocketPath: h.sockPath,
+		AgentPort:         8043,
+		PollInterval:      5 * time.Millisecond,
+		PollTimeout:       200 * time.Millisecond,
+		ListProcessNames: func() map[string]struct{} {
+			scanCalls.Add(1)
+			return map[string]struct{}{"sshd": {}}
+		},
+	})
+
+	// Port conflict fails during pre-apply and must not scan /proc.
+	if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(8043)}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v, want ErrConflict", err)
+	}
+	if got := scanCalls.Load(); got != 0 {
+		t.Errorf("process scan calls on conflict = %d, want 0", got)
+	}
+
+	// Successful mutation scans /proc only once (when building final returned DTO).
+	got, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)})
+	if err != nil {
+		t.Fatalf("UpdateSSHSettings error: %v", err)
+	}
+	if !got.Running || got.Port != 2222 {
+		t.Errorf("got %+v, want running=true port=2222", got)
+	}
+	if calls := scanCalls.Load(); calls != 1 {
+		t.Errorf("process scan calls on UpdateSSHSettings = %d, want 1", calls)
+	}
+}
