@@ -191,6 +191,28 @@ func (cm *CollectorManager) RequestRefresh(name string) (<-chan error, bool) {
 	return r.RequestRefresh(), true
 }
 
+// TriggerCollector asks a running collector for an immediate refresh through
+// its single managed runner in either Dynamic or Manual mode, serializing the
+// run with scheduled ticks. It returns false for unknown or non-running collectors.
+func (cm *CollectorManager) TriggerCollector(name string) bool {
+	cm.mu.RLock()
+	mc, ok := cm.collectors[name]
+	var r *collectorRunner
+	if ok && mc.Status == "running" {
+		r = mc.runner
+	}
+	cm.mu.RUnlock()
+	if r == nil {
+		return false
+	}
+	if cm.dynamic {
+		r.RequestRefresh()
+		return true
+	}
+	r.Trigger()
+	return true
+}
+
 // Register registers a collector with the manager
 func (cm *CollectorManager) Register(name string, factory CollectorFactory, interval int, required bool) {
 	cm.mu.Lock()

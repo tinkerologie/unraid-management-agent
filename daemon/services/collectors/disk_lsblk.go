@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -16,9 +18,36 @@ import (
 
 const lsblkTimeout = 10 * time.Second
 
-// lsblkColumns selects kernel-only block device attributes that lsblk reads from
-// sysfs/udev without issuing ATA/SCSI commands that could wake standby disks.
+// lsblkColumns selects block device attributes that lsblk reads from sysfs and
+// cached udev metadata (strictly paired with --properties-by udev) without
+// probing block devices via blkid or issuing ATA/SCSI commands that could wake
+// standby disks.
 const lsblkColumns = "NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,MODEL,SERIAL"
+
+// lsblkSysfsColumns selects strictly sysfs-backed columns (omitting FSTYPE,
+// PARTLABEL, and PARTTYPE) for older util-linux versions that do not support
+// --properties-by udev, ensuring block devices are never probed directly.
+const lsblkSysfsColumns = "NAME,TYPE,SIZE,TRAN,LOG-SEC,REV,MODEL,SERIAL"
+
+// errLSBLKInFlight is returned when a previous lsblk subprocess has not yet
+// exited so callers skip spawning additional stacked probes.
+var errLSBLKInFlight = errors.New("lsblk: previous invocation has not exited yet; skipped")
+
+type lsblkExecFunc func(ctx context.Context, timeout time.Duration, command string, args ...string) (string, <-chan struct{}, error)
+
+// lsblkInflightGuard ensures at most one lsblk probe runs at a time and skips
+// subsequent probes while a previous timed-out child process is still stuck
+// waiting on storage.
+type lsblkInflightGuard struct {
+	mu       sync.Mutex
+	inflight bool
+	done     <-chan struct{}
+	execFn   lsblkExecFunc
+}
+
+var defaultLSBLKGuard = &lsblkInflightGuard{
+	execFn: lib.ExecCommandStdoutGuarded,
+}
 
 // lsblkDiskMeta holds kernel-only hardware and partition metadata for one disk
 // parsed from a single `lsblk -J` invocation.
@@ -126,23 +155,92 @@ func (n *lsblkInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func defaultRunLSBLK(ctx context.Context) (string, error) {
+func (g *lsblkInflightGuard) exec(ctx context.Context, args ...string) (string, error) {
+	g.mu.Lock()
+	if g.inflight {
+		g.mu.Unlock()
+		return "", errLSBLKInFlight
+	}
+	if g.done != nil {
+		select {
+		case <-g.done:
+			g.done = nil
+		default:
+			g.mu.Unlock()
+			return "", errLSBLKInFlight
+		}
+	}
+	g.inflight = true
+	execFn := g.execFn
+	if execFn == nil {
+		execFn = lib.ExecCommandStdoutGuarded
+	}
+	g.mu.Unlock()
+
+	output, done, err := execFn(ctx, lsblkTimeout, "lsblk", args...)
+
+	g.mu.Lock()
+	g.inflight = false
+	if done != nil {
+		select {
+		case <-done:
+			g.done = nil
+		default:
+			g.done = done
+		}
+	}
+	g.mu.Unlock()
+
+	return output, err
+}
+
+func isLSBLKUnsupportedPropertiesBy(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "properties-by") {
+		return false
+	}
+	return strings.Contains(lower, "unrecognized") ||
+		strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "unknown") ||
+		strings.Contains(lower, "illegal")
+}
+
+func (g *lsblkInflightGuard) run(ctx context.Context) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	output, _, err := lib.ExecCommandStdoutGuarded(
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	output, err := g.exec(
 		ctx,
-		lsblkTimeout,
-		"lsblk",
+		"--properties-by",
+		"udev",
 		"-J",
 		"-b",
 		"-o",
 		lsblkColumns,
 	)
-	if err != nil {
+	if err == nil {
+		return output, nil
+	}
+	if errors.Is(err, errLSBLKInFlight) || ctx.Err() != nil {
 		return "", err
 	}
-	return output, nil
+	if !isLSBLKUnsupportedPropertiesBy(err) {
+		return "", err
+	}
+
+	logger.Debug("Disk: lsblk does not support --properties-by udev, falling back to sysfs-only columns: %v", err)
+	return g.exec(ctx, "-J", "-b", "-o", lsblkSysfsColumns)
+}
+
+func defaultRunLSBLK(ctx context.Context) (string, error) {
+	return defaultLSBLKGuard.run(ctx)
 }
 
 // loadLSBLKMetadata invokes lsblk once and parses the returned JSON. Errors are

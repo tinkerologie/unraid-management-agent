@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -262,10 +263,218 @@ func TestDefaultRunLSBLK_ExactKernelOnlyFlagsAndStderrIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read recorded args: %v", err)
 	}
-	wantArgs := "-J -b -o NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,MODEL,SERIAL\n"
+	wantArgs := "--properties-by udev -J -b -o NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,MODEL,SERIAL\n"
 	if string(rawArgs) != wantArgs {
 		t.Errorf("lsblk args = %q, want %q", string(rawArgs), wantArgs)
 	}
+}
+
+func TestDefaultRunLSBLK_FallbackToSysfsOnlyOnOlderUtilLinux(t *testing.T) {
+	t.Run("rejects --properties-by and falls back to sysfs-only columns omitting FSTYPE/PARTLABEL/PARTTYPE", func(t *testing.T) {
+		binDir := t.TempDir()
+		argsLog := filepath.Join(binDir, "lsblk-calls.log")
+		scriptPath := filepath.Join(binDir, "lsblk")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
+			"case \"$*\" in\n" +
+			"  *--properties-by*)\n" +
+			"    echo \"lsblk: unrecognized option '--properties-by'\" >&2\n" +
+			"    exit 1\n" +
+			"    ;;\n" +
+			"esac\n" +
+			"printf '%s\\n' '{\"blockdevices\":[{\"name\":\"sdb\",\"type\":\"disk\",\"size\":4096,\"tran\":\"sata\",\"log-sec\":512,\"rev\":\"2.0\",\"model\":\"WDC\",\"serial\":\"SER1\"}]}'\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake lsblk: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		meta := loadLSBLKMetadata(context.Background(), nil)
+		if len(meta) != 1 || meta["sdb"].FirmwareRevision != "2.0" || meta["sdb"].BytesPerSector != 512 || meta["sdb"].Transport != "sata" {
+			t.Fatalf("unexpected fallback metadata: %+v", meta)
+		}
+
+		rawLog, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read calls log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected 2 lsblk invocations (udev-only then sysfs fallback), got %d: %q", len(lines), string(rawLog))
+		}
+		wantFirst := "--properties-by udev -J -b -o " + lsblkColumns
+		wantSecond := "-J -b -o " + lsblkSysfsColumns
+		if lines[0] != wantFirst {
+			t.Errorf("first call = %q, want %q", lines[0], wantFirst)
+		}
+		if lines[1] != wantSecond {
+			t.Errorf("fallback call = %q, want %q", lines[1], wantSecond)
+		}
+		for _, forbidden := range []string{"FSTYPE", "PARTLABEL", "PARTTYPE", "--properties-by"} {
+			if strings.Contains(lines[1], forbidden) {
+				t.Errorf("fallback call must omit %q, got %q", forbidden, lines[1])
+			}
+		}
+	})
+
+	t.Run("non-option lsblk failure does not retry", func(t *testing.T) {
+		binDir := t.TempDir()
+		argsLog := filepath.Join(binDir, "lsblk-calls.log")
+		scriptPath := filepath.Join(binDir, "lsblk")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
+			"echo \"lsblk: failed to access /sys/block\" >&2\n" +
+			"exit 1\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake lsblk: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		if _, err := defaultRunLSBLK(context.Background()); err == nil {
+			t.Fatal("expected error on non-option lsblk failure")
+		}
+		rawLog, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatalf("read calls log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawLog)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("expected exactly 1 lsblk call on non-option failure, got %d: %q", len(lines), string(rawLog))
+		}
+	})
+}
+
+func TestLSBLKInflightGuard_SkipsStuckAndConcurrentProbes(t *testing.T) {
+	t.Run("stuck done channel skips subsequent probes until previous child exits", func(t *testing.T) {
+		stuckDone := make(chan struct{})
+		var calls atomic.Int32
+		g := &lsblkInflightGuard{
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					return "", stuckDone, errors.New("command lsblk did not finish within 10s: context deadline exceeded")
+				}
+				closed := make(chan struct{})
+				close(closed)
+				return `{"blockdevices":[{"name":"sdb","type":"disk","size":1024,"log-sec":512}]}`, closed, nil
+			},
+		}
+
+		// First probe times out leaving child stuck (stuckDone open).
+		if _, err := g.run(context.Background()); err == nil {
+			t.Fatal("expected timeout error on first probe")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+
+		// Second probe while child is still stuck must skip without invoking execFn.
+		if _, err := g.run(context.Background()); !errors.Is(err, errLSBLKInFlight) {
+			t.Fatalf("second probe err = %v, want errLSBLKInFlight", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("stuck child must prevent second subprocess, got calls = %d", calls.Load())
+		}
+
+		// Once stuck child exits, the next probe runs normally.
+		close(stuckDone)
+		out, err := g.run(context.Background())
+		if err != nil {
+			t.Fatalf("third probe after child exit err = %v", err)
+		}
+		if !strings.Contains(out, `"sdb"`) || calls.Load() != 2 {
+			t.Fatalf("unexpected recovery result: calls=%d out=%q", calls.Load(), out)
+		}
+	})
+
+	t.Run("concurrent invocation skips while first probe is actively executing", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		g := &lsblkInflightGuard{
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				calls.Add(1)
+				close(started)
+				<-release
+				closed := make(chan struct{})
+				close(closed)
+				return `{"blockdevices":[]}`, closed, nil
+			},
+		}
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := g.run(context.Background())
+			firstDone <- err
+		}()
+
+		<-started
+		if _, err := g.run(context.Background()); !errors.Is(err, errLSBLKInFlight) {
+			t.Fatalf("concurrent probe err = %v, want errLSBLKInFlight", err)
+		}
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first probe err = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+	})
+
+	t.Run("stuck child on option-like error does not spawn fallback probe", func(t *testing.T) {
+		stuckDone := make(chan struct{})
+		var calls atomic.Int32
+		g := &lsblkInflightGuard{
+			execFn: func(_ context.Context, _ time.Duration, _ string, _ ...string) (string, <-chan struct{}, error) {
+				calls.Add(1)
+				return "", stuckDone, errors.New("unrecognized option '--properties-by'")
+			},
+		}
+
+		if _, err := g.run(context.Background()); !errors.Is(err, errLSBLKInFlight) {
+			t.Fatalf("err = %v, want errLSBLKInFlight when fallback sees stuck first child", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("calls = %d, want 1", calls.Load())
+		}
+		close(stuckDone)
+	})
+
+	t.Run("zero-value guard defaults execFn to ExecCommandStdoutGuarded", func(t *testing.T) {
+		binDir := t.TempDir()
+		script := "#!/bin/sh\nprintf '%s\\n' '{\"blockdevices\":[]}'\n"
+		if err := os.WriteFile(filepath.Join(binDir, "lsblk"), []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake lsblk: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var g lsblkInflightGuard
+		out, err := g.run(context.Background())
+		if err != nil || !strings.Contains(out, "blockdevices") {
+			t.Fatalf("zero-value guard got out=%q err=%v", out, err)
+		}
+	})
+
+	t.Run("isLSBLKUnsupportedPropertiesBy classifies errors accurately", func(t *testing.T) {
+		if isLSBLKUnsupportedPropertiesBy(nil) {
+			t.Error("nil error should be false")
+		}
+		if isLSBLKUnsupportedPropertiesBy(errors.New("permission denied")) {
+			t.Error("unrelated error should be false")
+		}
+		if isLSBLKUnsupportedPropertiesBy(errors.New("properties-by timed out")) {
+			t.Error("non-option properties-by error should be false")
+		}
+		for _, msg := range []string{
+			"command failed: exit status 1: lsblk: unrecognized option '--properties-by'",
+			"lsblk: invalid option '--properties-by'",
+			"lsblk: unknown option '--properties-by'",
+			"lsblk: illegal option '--properties-by'",
+		} {
+			if !isLSBLKUnsupportedPropertiesBy(errors.New(msg)) {
+				t.Errorf("expected true for %q", msg)
+			}
+		}
+	})
 }
 
 func TestNormalizeAndResolveInterfaceType(t *testing.T) {
@@ -1037,4 +1246,138 @@ spundown="0"
 			t.Errorf("collectDisks canceled during probeDockerDisk err = %v, want context.Canceled", err)
 		}
 	})
+}
+
+func TestDiskCollector_ZFSPoolUsageTimeoutAndCancellation(t *testing.T) {
+	origBin := zpoolListBin
+	origTimeout := zpoolListTimeout
+	t.Cleanup(func() {
+		zpoolListBin = origBin
+		zpoolListTimeout = origTimeout
+	})
+
+	scriptPath := filepath.Join(t.TempDir(), "fake-zpool")
+	script := "#!/bin/sh\nexec sleep 30\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake zpool: %v", err)
+	}
+	zpoolListBin = scriptPath
+
+	c := NewDiskCollector(&domain.Context{})
+
+	t.Run("enforces bounded command timeout even with context.Background()", func(t *testing.T) {
+		zpoolListTimeout = 120 * time.Millisecond
+		start := time.Now()
+		got := c.getZFSPoolUsages(context.Background())
+		elapsed := time.Since(start)
+		if got != nil {
+			t.Fatalf("expected nil on zpool timeout, got %+v", got)
+		}
+		if elapsed > 3*time.Second {
+			t.Errorf("getZFSPoolUsages took %v, expected bounded timeout", elapsed)
+		}
+	})
+
+	t.Run("caller cancellation cancels stalled zpool immediately", func(t *testing.T) {
+		zpoolListTimeout = 30 * time.Second
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(80*time.Millisecond, cancel)
+
+		start := time.Now()
+		got := c.getZFSPoolUsages(ctx)
+		elapsed := time.Since(start)
+		if got != nil {
+			t.Fatalf("expected nil on canceled zpool, got %+v", got)
+		}
+		if elapsed > 3*time.Second {
+			t.Errorf("getZFSPoolUsages took %v after cancel, want immediate cancellation", elapsed)
+		}
+	})
+
+	t.Run("nil and pre-canceled contexts are handled safely", func(t *testing.T) {
+		zpoolListTimeout = 80 * time.Millisecond
+		var nilCtx context.Context
+		if got := c.getZFSPoolUsages(nilCtx); got != nil {
+			t.Errorf("nil ctx got %+v, want nil", got)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		start := time.Now()
+		if got := c.getZFSPoolUsages(ctx); got != nil {
+			t.Errorf("pre-canceled ctx got %+v, want nil", got)
+		}
+		if time.Since(start) > time.Second {
+			t.Errorf("pre-canceled ctx should return immediately")
+		}
+	})
+}
+
+func TestDiskCollector_SMARTCancellation(t *testing.T) {
+	binDir := t.TempDir()
+	marker := filepath.Join(binDir, "smartctl-started")
+	script := "#!/bin/sh\necho started > \"" + marker + "\"\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(binDir, "smartctl"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake smartctl: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	c := NewDiskCollector(&domain.Context{})
+	disk := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED", SMARTExitStatus: 128}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.enrichDiskSMART(ctx, disk, true, make(map[diskIdentity]diskSMARTSample))
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		cancel()
+		<-done
+		t.Fatalf("fake smartctl did not start: %v", err)
+	}
+
+	startCancel := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+		if elapsed := time.Since(startCancel); elapsed > 2*time.Second {
+			t.Errorf("enrichWithSMARTData took %v after cancel, want prompt exit", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("enrichWithSMARTData blocked on smartctl after cancellation")
+	}
+	if disk.SMARTStatus != "UNKNOWN" || disk.SMARTExitStatus != 128 {
+		t.Errorf("canceled SMART probe left unexpected state: status=%q exit=%d", disk.SMARTStatus, disk.SMARTExitStatus)
+	}
+
+	// Pre-canceled context skips smartctl completely.
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	diskSkipped := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED"}
+	c.enrichWithSMARTData(canceledCtx, diskSkipped)
+	if diskSkipped.SMARTStatus != "PASSED" {
+		t.Errorf("pre-canceled SMART probe modified disk: %+v", diskSkipped)
+	}
+
+	// Nil context defaults to Background cleanly (nonexistent device returns early).
+	var nilCtx context.Context
+	c.enrichWithSMARTData(nilCtx, &dto.DiskInfo{Device: "does-not-exist-uma-test"})
+	if c.isUSBDevice(canceledCtx, "sda") {
+		t.Error("pre-canceled isUSBDevice should return false")
+	}
+	if c.isUSBDevice(nilCtx, "does-not-exist-uma-test") {
+		t.Error("nil-ctx isUSBDevice for nonexistent device should return false")
+	}
 }

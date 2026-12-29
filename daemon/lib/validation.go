@@ -1145,3 +1145,60 @@ func ValidatePort(port int) error {
 	}
 	return nil
 }
+
+const (
+	// MaxArraySlotNameLength caps canonical Unraid array slot identifiers (e.g., disk1, parity, parity2).
+	MaxArraySlotNameLength = 64
+	// MaxArraySlotDiskIDLength caps Unraid devs.ini disk identifiers (e.g., WDC_WD120EFBX-68B0EN0_SERIAL).
+	MaxArraySlotDiskIDLength = 256
+)
+
+// ValidateArraySlotName validates an Unraid array slot identifier (e.g., "disk1",
+// "parity", "parity2"). It rejects empty values, overlength names, path
+// separators or traversal sequences, whitespace, control characters, and any
+// characters outside [A-Za-z0-9_-].
+func ValidateArraySlotName(slot string) error {
+	if slot == "" {
+		return errors.New("slot name must not be empty")
+	}
+	if len(slot) > MaxArraySlotNameLength {
+		return fmt.Errorf("slot name exceeds maximum length of %d", MaxArraySlotNameLength)
+	}
+	if strings.Contains(slot, "..") || strings.Contains(slot, "/") || strings.Contains(slot, "\\") {
+		return fmt.Errorf("slot name %q must not contain path separators or traversal sequences", slot)
+	}
+	for i := 0; i < len(slot); i++ {
+		ch := slot[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '_' && ch != '-' {
+			return fmt.Errorf("slot name %q contains invalid characters", slot)
+		}
+	}
+	return nil
+}
+
+// ValidateArraySlotDiskID validates an Unraid array slot assignment disk_id
+// (as found in devs.ini). Live membership in devs.ini is verified by the
+// controller; this validator guards against empty or whitespace-padded inputs,
+// overlength values, path separators or traversal sequences, and control
+// characters including null bytes.
+func ValidateArraySlotDiskID(diskID string) error {
+	if strings.TrimSpace(diskID) == "" {
+		return errors.New("disk_id must not be empty")
+	}
+	if strings.TrimSpace(diskID) != diskID {
+		return errors.New("disk_id must not have leading or trailing whitespace")
+	}
+	if len(diskID) > MaxArraySlotDiskIDLength {
+		return fmt.Errorf("disk_id exceeds maximum length of %d", MaxArraySlotDiskIDLength)
+	}
+	if strings.Contains(diskID, "..") || strings.Contains(diskID, "/") || strings.Contains(diskID, "\\") {
+		return errors.New("disk_id must not contain path separators or traversal sequences")
+	}
+	for i := 0; i < len(diskID); i++ {
+		if diskID[i] < 0x20 || diskID[i] == 0x7f {
+			return errors.New("disk_id contains invalid control characters")
+		}
+	}
+	return nil
+}

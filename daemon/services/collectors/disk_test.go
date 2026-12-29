@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -1066,7 +1067,7 @@ ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_
 			// the last completed exit status or retain a stale healthy status.
 			disk := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED", SMARTExitStatus: 128}
 			collector := &DiskCollector{}
-			collector.enrichWithSMARTData(disk)
+			collector.enrichWithSMARTData(context.Background(), disk)
 
 			if tt.action != "" {
 				args, err := os.ReadFile(argsPath) // #nosec G304 -- fixed filename inside t.TempDir, not user input.

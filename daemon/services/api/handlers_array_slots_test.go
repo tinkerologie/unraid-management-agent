@@ -762,4 +762,101 @@ func TestTriggerDiskAndArrayRefresh_LifecycleAndCoalescing(t *testing.T) {
 			t.Fatalf("expected stable lazily initialized controller, got %p and %p", first, second)
 		}
 	})
+
+	t.Run("manual mode routes refresh through collector manager TriggerCollector without spawning duplicate collector", func(t *testing.T) {
+		triggerCM := &fakeManualTriggerManager{mockCollectorManager: newMockCollectorManager()}
+		srv := NewServerWithCollectorManager(&domain.Context{
+			Config: domain.Config{WebSocketDisabled: true},
+			Hub:    domain.NewEventBus(10),
+		}, triggerCM)
+		t.Cleanup(srv.Stop)
+
+		srv.TriggerDiskAndArrayRefresh()
+
+		triggerCM.mu.Lock()
+		got := append([]string(nil), triggerCM.triggered...)
+		triggerCM.mu.Unlock()
+		if len(got) != 2 || got[0] != "disk" || got[1] != "array" {
+			t.Fatalf("triggered collectors = %v, want [disk array]", got)
+		}
+
+		// Ensure no background fallback worker was spawned.
+		srv.diskArrayRefreshMu.Lock()
+		running := srv.diskArrayRefreshRunning
+		srv.diskArrayRefreshMu.Unlock()
+		if running {
+			t.Fatal("manual mode with CollectorManager must not spawn unmanaged background refresh worker")
+		}
+	})
+
+	t.Run("manual mode with non-triggering CollectorManager does not spawn unmanaged duplicate collector", func(t *testing.T) {
+		cm := newMockCollectorManager()
+		srv := NewServerWithCollectorManager(&domain.Context{
+			Config: domain.Config{WebSocketDisabled: true},
+			Hub:    domain.NewEventBus(10),
+		}, cm)
+		t.Cleanup(srv.Stop)
+
+		srv.TriggerDiskAndArrayRefresh()
+
+		srv.diskArrayRefreshMu.Lock()
+		running := srv.diskArrayRefreshRunning
+		srv.diskArrayRefreshMu.Unlock()
+		if running {
+			t.Fatal("CollectorManager without TriggerCollector must still not spawn unmanaged duplicate collector")
+		}
+	})
+
+	t.Run("Server.Stop returns promptly within bounded wait when refresh stalls ignoring context", func(t *testing.T) {
+		srv := NewServer(&domain.Context{
+			Config: domain.Config{WebSocketDisabled: true},
+			Hub:    domain.NewEventBus(10),
+		})
+		srv.diskArrayRefreshStopTimeout = 50 * time.Millisecond
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		srv.diskArrayRefreshFn = func(context.Context) {
+			close(started)
+			<-release // simulate a blocking probe ignoring ctx.Done()
+		}
+
+		srv.TriggerDiskAndArrayRefresh()
+		<-started
+
+		startStop := time.Now()
+		srv.Stop()
+		elapsed := time.Since(startStop)
+
+		if elapsed < 40*time.Millisecond {
+			t.Errorf("Server.Stop returned too early (%v), expected wait up to bounded timeout", elapsed)
+		}
+		if elapsed > time.Second {
+			t.Errorf("Server.Stop blocked for %v, expected prompt return after bounded 50ms timeout", elapsed)
+		}
+	})
+
+	t.Run("standalone server without CollectorManager runs default fallback collectors cleanly", func(t *testing.T) {
+		srv := NewServer(&domain.Context{
+			Config: domain.Config{WebSocketDisabled: true},
+			Hub:    domain.NewEventBus(10),
+		})
+		srv.TriggerDiskAndArrayRefresh()
+		srv.Stop()
+	})
+}
+
+type fakeManualTriggerManager struct {
+	*mockCollectorManager
+	mu        sync.Mutex
+	triggered []string
+}
+
+func (f *fakeManualTriggerManager) TriggerCollector(name string) bool {
+	f.mu.Lock()
+	f.triggered = append(f.triggered, name)
+	f.mu.Unlock()
+	return true
 }

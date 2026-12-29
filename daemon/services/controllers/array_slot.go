@@ -22,8 +22,6 @@ import (
 const (
 	defaultArraySlotPollInterval       = 100 * time.Millisecond
 	defaultArraySlotPollTimeout        = 2500 * time.Millisecond
-	maxSlotNameLength                  = 64
-	maxDiskIDLength                    = 256
 	maxArraySlotIniBytes         int64 = 1 << 20 // 1 MiB
 )
 
@@ -134,14 +132,14 @@ func (c *ArraySlotController) AssignSlot(ctx context.Context, slot string, req *
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := validateCanonicalSlotName(slot); err != nil {
-		return nil, err
+	if err := lib.ValidateArraySlotName(slot); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	if req == nil {
 		return nil, fmt.Errorf("%w: request body is required", ErrInvalidRequest)
 	}
-	if err := validateDiskIDInput(req.DiskID); err != nil {
-		return nil, err
+	if err := lib.ValidateArraySlotDiskID(req.DiskID); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 
 	return c.applySlotChange(ctx, slot, req.DiskID, req.Force, req.AllowParity, true)
@@ -153,8 +151,8 @@ func (c *ArraySlotController) UnassignSlot(ctx context.Context, slot string, req
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := validateCanonicalSlotName(slot); err != nil {
-		return nil, err
+	if err := lib.ValidateArraySlotName(slot); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	allowParity := false
 	if req != nil {
@@ -272,38 +270,6 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 		onUpdated()
 	}
 	return resp, nil
-}
-
-func validateCanonicalSlotName(slot string) error {
-	if slot == "" {
-		return fmt.Errorf("%w: slot name must not be empty", ErrInvalidRequest)
-	}
-	if len(slot) > maxSlotNameLength {
-		return fmt.Errorf("%w: slot name exceeds maximum length of %d", ErrInvalidRequest, maxSlotNameLength)
-	}
-	for i := 0; i < len(slot); i++ {
-		ch := slot[i]
-		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
-		if !isAlphaNum && ch != '_' && ch != '-' {
-			return fmt.Errorf("%w: slot name %q contains invalid characters", ErrInvalidRequest, slot)
-		}
-	}
-	return nil
-}
-
-func validateDiskIDInput(diskID string) error {
-	if strings.TrimSpace(diskID) == "" {
-		return fmt.Errorf("%w: disk_id must not be empty", ErrInvalidRequest)
-	}
-	if len(diskID) > maxDiskIDLength {
-		return fmt.Errorf("%w: disk_id exceeds maximum length of %d", ErrInvalidRequest, maxDiskIDLength)
-	}
-	for i := 0; i < len(diskID); i++ {
-		if diskID[i] < 0x20 || diskID[i] == 0x7f {
-			return fmt.Errorf("%w: disk_id contains invalid control characters", ErrInvalidRequest)
-		}
-	}
-	return nil
 }
 
 func arraySlotRole(slotName, slotType string) string {

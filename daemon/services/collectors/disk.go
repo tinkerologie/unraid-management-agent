@@ -24,8 +24,12 @@ import (
 )
 
 var (
-	diskMountsPath = "/proc/mounts"
-	diskStatfs     = syscall.Statfs
+	diskMountsPath   = "/proc/mounts"
+	diskStatfs       = syscall.Statfs
+	zpoolListBin     = constants.ZpoolBin
+	zpoolListTimeout = 60 * time.Second
+	smartctlTimeout  = 60 * time.Second
+	readlinkTimeout  = 5 * time.Second
 )
 
 // DiskCollector collects detailed information about all disks in the Unraid system.
@@ -60,7 +64,6 @@ func NewDiskCollector(ctx *domain.Context) *DiskCollector {
 		varIni:      constants.VarIni,
 		disksIni:    constants.DisksIni,
 	}
-	c.probeSMART = c.enrichWithSMARTData
 	c.probeDockerDisk = c.collectDockerVDisk
 	c.runLSBLK = defaultRunLSBLK
 	return c
@@ -403,10 +406,19 @@ func (c *DiskCollector) enrichDisks(ctx context.Context, disks []dto.DiskInfo, i
 		// Get I/O statistics
 		c.enrichWithIOStats(&disks[i])
 
-		c.enrichDiskSMART(&disks[i], idle, smartSamples)
+		if ctx.Err() != nil {
+			return
+		}
+		c.enrichDiskSMART(ctx, &disks[i], idle, smartSamples)
+		if ctx.Err() != nil {
+			return
+		}
 
 		// Keep mount metadata when a capacity fallback would touch a disk.
-		mountMeasured := c.enrichWithMountInfo(&disks[i], idle)
+		mountMeasured := c.enrichWithMountInfo(ctx, &disks[i], idle)
+		if ctx.Err() != nil {
+			return
+		}
 
 		// Get disk role
 		c.enrichWithRole(&disks[i])
@@ -585,8 +597,15 @@ func (c *DiskCollector) enrichWithIOStats(disk *dto.DiskInfo) {
 	}
 }
 
-// isUSBDevice checks if a device is a USB device by examining its sysfs path
-func (c *DiskCollector) isUSBDevice(device string) bool {
+// isUSBDevice checks if a device is a USB device by examining its sysfs path.
+func (c *DiskCollector) isUSBDevice(ctx context.Context, device string) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+
 	// Read the device's sysfs path to determine if it's USB
 	sysfsPath := "/sys/block/" + device + "/device"
 
@@ -599,7 +618,7 @@ func (c *DiskCollector) isUSBDevice(device string) bool {
 
 	// Resolve the relative path to an absolute path
 	// The symlink is relative (e.g., ../../../6:0:0:0), so we need to resolve it
-	fullPath, err := lib.ExecCommand("readlink", "-f", sysfsPath)
+	fullPath, err := lib.ExecCommandWithContext(ctx, readlinkTimeout, "readlink", "-f", sysfsPath)
 	if err != nil || len(fullPath) == 0 {
 		// If we can't resolve the path, fall back to checking the relative path
 		fullPath = []string{devicePath}
@@ -665,7 +684,14 @@ func (c *DiskCollector) isNVMeDevice(device string) bool {
 // so spun-down disks are never woken up. The attribute table is parsed into
 // SMARTAttributes and the PowerOnHours / PowerCycleCount convenience fields are
 // populated from their well-known attribute IDs.
-func (c *DiskCollector) enrichWithSMARTData(disk *dto.DiskInfo) {
+func (c *DiskCollector) enrichWithSMARTData(ctx context.Context, disk *dto.DiskInfo) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
 	devicePath := "/dev/" + disk.Device
 
 	// Check if device exists
@@ -678,13 +704,16 @@ func (c *DiskCollector) enrichWithSMARTData(disk *dto.DiskInfo) {
 
 	// Check if this is a USB flash drive (like the Unraid boot drive)
 	// USB flash drives typically don't support SMART monitoring
-	if c.isUSBDevice(disk.Device) {
+	if c.isUSBDevice(ctx, disk.Device) {
 		if c.isBootDrive(disk.Device) {
 			logger.Debug("Disk: Skipping SMART check for %s (USB boot drive)", disk.Device)
 		} else {
 			logger.Debug("Disk: Skipping SMART check for %s (USB flash drive)", disk.Device)
 		}
 		// Keep status as UNKNOWN for USB flash drives
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 
@@ -698,13 +727,17 @@ func (c *DiskCollector) enrichWithSMARTData(disk *dto.DiskInfo) {
 		// NVMe drives don't support standby mode, so we skip the -n standby flag.
 		// -H only — NVMe attribute format differs from ATA; we parse health status only.
 		logger.Debug("Disk: Collecting SMART data for NVMe device %s (no standby check)", disk.Device)
-		lines, err = lib.ExecCommand("smartctl", "-H", devicePath)
+		lines, err = lib.ExecCommandWithContext(ctx, smartctlTimeout, "smartctl", "-H", devicePath)
 	} else {
 		// SATA/SAS drives: combine health check (-H) and attribute table (-A) in one
 		// call while respecting standby mode (-n standby). Adding -A does not change
 		// the exit-code semantics: exit 2 still means "disk in standby, skipped".
 		logger.Debug("Disk: Collecting SMART data for SATA/SAS device %s (with standby check)", disk.Device)
-		lines, err = lib.ExecCommand("smartctl", "-n", "standby", "-H", "-A", devicePath)
+		lines, err = lib.ExecCommandWithContext(ctx, smartctlTimeout, "smartctl", "-n", "standby", "-H", "-A", devicePath)
+	}
+	if ctx.Err() != nil {
+		logger.Debug("Disk: SMART check for %s canceled: %v", disk.Device, ctx.Err())
+		return
 	}
 
 	exitStatus, completed := smartExitStatus(err)
@@ -873,8 +906,8 @@ func parseSMARTAttributes(lines []string) map[string]dto.SMARTAttribute {
 }
 
 // enrichWithMountInfo adds mount metadata and reports whether it measured capacity.
-func (c *DiskCollector) enrichWithMountInfo(disk *dto.DiskInfo, probeCapacity bool) bool {
-	if disk.Name == "" {
+func (c *DiskCollector) enrichWithMountInfo(ctx context.Context, disk *dto.DiskInfo, probeCapacity bool) bool {
+	if disk.Name == "" || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 
@@ -919,7 +952,7 @@ func (c *DiskCollector) enrichWithMountInfo(disk *dto.DiskInfo, probeCapacity bo
 	}
 
 	disk.MountPoint = mountPoint
-	if disk.FreeFromSource || !probeCapacity {
+	if disk.FreeFromSource || !probeCapacity || (ctx != nil && ctx.Err() != nil) {
 		return false
 	}
 
@@ -1027,7 +1060,16 @@ func (c *DiskCollector) enrichWithZFSPoolUsage(disk *dto.DiskInfo, poolUsages ma
 }
 
 func (c *DiskCollector) getZFSPoolUsages(ctx context.Context) map[string]zfsPoolUsage {
-	output, err := lib.ExecCommandOutputWithContext(ctx, constants.ZpoolBin, "list", "-Hp", "-o",
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	zpoolCtx, cancel := context.WithTimeout(ctx, zpoolListTimeout)
+	defer cancel()
+
+	output, err := lib.ExecCommandOutputWithContext(zpoolCtx, zpoolListBin, "list", "-Hp", "-o",
 		"name,size,allocated,free,capacity")
 	if err != nil {
 		logger.Debug("Disk: Failed to load ZFS pool usage: %v", err)

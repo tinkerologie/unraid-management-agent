@@ -39,6 +39,12 @@ type CollectorManagerInterface interface {
 	GetAllStatus() dto.CollectorsStatusResponse
 }
 
+type collectorTriggerer interface {
+	TriggerCollector(name string) bool
+}
+
+const defaultDiskArrayRefreshStopTimeout = 2 * time.Second
+
 // MQTTClientInterface defines the methods required from MQTT client for API integration
 type MQTTClientInterface interface {
 	IsConnected() bool
@@ -124,14 +130,13 @@ type Server struct {
 	upsRefreshFn      func(ctx context.Context)
 
 	// Coalesced best-effort background refresh of disk and array telemetry after slot changes.
-	diskArrayRefreshMu        sync.Mutex
-	diskArrayRefreshRunning   bool
-	diskArrayRefreshPending   bool
-	diskArrayRefreshStopped   bool
-	diskArrayRefreshNeedDisk  bool
-	diskArrayRefreshNeedArray bool
-	diskArrayRefreshWG        sync.WaitGroup
-	diskArrayRefreshFn        func(ctx context.Context)
+	diskArrayRefreshMu          sync.Mutex
+	diskArrayRefreshRunning     bool
+	diskArrayRefreshPending     bool
+	diskArrayRefreshStopped     bool
+	diskArrayRefreshWG          sync.WaitGroup
+	diskArrayRefreshFn          func(ctx context.Context)
+	diskArrayRefreshStopTimeout time.Duration
 
 	// notificationsPublishMu serializes cache installation and Hub publication
 	// in RefreshNotificationsCache so concurrent refreshes never publish
@@ -659,10 +664,31 @@ func (s *Server) Stop() {
 	s.diskArrayRefreshMu.Lock()
 	s.diskArrayRefreshStopped = true
 	s.diskArrayRefreshMu.Unlock()
-	s.diskArrayRefreshWG.Wait()
+	s.waitDiskArrayRefreshStop()
 	s.communityAppsService.Close()
 	if s.pluginLifecycleService != nil {
 		s.pluginLifecycleService.Close()
+	}
+}
+
+func (s *Server) waitDiskArrayRefreshStop() {
+	done := make(chan struct{})
+	go func() {
+		s.diskArrayRefreshWG.Wait()
+		close(done)
+	}()
+
+	timeout := s.diskArrayRefreshStopTimeout
+	if timeout <= 0 {
+		timeout = defaultDiskArrayRefreshStopTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warning("API: timed out after %v waiting for background disk/array refresh to stop", timeout)
 	}
 }
 
@@ -799,24 +825,28 @@ func (s *Server) TriggerUPSRefresh() {
 }
 
 // TriggerDiskAndArrayRefresh requests best-effort asynchronous refreshes of the
-// disk and array collectors after array slot assignment changes. In Dynamic
-// mode it delegates to the collector manager when active; any collector not
-// handled dynamically falls back to a coalesced background collection pass so
-// the HTTP response is never blocked.
+// disk and array collectors after array slot assignment changes. When a
+// collector manager is wired, refreshes are routed through the single managed
+// collector runners (in both Dynamic and Manual modes) so scheduled runs and
+// post-mutation refreshes remain serialized. Only when no collector manager is
+// wired (or when diskArrayRefreshFn is injected in tests) does it run a
+// coalesced background collection pass.
 func (s *Server) TriggerDiskAndArrayRefresh() {
 	if s == nil {
 		return
 	}
-	runDisk := true
-	runArray := true
-	if s.dynamic != nil {
-		if _, ok := s.dynamic.RequestRefresh("disk"); ok {
-			runDisk = false
+	if s.diskArrayRefreshFn == nil {
+		if s.dynamic != nil {
+			s.dynamic.RequestRefresh("disk")
+			s.dynamic.RequestRefresh("array")
+			return
 		}
-		if _, ok := s.dynamic.RequestRefresh("array"); ok {
-			runArray = false
+		if tr, ok := s.collectorManager.(collectorTriggerer); ok {
+			tr.TriggerCollector("disk")
+			tr.TriggerCollector("array")
+			return
 		}
-		if !runDisk && !runArray {
+		if s.collectorManager != nil {
 			return
 		}
 	}
@@ -831,8 +861,6 @@ func (s *Server) TriggerDiskAndArrayRefresh() {
 	}
 	if s.diskArrayRefreshRunning {
 		s.diskArrayRefreshPending = true
-		s.diskArrayRefreshNeedDisk = s.diskArrayRefreshNeedDisk || runDisk
-		s.diskArrayRefreshNeedArray = s.diskArrayRefreshNeedArray || runArray
 		s.diskArrayRefreshMu.Unlock()
 		return
 	}
@@ -841,7 +869,7 @@ func (s *Server) TriggerDiskAndArrayRefresh() {
 	s.diskArrayRefreshWG.Add(1)
 	s.diskArrayRefreshMu.Unlock()
 
-	go func(doDisk, doArray bool) {
+	go func() {
 		defer s.diskArrayRefreshWG.Done()
 		for {
 			if s.cancelCtx.Err() == nil {
@@ -855,10 +883,10 @@ func (s *Server) TriggerDiskAndArrayRefresh() {
 						refreshFn(s.cancelCtx)
 						return
 					}
-					if doDisk && s.cancelCtx.Err() == nil {
+					if s.cancelCtx.Err() == nil {
 						collectors.NewDiskCollector(s.ctx).CollectWithContext(s.cancelCtx)
 					}
-					if doArray && s.cancelCtx.Err() == nil {
+					if s.cancelCtx.Err() == nil {
 						collectors.NewArrayCollector(s.ctx).Collect()
 					}
 				}()
@@ -867,21 +895,15 @@ func (s *Server) TriggerDiskAndArrayRefresh() {
 			s.diskArrayRefreshMu.Lock()
 			if !s.diskArrayRefreshPending || s.diskArrayRefreshStopped || s.cancelCtx.Err() != nil {
 				s.diskArrayRefreshPending = false
-				s.diskArrayRefreshNeedDisk = false
-				s.diskArrayRefreshNeedArray = false
 				s.diskArrayRefreshRunning = false
 				s.diskArrayRefreshMu.Unlock()
 				return
 			}
 			s.diskArrayRefreshPending = false
-			doDisk = s.diskArrayRefreshNeedDisk
-			doArray = s.diskArrayRefreshNeedArray
-			s.diskArrayRefreshNeedDisk = false
-			s.diskArrayRefreshNeedArray = false
 			refreshFn = s.diskArrayRefreshFn
 			s.diskArrayRefreshMu.Unlock()
 		}
-	}(runDisk, runArray)
+	}()
 }
 
 func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup) {

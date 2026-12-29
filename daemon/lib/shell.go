@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -28,10 +29,26 @@ func ExecCommand(command string, args ...string) ([]string, error) {
 // uninterruptible sleep (e.g. smartctl against an unresponsive disk) cannot
 // block the caller past the configured deadline.
 func ExecCommandWithTimeout(timeout time.Duration, command string, args ...string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	return ExecCommandWithContext(context.Background(), timeout, command, args...)
+}
+
+// ExecCommandWithContext executes a command honoring both parent cancellation
+// and a bounded timeout. stdout reading runs on a separate goroutine so a child
+// process stuck in uninterruptible sleep cannot block the caller past
+// cancellation or timeout.
+func ExecCommandWithContext(parent context.Context, timeout time.Duration, command string, args ...string) ([]string, error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if err := parent.Err(); err != nil {
+		return nil, fmt.Errorf("command canceled: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	cmd := execCommand(ctx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
+	cancelProcessGroup(cmd)
 	cmd.WaitDelay = time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -65,8 +82,12 @@ func ExecCommandWithTimeout(timeout time.Duration, command string, args ...strin
 		lines = res.lines
 		scanErr = res.err
 	case <-ctx.Done():
-		// Context expired while reading — kill and clean up without blocking caller.
-		_ = cmd.Process.Kill()
+		// Context expired or parent canceled while reading — kill and clean up without blocking caller.
+		if cmd.Cancel != nil {
+			_ = cmd.Cancel()
+		} else if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		_ = stdout.Close()
 		select {
 		case res := <-resultCh:
@@ -77,6 +98,9 @@ func ExecCommandWithTimeout(timeout time.Duration, command string, args ...strin
 			<-resultCh
 			_ = cmd.Wait()
 		}()
+		if parentErr := parent.Err(); parentErr != nil {
+			return lines, fmt.Errorf("command canceled: %w", parentErr)
+		}
 		return lines, fmt.Errorf("command timed out after %v", timeout)
 	}
 
@@ -86,6 +110,9 @@ func ExecCommandWithTimeout(timeout time.Duration, command string, args ...strin
 	}
 
 	if err := cmd.Wait(); err != nil {
+		if parentErr := parent.Err(); parentErr != nil {
+			return lines, fmt.Errorf("command canceled: %w", parentErr)
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return lines, fmt.Errorf("command timed out after %v", timeout)
 		}
@@ -310,6 +337,29 @@ func ExecCommandStdout(command string, args ...string) (string, error) {
 	return string(out), nil
 }
 
+const maxGuardedStderrBytes = 4096
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := b.max - b.buf.Len()
+	if remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:remaining])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	return b.buf.String()
+}
+
 // ExecCommandStdoutGuarded runs a command and returns only its stdout. The child
 // is killed when ctx is cancelled or timeout elapses, and the call returns
 // immediately in that case. The returned channel is closed once the child has
@@ -317,6 +367,9 @@ func ExecCommandStdout(command string, args ...string) (string, error) {
 // is stuck in uninterruptible sleep (e.g. a storage tool waiting on stalled
 // controller firmware). Callers that must never run two instances of a tool at
 // once can poll that channel before starting the next invocation.
+// On non-zero exit (after Wait completes), up to 4 KiB of stderr is included
+// in the returned error so callers can diagnose option/CLI errors without
+// polluting stdout.
 func ExecCommandStdoutGuarded(ctx context.Context, timeout time.Duration, command string, args ...string) (string, <-chan struct{}, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	done := make(chan struct{})
@@ -324,7 +377,9 @@ func ExecCommandStdoutGuarded(ctx context.Context, timeout time.Duration, comman
 	cmd := execCommand(runCtx, command, args...) // #nosec G204 -- callers pass validated commands and arguments without shell interpolation
 	cmd.WaitDelay = time.Second
 	var stdout bytes.Buffer
+	stderr := &cappedBuffer{max: maxGuardedStderrBytes}
 	cmd.Stdout = &stdout
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		cancel()
 		close(done)
@@ -345,11 +400,14 @@ func ExecCommandStdoutGuarded(ctx context.Context, timeout time.Duration, comman
 	ctxErr := runCtx.Err()
 	cancel()
 	if ctxErr != nil {
-		// The context killed the child. stdout is not read: unless Wait has
-		// returned, the copy goroutine may still be writing to it.
+		// The context killed the child. stdout/stderr are not read: unless Wait
+		// has returned, the copy goroutine may still be writing to them.
 		return "", done, fmt.Errorf("command %s did not finish within %v: %w", command, timeout, ctxErr)
 	}
 	if waitErr != nil {
+		if errText := strings.TrimSpace(stderr.String()); errText != "" {
+			return stdout.String(), done, fmt.Errorf("command failed: %w: %s", waitErr, errText)
+		}
 		return stdout.String(), done, fmt.Errorf("command failed: %w", waitErr)
 	}
 	return stdout.String(), done, nil

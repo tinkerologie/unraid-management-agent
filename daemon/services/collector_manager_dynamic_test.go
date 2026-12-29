@@ -1,9 +1,11 @@
 package services
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -240,4 +242,102 @@ func TestErrDynamicModeMessage(t *testing.T) {
 	if !strings.Contains(ErrDynamicMode.Error(), "manual mode") || !errors.Is(ErrDynamicMode, domain.ErrDynamicCollectionMode) {
 		t.Fatal("ErrDynamicMode should be the domain sentinel")
 	}
+}
+
+func TestCollectorManager_TriggerCollector(t *testing.T) {
+	t.Run("manual mode triggers serialized refresh on the single managed collector", func(t *testing.T) {
+		ctx := createTestContext()
+		var wg sync.WaitGroup
+		cm := NewCollectorManager(ctx, &wg)
+		cm.clock = scheduler.NewFakeClock(runnerEpoch)
+		t.Cleanup(func() {
+			cm.StopAll()
+			wg.Wait()
+		})
+
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		secondDone := make(chan struct{})
+		var runs atomic.Int32
+		var active atomic.Int32
+		var maxConcurrent atomic.Int32
+
+		cm.Register("disk", func(*domain.Context) Collector {
+			return collectFunc(func(context.Context) {
+				cur := active.Add(1)
+				defer active.Add(-1)
+				for {
+					prev := maxConcurrent.Load()
+					if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				n := runs.Add(1)
+				if n == 1 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				if n == 2 {
+					close(secondDone)
+				}
+			})
+		}, 300, false)
+
+		if cm.TriggerCollector("disk") {
+			t.Fatal("TriggerCollector should return false before StartAll")
+		}
+		if cm.TriggerCollector("unknown") {
+			t.Fatal("TriggerCollector should return false for unknown collector")
+		}
+
+		cm.StartAll()
+		<-firstStarted
+
+		// Trigger while the scheduled first run is in flight: must serialize and run a fresh second pass right after.
+		if !cm.TriggerCollector("disk") {
+			t.Fatal("TriggerCollector should return true for running manual collector")
+		}
+		// Keep RequestRefresh contract unchanged in Manual mode.
+		if _, ok := cm.RequestRefresh("disk"); ok {
+			t.Fatal("RequestRefresh must still return false in Manual mode")
+		}
+
+		close(releaseFirst)
+		select {
+		case <-secondDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("TriggerCollector did not trigger trailing serialized run in Manual mode")
+		}
+
+		if got := maxConcurrent.Load(); got != 1 {
+			t.Fatalf("max concurrent runs = %d, want 1 (serialized)", got)
+		}
+
+		// Disabled/stopped collector returns false.
+		if err := cm.DisableCollector("disk"); err != nil {
+			t.Fatal(err)
+		}
+		if cm.TriggerCollector("disk") {
+			t.Fatal("TriggerCollector should return false for stopped collector")
+		}
+	})
+
+	t.Run("dynamic mode triggers refresh and returns false when stopped or unknown", func(t *testing.T) {
+		cm, fakes := newDynamicManager(t)
+		cm.StartAll()
+		fakes["docker"].waitCall(t)
+
+		if !cm.TriggerCollector("docker") {
+			t.Fatal("TriggerCollector should return true for running dynamic collector")
+		}
+		cm.clock.(*scheduler.FakeClock).Advance(2 * time.Second)
+		fakes["docker"].waitCall(t)
+
+		if cm.TriggerCollector("gpu") {
+			t.Fatal("TriggerCollector should return false for disabled dynamic collector")
+		}
+		if cm.TriggerCollector("nope") {
+			t.Fatal("TriggerCollector should return false for unknown collector")
+		}
+	})
 }
