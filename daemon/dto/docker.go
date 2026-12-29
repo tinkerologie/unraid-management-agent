@@ -61,6 +61,9 @@ type ContainerInfo struct {
 	UpdateStatus    string     `json:"update_status" example:"up_to_date"` // see UpdateStatus* constants
 	UpdateAvailable *bool      `json:"update_available,omitempty"`         // null when not yet checked / registry unreachable (field omitted in JSON)
 	UpdateChecked   *time.Time `json:"update_checked,omitempty"`
+	// Tailscale-in-Docker telemetry — local-only status from Unraid 7.x Tailscale integration (#417).
+	TailscaleEnabled bool                      `json:"tailscale_enabled"`
+	Tailscale        *ContainerTailscaleStatus `json:"tailscale,omitempty"`
 	// Native DockerMan template metadata and management origin (#418).
 	ManagedBy    string    `json:"managed_by,omitempty" example:"dockerman"`
 	IsOrphaned   bool      `json:"is_orphaned"`
