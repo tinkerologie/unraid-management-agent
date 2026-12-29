@@ -49,7 +49,7 @@ type UPSConfig struct {
 	UPSCable            string    `json:"ups_cable" example:"usb" enums:"usb,simple,smart,ether,custom"`          // UPS cable type (UPSCABLE)
 	CustomUPSCable      string    `json:"custom_ups_cable" example:""`                                            // Custom cable identifier when ups_cable is "custom" (CUSTOMUPSCABLE)
 	UPSType             string    `json:"ups_type" example:"usb" enums:"usb,apcsmart,net,snmp,dumb,pcnet,modbus"` // UPS protocol/driver type (UPSTYPE)
-	Device              string    `json:"device" example:""`                                                      // UPS device path or network target (DEVICE); empty when ups_type is "usb"
+	Device              string    `json:"device" example:""`                                                      // UPS device path or network target (DEVICE); empty when ups_type is "usb"; pcnet passphrases and snmp community/v3 credentials are masked as [REDACTED]
 	OverrideUPSCapacity *int      `json:"override_ups_capacity" example:"1000" extensions:"x-nullable"`           // Manual nominal UPS capacity override in watts (OVERRIDE_UPS_CAPACITY); null when not overridden
 	BatteryLevel        int       `json:"battery_level" example:"10"`                                             // Battery charge percentage threshold to initiate shutdown (BATTERYLEVEL, 0-100)
 	Minutes             int       `json:"minutes" example:"10"`                                                   // Remaining runtime minutes threshold to initiate shutdown (MINUTES, >= 0)

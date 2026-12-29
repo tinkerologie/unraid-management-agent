@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1300,4 +1301,767 @@ func TestUPSConfigController_RollbackGivesEachCommandIndependentTimeout(t *testi
 			t.Errorf("rollback command[%d] deadline remaining = %v, expected independent ~%v budget", i, rem, apcupsdCommandTimeout)
 		}
 	}
+}
+
+func TestMaskUPSDevice(t *testing.T) {
+	tests := []struct {
+		name    string
+		upsType string
+		device  string
+		want    string
+	}{
+		{name: "empty", upsType: "pcnet", device: "", want: ""},
+		{name: "pcnet ipv4 without port", upsType: "pcnet", device: "192.168.1.10:apc:secretpass", want: "192.168.1.10:apc:[REDACTED]"},
+		{name: "pcnet ipv4 with port", upsType: "pcnet", device: "192.168.1.10:apc:secretpass:3052", want: "192.168.1.10:apc:[REDACTED]:3052"},
+		{name: "pcnet ipv6 without port", upsType: "pcnet", device: "[2001:db8::1]:apc:secretpass", want: "[2001:db8::1]:apc:[REDACTED]"},
+		{name: "pcnet ipv6 with port", upsType: "pcnet", device: "[::1]:apc:secretpass:3052", want: "[::1]:apc:[REDACTED]:3052"},
+		{name: "pcnet passphrase containing colons", upsType: "pcnet", device: "192.168.1.10:apc:sec:ret:pass", want: "192.168.1.10:apc:[REDACTED]"},
+		{name: "pcnet non-port fourth segment masked", upsType: "pcnet", device: "192.168.1.10:apc:sec:ret", want: "192.168.1.10:apc:[REDACTED]"},
+		{name: "pcnet fewer than 3 segments", upsType: "pcnet", device: "192.168.1.10:apc", want: "192.168.1.10:apc"},
+		{name: "snmp v1/v2c ipv4", upsType: "snmp", device: "192.168.1.10:161:APC:private", want: "192.168.1.10:161:APC:[REDACTED]"},
+		{name: "snmp v1/v2c ipv6", upsType: "snmp", device: "[2001:db8::10]:161:APC:private", want: "[2001:db8::10]:161:APC:[REDACTED]"},
+		{name: "snmp v3 multi-segment", upsType: "snmp", device: "192.168.1.10:161:APC:v3user:SHA:authpass:AES:privpass", want: "192.168.1.10:161:APC:[REDACTED]"},
+		{name: "snmp fewer than 4 segments", upsType: "snmp", device: "192.168.1.10:161:APC", want: "192.168.1.10:161:APC"},
+		{name: "ipv6 only bracket host", upsType: "snmp", device: "[2001:db8::10]", want: "[2001:db8::10]"},
+		{name: "non-secret net unchanged", upsType: "net", device: "192.168.1.10:3551", want: "192.168.1.10:3551"},
+		{name: "non-secret apcsmart unchanged", upsType: "apcsmart", device: "/dev/ttyS0", want: "/dev/ttyS0"},
+		{name: "non-secret usb unchanged", upsType: "usb", device: "", want: ""},
+		{name: "non-secret dumb unchanged", upsType: "dumb", device: "/dev/ttyS1", want: "/dev/ttyS1"},
+		{name: "non-secret modbus unchanged", upsType: "modbus", device: "/dev/ttyUSB0", want: "/dev/ttyUSB0"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := maskUPSDevice(tc.upsType, tc.device); got != tc.want {
+				t.Errorf("maskUPSDevice(%q, %q) = %q, want %q", tc.upsType, tc.device, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUPSConfigController_CredentialMaskingAndRoundTrip(t *testing.T) {
+	t.Run("pcnet and snmp credentials are masked on Get and Update while preserved on disk", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		ctrl := env.controller(nil)
+
+		upsType := "pcnet"
+		pcnetDev := "192.168.1.10:apc:testpassphrase:3052"
+		updated, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			UPSType: &upsType,
+			Device:  &pcnetDev,
+		})
+		if err != nil {
+			t.Fatalf("UpdateUPSConfig(pcnet) error = %v", err)
+		}
+		if updated.Device != "192.168.1.10:apc:[REDACTED]:3052" {
+			t.Fatalf("UpdateUPSConfig Device = %q, want masked", updated.Device)
+		}
+
+		// Disk retains the raw secret.
+		confRaw, _ := os.ReadFile(env.confPath)
+		if !strings.Contains(string(confRaw), "DEVICE "+pcnetDev) {
+			t.Fatalf("apcupsd.conf missing real secret:\n%s", string(confRaw))
+		}
+		cfgRaw, _ := os.ReadFile(env.pluginCfgPath)
+		if !strings.Contains(string(cfgRaw), `DEVICE="`+pcnetDev+`"`) {
+			t.Fatalf("dynamix.apcupsd.cfg missing real secret:\n%s", string(cfgRaw))
+		}
+
+		// GetUPSConfig returns masked credential.
+		got, err := ctrl.GetUPSConfig(context.Background())
+		if err != nil {
+			t.Fatalf("GetUPSConfig error = %v", err)
+		}
+		if got.Device != "192.168.1.10:apc:[REDACTED]:3052" {
+			t.Fatalf("GetUPSConfig Device = %q, want masked", got.Device)
+		}
+
+		// Partial update omitting device preserves the real secret on disk.
+		battery := 22
+		updated, err = ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			BatteryLevel: &battery,
+		})
+		if err != nil {
+			t.Fatalf("partial UpdateUPSConfig error = %v", err)
+		}
+		if updated.Device != "192.168.1.10:apc:[REDACTED]:3052" {
+			t.Fatalf("partial UpdateUPSConfig Device = %q, want masked", updated.Device)
+		}
+		confRaw, _ = os.ReadFile(env.confPath)
+		if !strings.Contains(string(confRaw), "DEVICE "+pcnetDev) {
+			t.Fatalf("partial update lost real secret:\n%s", string(confRaw))
+		}
+
+		// GET-modify-PUT round-trip echoing the exact masked value preserves real secret on disk.
+		echoMasked := got.Device
+		minutes := 6
+		updated, err = ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			UPSType: &upsType,
+			Device:  &echoMasked,
+			Minutes: &minutes,
+		})
+		if err != nil {
+			t.Fatalf("round-trip UpdateUPSConfig error = %v", err)
+		}
+		if updated.Device != "192.168.1.10:apc:[REDACTED]:3052" {
+			t.Fatalf("round-trip Device = %q, want masked", updated.Device)
+		}
+		confRaw, _ = os.ReadFile(env.confPath)
+		if !strings.Contains(string(confRaw), "DEVICE "+pcnetDev) {
+			t.Fatalf("round-trip lost real secret on disk:\n%s", string(confRaw))
+		}
+
+		// Bogus [REDACTED] value that does not match current masked device is rejected with ErrInvalidRequest.
+		bogus := "192.168.1.99:apc:[REDACTED]:3052"
+		if _, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			Device: &bogus,
+		}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("bogus [REDACTED] err = %v, want ErrInvalidRequest", err)
+		}
+
+		// Switching ups_type while echoing old [REDACTED] is also rejected.
+		snmpType := "snmp"
+		if _, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			UPSType: &snmpType,
+			Device:  &echoMasked,
+		}); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("type-change with [REDACTED] err = %v, want ErrInvalidRequest", err)
+		}
+
+		// Setting a new SNMP secret succeeds and returns masked community.
+		snmpDev := "[2001:db8::2]:161:APC:myCommunity:v3auth"
+		updated, err = ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{
+			UPSType: &snmpType,
+			Device:  &snmpDev,
+		})
+		if err != nil {
+			t.Fatalf("UpdateUPSConfig(snmp) error = %v", err)
+		}
+		if updated.Device != "[2001:db8::2]:161:APC:[REDACTED]" {
+			t.Fatalf("snmp masked Device = %q", updated.Device)
+		}
+		confRaw, _ = os.ReadFile(env.confPath)
+		if !strings.Contains(string(confRaw), "DEVICE "+snmpDev) {
+			t.Fatalf("apcupsd.conf missing real snmp secret:\n%s", string(confRaw))
+		}
+	})
+}
+
+func TestUPSConfigController_StatusErrorsAndContextCancellation(t *testing.T) {
+	t.Run("pre-canceled context aborts GetUPSConfig and UpdateUPSConfig without touching daemon", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		ctrl := env.controller(nil)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := ctrl.GetUPSConfig(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("GetUPSConfig(canceled) err = %v, want context.Canceled", err)
+		}
+		battery := 25
+		if _, err := ctrl.UpdateUPSConfig(canceledCtx, &dto.UPSConfigUpdateRequest{BatteryLevel: &battery}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("UpdateUPSConfig(canceled) err = %v, want context.Canceled", err)
+		}
+		if calls := env.runner.snapshotCalls(); len(calls) != 0 {
+			t.Errorf("expected zero rc.apcupsd calls on canceled context, got %v", calls)
+		}
+	})
+
+	t.Run("context canceled while waiting for controller mutex aborts without stopping daemon", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		ctrl := env.controller(nil)
+
+		// Hold c.mu so the update call blocks waiting for the lock.
+		ctrl.mu.Lock()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		battery := 30
+		go func() {
+			_, err := ctrl.UpdateUPSConfig(ctx, &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+			done <- err
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+		ctrl.mu.Unlock()
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("UpdateUPSConfig err = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("UpdateUPSConfig did not finish after lock release")
+		}
+		if calls := env.runner.snapshotCalls(); len(calls) != 0 {
+			t.Errorf("canceled waiter must not invoke rc.apcupsd, got calls=%v", calls)
+		}
+		if !env.runner.isRunning() {
+			t.Errorf("daemon must remain running when waiter was canceled")
+		}
+	})
+
+	t.Run("status execution errors abort UpdateUPSConfig before stopping daemon or editing files", func(t *testing.T) {
+		statusErrCases := []struct {
+			name string
+			exec func(ctx context.Context, cmd string, args ...string) (string, error)
+		}{
+			{
+				name: "context canceled during status",
+				exec: func(_ context.Context, _ string, _ ...string) (string, error) {
+					return "", context.Canceled
+				},
+			},
+			{
+				name: "permission denied during status",
+				exec: func(_ context.Context, _ string, _ ...string) (string, error) {
+					return "", os.ErrPermission
+				},
+			},
+			{
+				name: "unexpected non-zero exit code 2 from status",
+				exec: func(_ context.Context, _ string, _ ...string) (string, error) {
+					err := exec.Command("/bin/sh", "-c", "exit 2").Run()
+					return "syntax error\n", err
+				},
+			},
+			{
+				name: "generic error without stopped output",
+				exec: func(_ context.Context, _ string, _ ...string) (string, error) {
+					return "unexpected failure\n", errors.New("boom")
+				},
+			},
+		}
+
+		for _, tc := range statusErrCases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newUPSTestEnv(t, true, true, true, true)
+				var calls []string
+				ctrl := NewUPSConfigController(UPSConfigOptions{
+					PluginCfgPath: env.pluginCfgPath,
+					ConfPath:      env.confPath,
+					RcScriptPath:  env.rcScriptPath,
+					Rc6Path:       env.rc6Path,
+					ExecOutput: func(ctx context.Context, cmd string, args ...string) (string, error) {
+						if len(args) > 0 {
+							calls = append(calls, args[0])
+						}
+						return tc.exec(ctx, cmd, args...)
+					},
+					Now: func() time.Time { return env.now },
+				})
+
+				if _, err := ctrl.GetUPSConfig(context.Background()); err == nil {
+					t.Errorf("GetUPSConfig() expected status error, got nil")
+				}
+
+				battery := 25
+				if _, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery}); err == nil {
+					t.Fatalf("UpdateUPSConfig() expected status error, got nil")
+				}
+				for _, c := range calls {
+					if c == "stop" || c == "start" {
+						t.Errorf("must not call %q after status error; calls=%v", c, calls)
+					}
+				}
+				gotConf, _ := os.ReadFile(env.confPath)
+				if string(gotConf) != sampleApcupsdConf {
+					t.Errorf("apcupsd.conf modified despite status error")
+				}
+			})
+		}
+	})
+
+	t.Run("real ExitError exit code 1 and exit 0 with stopped text are recognized as stopped", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		ctrl := NewUPSConfigController(UPSConfigOptions{
+			PluginCfgPath: env.pluginCfgPath,
+			ConfPath:      env.confPath,
+			RcScriptPath:  env.rcScriptPath,
+			Rc6Path:       env.rc6Path,
+			ExecOutput: func(_ context.Context, _ string, _ ...string) (string, error) {
+				return "", exec.Command("/bin/sh", "-c", "exit 1").Run()
+			},
+			Now: func() time.Time { return env.now },
+		})
+		running, err := ctrl.queryDaemonRunning(context.Background())
+		if err != nil || running {
+			t.Fatalf("exit code 1 => running=%v err=%v, want false, nil", running, err)
+		}
+
+		env.runner.statusOutput = "apcupsd is stopped\n"
+		running, err = env.controller(nil).queryDaemonRunning(context.Background())
+		if err != nil || running {
+			t.Fatalf("stopped output => running=%v err=%v, want false, nil", running, err)
+		}
+	})
+}
+
+func TestUPSConfigController_CanceledStopRecovery(t *testing.T) {
+	t.Run("canceled stop after daemon died restarts apcupsd with non-canceled context", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var sawRecoveryStart bool
+		var recoveryCtxErr error
+		origExec := env.runner.exec
+		ctrl := NewUPSConfigController(UPSConfigOptions{
+			PluginCfgPath: env.pluginCfgPath,
+			ConfPath:      env.confPath,
+			RcScriptPath:  env.rcScriptPath,
+			Rc6Path:       env.rc6Path,
+			ExecOutput: func(execCtx context.Context, cmd string, args ...string) (string, error) {
+				if len(args) > 0 && args[0] == "stop" {
+					// Simulate rc.apcupsd stop killing the daemon, then caller canceling before exit.
+					env.runner.mu.Lock()
+					env.runner.running = false
+					env.runner.mu.Unlock()
+					cancel()
+					return "Stopping apcupsd...\n", context.Canceled
+				}
+				if len(args) > 0 && args[0] == "start" {
+					sawRecoveryStart = true
+					recoveryCtxErr = execCtx.Err()
+				}
+				return origExec(execCtx, cmd, args...)
+			},
+			Now: func() time.Time { return env.now },
+		})
+
+		battery := 30
+		_, err := ctrl.UpdateUPSConfig(ctx, &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err == nil {
+			t.Fatalf("expected error on canceled stop")
+		}
+		if !strings.Contains(err.Error(), "previously running daemon restarted") {
+			t.Errorf("expected recovery restart confirmation, got: %v", err)
+		}
+		if !sawRecoveryStart {
+			t.Errorf("expected recovery start to be invoked")
+		}
+		if recoveryCtxErr != nil {
+			t.Errorf("recovery start received canceled context: %v", recoveryCtxErr)
+		}
+		if !env.runner.isRunning() {
+			t.Errorf("daemon must be left running after canceled-stop recovery")
+		}
+		gotConf, _ := os.ReadFile(env.confPath)
+		if string(gotConf) != sampleApcupsdConf {
+			t.Errorf("apcupsd.conf must stay untouched on stop failure")
+		}
+	})
+
+	t.Run("failed stop where daemon is still running does not restart redundantly", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		env.runner.failStop = errors.New("stop permission error")
+
+		battery := 30
+		_, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err == nil {
+			t.Fatalf("expected error on failed stop")
+		}
+		if !strings.Contains(err.Error(), "daemon still running") {
+			t.Errorf("expected daemon still running note, got: %v", err)
+		}
+		for _, c := range env.runner.snapshotCalls() {
+			if c == "start" {
+				t.Errorf("should not call start when daemon is still running; calls=%v", env.runner.snapshotCalls())
+			}
+		}
+	})
+
+	t.Run("failed stop where daemon died and recovery restart fails reports recovery failure", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		env.runner.failStart = errors.New("usb unplugged")
+
+		origExec := env.runner.exec
+		ctrl := NewUPSConfigController(UPSConfigOptions{
+			PluginCfgPath: env.pluginCfgPath,
+			ConfPath:      env.confPath,
+			RcScriptPath:  env.rcScriptPath,
+			Rc6Path:       env.rc6Path,
+			ExecOutput: func(execCtx context.Context, cmd string, args ...string) (string, error) {
+				if len(args) > 0 && args[0] == "stop" {
+					env.runner.mu.Lock()
+					env.runner.running = false
+					env.runner.mu.Unlock()
+					return "", errors.New("stop interrupted")
+				}
+				return origExec(execCtx, cmd, args...)
+			},
+			Now: func() time.Time { return env.now },
+		})
+
+		battery := 30
+		_, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err == nil || !strings.Contains(err.Error(), "recovery restart failed") {
+			t.Fatalf("err = %v, want recovery restart failed", err)
+		}
+	})
+}
+
+func TestPatchRc6Killpower_CommentsAndNonInvocations(t *testing.T) {
+	t.Run("inline comment mentioning apccontrol does not skip inserting killpower and is preserved", func(t *testing.T) {
+		input := "#!/bin/sh\n/sbin/poweroff # apccontrol hook\n"
+		want := "#!/bin/sh\n/etc/apcupsd/apccontrol killpower; /sbin/poweroff # apccontrol hook\n"
+
+		got, changed := patchRc6Killpower([]byte(input), true)
+		if !changed || string(got) != want {
+			t.Fatalf("enable mismatch: changed=%v\ngot:  %q\nwant: %q", changed, string(got), want)
+		}
+
+		restored, changedDisable := patchRc6Killpower(got, false)
+		if !changedDisable || string(restored) != input {
+			t.Fatalf("disable mismatch: changed=%v\ngot:  %q\nwant: %q", changedDisable, string(restored), input)
+		}
+	})
+
+	t.Run("test check and variable/echo mentions of apccontrol do not skip inserting hook", func(t *testing.T) {
+		input := strings.Join([]string{
+			"#!/bin/sh",
+			`if [ -x /etc/apcupsd/apccontrol ]; then`,
+			`  HOOK="/etc/apcupsd/apccontrol killpower"`,
+			`  echo "/etc/apcupsd/apccontrol killpower"`,
+			`  test -x /etc/apcupsd/apccontrol`,
+			`fi`,
+			`  run /sbin/poweroff # halt system`,
+			"",
+		}, "\n")
+		want := strings.Join([]string{
+			"#!/bin/sh",
+			`if [ -x /etc/apcupsd/apccontrol ]; then`,
+			`  HOOK="/etc/apcupsd/apccontrol killpower"`,
+			`  echo "/etc/apcupsd/apccontrol killpower"`,
+			`  test -x /etc/apcupsd/apccontrol`,
+			`fi`,
+			`  run /etc/apcupsd/apccontrol killpower; /sbin/poweroff # halt system`,
+			"",
+		}, "\n")
+
+		got, changed := patchRc6Killpower([]byte(input), true)
+		if !changed || string(got) != want {
+			t.Fatalf("enable mismatch: changed=%v\ngot:\n%s\nwant:\n%s", changed, string(got), want)
+		}
+
+		restored, changedDisable := patchRc6Killpower(got, false)
+		if !changedDisable || string(restored) != input {
+			t.Fatalf("disable mismatch: changed=%v\ngot:\n%s\nwant:\n%s", changedDisable, string(restored), input)
+		}
+	})
+
+	t.Run("real conditional apccontrol killpower invocation is detected and skipped", func(t *testing.T) {
+		input := "#!/bin/sh\n[ -x /etc/apcupsd/apccontrol ] && /etc/apcupsd/apccontrol killpower\n/sbin/poweroff\n"
+		got, changed := patchRc6Killpower([]byte(input), true)
+		if changed || string(got) != input {
+			t.Fatalf("expected existing killpower invocation to prevent duplicate: changed=%v got=%q", changed, string(got))
+		}
+	})
+
+	t.Run("disable leaves inline comment containing killpower string untouched", func(t *testing.T) {
+		input := "#!/bin/sh\necho done # /etc/apcupsd/apccontrol killpower; /sbin/poweroff\n"
+		got, changed := patchRc6Killpower([]byte(input), false)
+		if changed || string(got) != input {
+			t.Fatalf("expected inline comment untouched on disable: changed=%v got=%q", changed, string(got))
+		}
+	})
+
+	t.Run("empty rc.6 and rc.6 without poweroff are no-ops", func(t *testing.T) {
+		if got, changed := patchRc6Killpower(nil, true); changed || len(got) != 0 {
+			t.Errorf("empty rc.6 => changed=%v got=%q", changed, string(got))
+		}
+		noPoweroff := "#!/bin/sh\necho bye\n"
+		if got, changed := patchRc6Killpower([]byte(noPoweroff), true); changed || string(got) != noPoweroff {
+			t.Errorf("no poweroff => changed=%v got=%q", changed, string(got))
+		}
+	})
+
+	t.Run("shell comment and word tokenizer handle single quotes, double quotes, escapes, and assignments", func(t *testing.T) {
+		code, comment := splitShellInlineComment(`echo 'not # a comment' \#escaped; /etc/apcupsd/apccontrol killpower # real comment`)
+		if comment != "# real comment" {
+			t.Errorf("comment = %q, want # real comment", comment)
+		}
+		if !hasRc6KillpowerInvocation(code) {
+			t.Errorf("expected killpower invocation detected in %q", code)
+		}
+		if hasRc6KillpowerInvocation(`echo 'a;b' "c;d" \; && 1BAD=val echo ok`) {
+			t.Errorf("unexpected killpower match")
+		}
+		if isShellAssignmentWord("1BAD=val") || isShellAssignmentWord("NOEQ") || !isShellAssignmentWord("FOO_1=bar") {
+			t.Errorf("unexpected isShellAssignmentWord behavior")
+		}
+		if isValidPortSegment("") || isValidPortSegment("0") || isValidPortSegment("70000") || !isValidPortSegment("3052") {
+			t.Errorf("unexpected isValidPortSegment behavior")
+		}
+	})
+}
+
+func TestPatchApcupsdConf_PreservesInlineCommentsAndEdgeCases(t *testing.T) {
+	orig := strings.Join([]string{
+		"## apcupsd.conf v1.1 ##",
+		"UPSCABLE usb\t# cable type",
+		"UPSTYPE apcsmart # driver",
+		"DEVICE /dev/ttyS0 # serial device",
+		"BATTERYLEVEL 15 # percent",
+		"BATTERYLEVEL 99 # duplicate to drop",
+		"MINUTES 10   # runtime limit",
+		"TIMEOUT 0 # disabled",
+		"CUSTOM_KEEP foo # untouched comment",
+		"",
+	}, "\n")
+
+	target := &dto.UPSConfig{
+		UPSCable:     "usb",
+		UPSType:      "usb",
+		Device:       "",
+		BatteryLevel: 20,
+		Minutes:      5,
+		Timeout:      30,
+	}
+
+	got := string(patchApcupsdConf([]byte(orig), target))
+	wantLines := []string{
+		"UPSCABLE usb\t# cable type",
+		"UPSTYPE usb # driver",
+		"DEVICE # serial device",
+		"BATTERYLEVEL 20 # percent",
+		"MINUTES 5   # runtime limit",
+		"TIMEOUT 30 # disabled",
+		"CUSTOM_KEEP foo # untouched comment",
+		"NISIP 0.0.0.0",
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(got, want) {
+			t.Errorf("patched apcupsd.conf missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "duplicate to drop") {
+		t.Errorf("duplicate BATTERYLEVEL line was not deduplicated:\n%s", got)
+	}
+
+	// Verify CRLF without trailing newline appends missing keys cleanly.
+	crlfOrig := "UPSCABLE usb\r\nUPSTYPE usb"
+	crlfGot := string(patchApcupsdConf([]byte(crlfOrig), target))
+	if !strings.Contains(crlfGot, "\r\nDEVICE\r\n") || !strings.Contains(crlfGot, "\r\nNISIP 0.0.0.0\r\n") {
+		t.Errorf("CRLF patch mismatch: %q", crlfGot)
+	}
+}
+
+func TestUPSConfigController_DefaultsParsersAndErrorPaths(t *testing.T) {
+	t.Run("NewUPSConfigController fills defaults and SetOnUpdatedIfNil does not overwrite", func(t *testing.T) {
+		ctrl := NewUPSConfigController(UPSConfigOptions{})
+		if ctrl.pluginCfgPath == "" || ctrl.confPath == "" || ctrl.rcScriptPath == "" || ctrl.rc6Path == "" || ctrl.execOutput == nil || ctrl.now == nil {
+			t.Fatalf("expected all zero-value options to be defaulted: %+v", ctrl)
+		}
+		called := 0
+		ctrl.SetOnUpdatedIfNil(func() { called = 1 })
+		ctrl.SetOnUpdatedIfNil(func() { called = 2 })
+		ctrl.onUpdated()
+		if called != 1 {
+			t.Errorf("SetOnUpdatedIfNil overwrote existing callback: called=%d, want 1", called)
+		}
+	})
+
+	t.Run("nil context is accepted by GetUPSConfig and UpdateUPSConfig", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		ctrl := env.controller(nil)
+
+		if _, err := ctrl.GetUPSConfig(nil); err != nil {
+			t.Fatalf("GetUPSConfig(nil) error = %v", err)
+		}
+		mins := 9
+		timeout := 45
+		kill := false
+		if _, err := ctrl.UpdateUPSConfig(nil, &dto.UPSConfigUpdateRequest{
+			Minutes: &mins,
+			Timeout: &timeout,
+			KillUPS: &kill,
+		}); err != nil {
+			t.Fatalf("UpdateUPSConfig(nil) error = %v", err)
+		}
+	})
+
+	t.Run("directory and oversized file errors in readRegularFileOptional and Get/Update", func(t *testing.T) {
+		dir := t.TempDir()
+		if _, _, _, err := readRegularFileOptional(dir, 1024); err == nil {
+			t.Errorf("expected error for directory")
+		}
+		bigPath := filepath.Join(dir, "big.conf")
+		if err := os.WriteFile(bigPath, []byte(strings.Repeat("a", 64)), 0o644); err != nil {
+			t.Fatalf("write big file: %v", err)
+		}
+		if _, _, _, err := readRegularFileOptional(bigPath, 16); err == nil {
+			t.Errorf("expected error for oversized file")
+		}
+
+		// Directory as pluginCfgPath causes GetUPSConfig and UpdateUPSConfig to fail cleanly.
+		env := newUPSTestEnv(t, true, false, true, true)
+		if err := os.MkdirAll(env.pluginCfgPath, 0o755); err != nil {
+			t.Fatalf("mkdir cfg dir: %v", err)
+		}
+		if _, err := env.controller(nil).GetUPSConfig(context.Background()); err == nil {
+			t.Errorf("expected GetUPSConfig error when pluginCfgPath is directory")
+		}
+		b := true
+		if _, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{Enabled: &b}); err == nil {
+			t.Errorf("expected UpdateUPSConfig error when pluginCfgPath is directory")
+		}
+
+		// Directory as rcScriptPath returns ErrUnavailable on Update and (false, nil) on queryDaemonRunning.
+		env2 := newUPSTestEnv(t, true, true, false, true)
+		if err := os.MkdirAll(env2.rcScriptPath, 0o755); err != nil {
+			t.Fatalf("mkdir rc dir: %v", err)
+		}
+		ctrl2 := env2.controller(nil)
+		if running, err := ctrl2.queryDaemonRunning(context.Background()); err != nil || running {
+			t.Errorf("queryDaemonRunning on dir = (%v, %v), want (false, nil)", running, err)
+		}
+		if _, err := ctrl2.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{Enabled: &b}); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("UpdateUPSConfig with dir rcScriptPath err = %v, want ErrUnavailable", err)
+		}
+
+		// Directory as confPath fails UpdateUPSConfig before touching daemon.
+		env3 := newUPSTestEnv(t, false, true, true, true)
+		if err := os.MkdirAll(env3.confPath, 0o755); err != nil {
+			t.Fatalf("mkdir conf dir: %v", err)
+		}
+		if _, err := env3.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{Enabled: &b}); err == nil {
+			t.Errorf("expected UpdateUPSConfig error when confPath is directory")
+		}
+	})
+
+	t.Run("step 1 and step 2 atomic write failures roll back and restart daemon", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("read-only directory permission check is bypassed when running as root")
+		}
+		// Step 1 failure: apcupsd.conf directory read-only.
+		env1 := newUPSTestEnv(t, true, true, true, true)
+		env1.runner.running = true
+		confDir := filepath.Dir(env1.confPath)
+		if err := os.Chmod(confDir, 0o555); err != nil {
+			t.Fatalf("chmod conf dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(confDir, 0o755) })
+		battery := 18
+		if _, err := env1.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery}); err == nil {
+			t.Errorf("expected step 1 write failure")
+		}
+		if !env1.runner.isRunning() {
+			t.Errorf("daemon must be restarted after step 1 failure")
+		}
+
+		// Step 2 failure: dynamix.apcupsd.cfg directory read-only.
+		env2 := newUPSTestEnv(t, true, true, true, true)
+		env2.runner.running = true
+		cfgDir := filepath.Dir(env2.pluginCfgPath)
+		if err := os.Chmod(cfgDir, 0o555); err != nil {
+			t.Fatalf("chmod cfg dir: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(cfgDir, 0o755) })
+		if _, err := env2.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery}); err == nil {
+			t.Errorf("expected step 2 write failure")
+		}
+		if !env2.runner.isRunning() {
+			t.Errorf("daemon must be restarted after step 2 failure")
+		}
+		gotConf, _ := os.ReadFile(env2.confPath)
+		if string(gotConf) != sampleApcupsdConf {
+			t.Errorf("apcupsd.conf not restored after step 2 failure")
+		}
+	})
+
+	t.Run("patchDynamixApcupsdCfg and parseDynamixCfg handle comments, duplicates, CRLF, and malformed lines", func(t *testing.T) {
+		raw := "# comment\r\n; semicolon\r\nMALFORMED_LINE\r\n=emptykey\r\nSERVICE='enable'\r\nSERVICE=\"disable\"\r\nEXTRA=\"keep\""
+		parsed := parseDynamixCfg([]byte(raw))
+		if parsed["EXTRA"] != "keep" || parsed["SERVICE"] != "disable" {
+			t.Errorf("parseDynamixCfg got %v", parsed)
+		}
+		patched := string(patchDynamixApcupsdCfg([]byte(raw), &dto.UPSConfig{
+			Enabled:      true,
+			UPSCable:     "usb",
+			UPSType:      "usb",
+			BatteryLevel: 10,
+			Minutes:      10,
+			Timeout:      0,
+		}))
+		if strings.Count(patched, "SERVICE=") != 1 {
+			t.Errorf("expected duplicate SERVICE deduplicated:\n%s", patched)
+		}
+		if !strings.Contains(patched, "\r\nKILLUPS=\"no\"\r\n") {
+			t.Errorf("expected CRLF appended keys:\n%q", patched)
+		}
+	})
+
+	t.Run("lockConfigPathsDeterministic ignores empty and duplicate paths", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "a.conf")
+		unlock := lockConfigPathsDeterministic("", p, p)
+		unlock()
+	})
+
+	t.Run("computeTargetUPSConfig validates corrupted pre-existing values", func(t *testing.T) {
+		b := true
+		neg := -1
+		cases := []struct {
+			name    string
+			current dto.UPSConfig
+		}{
+			{name: "invalid existing ups_cable", current: dto.UPSConfig{UPSCable: "bogus", UPSType: "usb"}},
+			{name: "invalid existing ups_type", current: dto.UPSConfig{UPSCable: "usb", UPSType: "bogus"}},
+			{name: "invalid existing custom cable", current: dto.UPSConfig{UPSCable: "custom", CustomUPSCable: "bad;cable", UPSType: "usb"}},
+			{name: "invalid existing device", current: dto.UPSConfig{UPSCable: "usb", UPSType: "net", Device: "bad;dev"}},
+			{name: "invalid existing battery_level", current: dto.UPSConfig{UPSCable: "usb", UPSType: "usb", BatteryLevel: 200}},
+			{name: "invalid existing minutes", current: dto.UPSConfig{UPSCable: "usb", UPSType: "usb", Minutes: -1}},
+			{name: "invalid existing timeout", current: dto.UPSConfig{UPSCable: "usb", UPSType: "usb", Timeout: -1}},
+			{name: "invalid existing override", current: dto.UPSConfig{UPSCable: "usb", UPSType: "usb", OverrideUPSCapacity: &neg}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := computeTargetUPSConfig(&tc.current, &dto.UPSConfigUpdateRequest{Enabled: &b}); !errors.Is(err, ErrInvalidRequest) {
+					t.Errorf("err = %v, want ErrInvalidRequest", err)
+				}
+			})
+		}
+	})
+
+	t.Run("rollback records stop error when post-start stop fails and daemon stays running", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+
+		var startCount int
+		origExec := env.runner.exec
+		ctrl := NewUPSConfigController(UPSConfigOptions{
+			PluginCfgPath: env.pluginCfgPath,
+			ConfPath:      env.confPath,
+			RcScriptPath:  env.rcScriptPath,
+			Rc6Path:       env.rc6Path,
+			ExecOutput: func(ctx context.Context, cmd string, args ...string) (string, error) {
+				if len(args) > 0 && args[0] == "start" {
+					startCount++
+					if startCount == 1 {
+						// Fail start (say output says Failed) while leaving running=true so rollback stop fails too.
+						env.runner.mu.Lock()
+						env.runner.running = true
+						env.runner.failStop = errors.New("cannot stop")
+						env.runner.mu.Unlock()
+						return "Starting apcupsd... Failed.\n", nil
+					}
+				}
+				return origExec(ctx, cmd, args...)
+			},
+			Now: func() time.Time { return env.now },
+		})
+
+		battery := 25
+		_, err := ctrl.UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err == nil || !strings.Contains(err.Error(), "stop apcupsd") {
+			t.Fatalf("err = %v, want rollback incomplete mentioning stop apcupsd", err)
+		}
+	})
 }

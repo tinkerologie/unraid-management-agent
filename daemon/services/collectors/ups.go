@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"strconv"
@@ -14,13 +15,19 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
+const upsCollectorCommandTimeout = 60 * time.Second
+
 // UPSCollector collects UPS (Uninterruptible Power Supply) status information.
 // It supports both apcupsd and NUT (Network UPS Tools) monitoring systems.
 type UPSCollector struct {
 	ctx *domain.Context
-	// execOutput runs apcaccess and upsc. Nil means lib.ExecCommandOutput;
-	// tests inject a fake.
+	// execOutput runs apcaccess and upsc without context (legacy test hook).
 	execOutput func(command string, args ...string) (string, error)
+	// execOutputCtx runs apcaccess and upsc with context. Takes precedence over
+	// execOutput when set; if both are nil, lib.ExecCommandOutputWithContext is used.
+	execOutputCtx func(ctx context.Context, command string, args ...string) (string, error)
+	// commandExists checks binary availability; nil defaults to lib.CommandExists.
+	commandExists func(command string) bool
 }
 
 // NewUPSCollector creates a new UPS status collector with the given context.
@@ -31,6 +38,18 @@ func NewUPSCollector(ctx *domain.Context) *UPSCollector {
 // Collect gathers UPS status information and publishes it to the event bus.
 // It attempts to collect data from apcupsd first, then falls back to NUT if apcupsd is not available.
 func (c *UPSCollector) Collect() {
+	c.CollectWithContext(context.Background())
+}
+
+// CollectWithContext gathers UPS status information using ctx for command
+// cancellation and publishes it to the event bus.
+func (c *UPSCollector) CollectWithContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	logger.Debug("Collecting ups data...")
 
@@ -38,22 +57,34 @@ func (c *UPSCollector) Collect() {
 	var upsData *dto.UPSStatus
 	var err error
 
-	if lib.CommandExists("apcaccess") {
-		upsData, err = c.collectAPC()
+	if c.hasCommand("apcaccess") {
+		upsData, err = c.collectAPC(ctx)
 		if err == nil {
-			domain.Publish(c.ctx.Hub, constants.TopicUPSStatusUpdate, upsData)
-			logger.Debug("Published %s event (APC)", constants.TopicUPSStatusUpdate.Name)
+			if c.ctx != nil && c.ctx.Hub != nil {
+				domain.Publish(c.ctx.Hub, constants.TopicUPSStatusUpdate, upsData)
+				logger.Debug("Published %s event (APC)", constants.TopicUPSStatusUpdate.Name)
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			logger.Debug("UPS collection canceled during apcaccess: %v", ctx.Err())
 			return
 		}
 		logger.Debug("apcaccess failed, falling back to NUT: %v", err)
 	}
 
 	// Fallback to upsc (NUT - Network UPS Tools)
-	if lib.CommandExists("upsc") {
-		upsData, err = c.collectNUT()
+	if c.hasCommand("upsc") {
+		upsData, err = c.collectNUT(ctx)
 		if err == nil {
-			domain.Publish(c.ctx.Hub, constants.TopicUPSStatusUpdate, upsData)
-			logger.Debug("Published %s event (NUT)", constants.TopicUPSStatusUpdate.Name)
+			if c.ctx != nil && c.ctx.Hub != nil {
+				domain.Publish(c.ctx.Hub, constants.TopicUPSStatusUpdate, upsData)
+				logger.Debug("Published %s event (NUT)", constants.TopicUPSStatusUpdate.Name)
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			logger.Debug("UPS collection canceled during upsc: %v", ctx.Err())
 			return
 		}
 		logger.Debug("Failed to collect NUT UPS data: %v", err)
@@ -63,16 +94,37 @@ func (c *UPSCollector) Collect() {
 	logger.Debug("No UPS detected or configured")
 }
 
-// run executes a command through execOutput, defaulting to lib.ExecCommandOutput.
-func (c *UPSCollector) run(command string, args ...string) (string, error) {
+func (c *UPSCollector) hasCommand(command string) bool {
+	if c.commandExists != nil {
+		return c.commandExists(command)
+	}
+	return lib.CommandExists(command)
+}
+
+// run executes a command honoring ctx cancellation with a bounded
+// per-command timeout.
+func (c *UPSCollector) run(ctx context.Context, command string, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if c.execOutputCtx != nil {
+		cmdCtx, cancel := context.WithTimeout(ctx, upsCollectorCommandTimeout)
+		defer cancel()
+		return c.execOutputCtx(cmdCtx, command, args...)
+	}
 	if c.execOutput != nil {
 		return c.execOutput(command, args...)
 	}
-	return lib.ExecCommandOutput(command, args...)
+	cmdCtx, cancel := context.WithTimeout(ctx, upsCollectorCommandTimeout)
+	defer cancel()
+	return lib.ExecCommandOutputWithContext(cmdCtx, command, args...)
 }
 
-func (c *UPSCollector) collectAPC() (*dto.UPSStatus, error) {
-	output, err := c.run("apcaccess")
+func (c *UPSCollector) collectAPC(ctx context.Context) (*dto.UPSStatus, error) {
+	output, err := c.run(ctx, "apcaccess")
 	if err != nil {
 		return nil, err
 	}
@@ -160,11 +212,14 @@ func parseAPCOutput(output string) (*dto.UPSStatus, error) {
 	return status, nil
 }
 
-func (c *UPSCollector) collectNUT() (*dto.UPSStatus, error) {
+func (c *UPSCollector) collectNUT(ctx context.Context) (*dto.UPSStatus, error) {
 	// First, get list of UPS devices (try localhost first, then without host)
-	output, err := c.run("upsc", "-l", "localhost")
+	output, err := c.run(ctx, "upsc", "-l", "localhost")
 	if err != nil {
-		output, err = c.run("upsc", "-l")
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		output, err = c.run(ctx, "upsc", "-l")
 		if err != nil {
 			return nil, err
 		}
@@ -179,7 +234,7 @@ func (c *UPSCollector) collectNUT() (*dto.UPSStatus, error) {
 	device := devices[0] + "@localhost"
 
 	// Get device status
-	output, err = c.run("upsc", device)
+	output, err = c.run(ctx, "upsc", device)
 	if err != nil {
 		return nil, err
 	}

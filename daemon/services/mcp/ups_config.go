@@ -73,16 +73,21 @@ func updateUPSConfigInputSchema() *jsonschema.Schema {
 		panic(fmt.Sprintf("build update_ups_config input schema: %v", err))
 	}
 	// Ensure all partial update fields remain optional (including omitzero NullableInt).
-	if len(schema.Required) > 0 {
-		filtered := schema.Required[:0]
-		for _, req := range schema.Required {
-			if req != "override_ups_capacity" {
-				filtered = append(filtered, req)
-			}
-		}
-		schema.Required = filtered
-	}
+	schema.Required = stripRequiredField(schema.Required, "override_ups_capacity")
 	return schema
+}
+
+func stripRequiredField(required []string, target string) []string {
+	if len(required) == 0 {
+		return required
+	}
+	filtered := required[:0]
+	for _, req := range required {
+		if req != target {
+			filtered = append(filtered, req)
+		}
+	}
+	return filtered
 }
 
 func upsConfigErrorResult(prefix string, err error) (*mcp.CallToolResult, any, error) {

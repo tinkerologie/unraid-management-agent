@@ -747,7 +747,7 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 
 	// UPS collector
 	cm.Register("ups", func(ctx *domain.Context) Collector {
-		return collectOnce(collectors.NewUPSCollector(ctx).Collect)
+		return collectFunc(collectors.NewUPSCollector(ctx).CollectWithContext)
 	}, intervals.UPS, false)
 
 	// NUT collector

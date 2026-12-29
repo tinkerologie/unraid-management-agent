@@ -1,10 +1,17 @@
 package collectors
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
 func TestNewUPSCollector(t *testing.T) {
@@ -213,4 +220,190 @@ func TestUPSLoadParsing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUPSCollector_CollectWithContext(t *testing.T) {
+	t.Run("publishes APC status and Collect delegates to CollectWithContext", func(t *testing.T) {
+		hub := domain.NewEventBus(4)
+		ch := hub.Sub(constants.TopicUPSStatusUpdate.Name)
+		defer hub.Unsub(ch)
+
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: hub},
+			commandExists: func(cmd string) bool { return cmd == "apcaccess" },
+			execOutputCtx: func(ctx context.Context, cmd string, _ ...string) (string, error) {
+				if _, ok := ctx.Deadline(); !ok {
+					t.Errorf("expected per-command deadline in ctx")
+				}
+				if cmd != "apcaccess" {
+					t.Errorf("unexpected cmd %q", cmd)
+				}
+				return "STATUS : ONLINE\nBCHARGE : 99.0 Percent\n", nil
+			},
+		}
+		c.Collect()
+
+		select {
+		case msg := <-ch:
+			status, ok := msg.(*dto.UPSStatus)
+			if !ok || status.Status != "ONLINE" {
+				t.Fatalf("unexpected published message: %#v", msg)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for APC UPS event")
+		}
+	})
+
+	t.Run("falls back to NUT when apcaccess fails", func(t *testing.T) {
+		hub := domain.NewEventBus(4)
+		ch := hub.Sub(constants.TopicUPSStatusUpdate.Name)
+		defer hub.Unsub(ch)
+
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: hub},
+			commandExists: func(cmd string) bool { return cmd == "apcaccess" || cmd == "upsc" },
+			execOutputCtx: func(_ context.Context, cmd string, args ...string) (string, error) {
+				if cmd == "apcaccess" {
+					return "", errors.New("connection refused")
+				}
+				if cmd == "upsc" && len(args) == 2 && args[0] == "-l" {
+					return "ups0\n", nil
+				}
+				if cmd == "upsc" && len(args) == 1 && args[0] == "ups0@localhost" {
+					return "ups.status: OL\nbattery.charge: 100\n", nil
+				}
+				return "", errors.New("unexpected command")
+			},
+		}
+		c.CollectWithContext(context.Background())
+
+		select {
+		case msg := <-ch:
+			status, ok := msg.(*dto.UPSStatus)
+			if !ok || status.Status != "OL" || status.DeviceName != "ups0" {
+				t.Fatalf("unexpected NUT published message: %#v", msg)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for NUT UPS event")
+		}
+	})
+
+	t.Run("no UPS tools available or all fail publishes nothing", func(t *testing.T) {
+		hub := domain.NewEventBus(4)
+		ch := hub.Sub(constants.TopicUPSStatusUpdate.Name)
+		defer hub.Unsub(ch)
+
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: hub},
+			commandExists: func(string) bool { return true },
+			execOutputCtx: func(_ context.Context, _ string, _ ...string) (string, error) {
+				return "", errors.New("unavailable")
+			},
+		}
+		c.CollectWithContext(nil)
+
+		select {
+		case msg := <-ch:
+			t.Fatalf("expected no event, got %#v", msg)
+		default:
+		}
+	})
+
+	t.Run("pre-canceled context aborts immediately without running commands", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		called := false
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: domain.NewEventBus(4)},
+			commandExists: func(string) bool { return true },
+			execOutputCtx: func(_ context.Context, _ string, _ ...string) (string, error) {
+				called = true
+				return "", nil
+			},
+		}
+		c.CollectWithContext(ctx)
+		if called {
+			t.Fatal("expected pre-canceled CollectWithContext not to execute commands")
+		}
+	})
+
+	t.Run("cancellation during apcaccess skips NUT fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var cmds []string
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: domain.NewEventBus(4)},
+			commandExists: func(string) bool { return true },
+			execOutputCtx: func(_ context.Context, cmd string, _ ...string) (string, error) {
+				cmds = append(cmds, cmd)
+				cancel()
+				return "", context.Canceled
+			},
+		}
+		c.CollectWithContext(ctx)
+		if len(cmds) != 1 || cmds[0] != "apcaccess" {
+			t.Fatalf("cmds = %v, want [apcaccess] without NUT fallback", cmds)
+		}
+	})
+
+	t.Run("cancellation during upsc -l localhost skips fallback upsc -l", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls int
+		c := &UPSCollector{
+			ctx:           &domain.Context{Hub: domain.NewEventBus(4)},
+			commandExists: func(cmd string) bool { return cmd == "upsc" },
+			execOutputCtx: func(_ context.Context, _ string, _ ...string) (string, error) {
+				calls++
+				cancel()
+				return "", context.Canceled
+			},
+		}
+		c.CollectWithContext(ctx)
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1 (must not retry upsc -l after cancellation)", calls)
+		}
+	})
+
+	t.Run("canceling context terminates real in-flight apcaccess subprocess promptly", func(t *testing.T) {
+		binDir := t.TempDir()
+		markerPath := filepath.Join(binDir, "started")
+		scriptPath := filepath.Join(binDir, "apcaccess")
+		script := "#!/bin/sh\necho started > \"" + markerPath + "\"\nexec sleep 30\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake apcaccess: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		done := make(chan struct{})
+		c := NewUPSCollector(&domain.Context{Hub: domain.NewEventBus(4)})
+		go func() {
+			defer close(done)
+			c.CollectWithContext(ctx)
+		}()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(markerPath); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			t.Fatalf("fake apcaccess never started: %v", err)
+		}
+
+		startCancel := time.Now()
+		cancel()
+		select {
+		case <-done:
+			if elapsed := time.Since(startCancel); elapsed > 3*time.Second {
+				t.Errorf("CollectWithContext took %v after cancel, want prompt exit", elapsed)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("CollectWithContext did not exit promptly after context cancellation")
+		}
+	})
 }

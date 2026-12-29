@@ -664,4 +664,102 @@ func TestMCPUPSConfig_ControllerSharingAndRaceSafe(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("api-backed mcp server re-fetches shared controller after SetUPSConfigController(nil)", func(t *testing.T) {
+		ctx := &domain.Context{
+			Hub:    domain.NewEventBus(8),
+			Config: domain.Config{Version: "test", Port: 8043},
+		}
+		apiSrv := api.NewServer(ctx)
+		t.Cleanup(apiSrv.Stop)
+
+		mcpSrv := NewServer(ctx, apiSrv)
+		mcpSrv.SetUPSConfigController(nil)
+		if got := mcpSrv.GetUPSConfigController(); got != apiSrv.GetUPSConfigController() {
+			t.Fatalf("lazy api-backed controller %p != api controller %p", got, apiSrv.GetUPSConfigController())
+		}
+	})
+}
+
+func TestMCPUPSConfig_CredentialMaskingAndSchemaHelper(t *testing.T) {
+	t.Run("masks pcnet and snmp credentials in get and update and supports round-trip", func(t *testing.T) {
+		_, cs, _, fixture := setupMCPUPSConfigEnv(t, true, false, false, nil)
+
+		res, text := callToolJSON(t, cs, "update_ups_config", map[string]any{
+			"ups_type": "pcnet",
+			"device":   "192.168.1.10:apc:secretpass",
+			"confirm":  true,
+		})
+		if res.IsError {
+			t.Fatalf("update_ups_config pcnet failed: %s", text)
+		}
+		if strings.Contains(text, "secretpass") {
+			t.Fatalf("update_ups_config leaked pcnet passphrase: %s", text)
+		}
+		var got dto.UPSConfig
+		if err := json.Unmarshal([]byte(text), &got); err != nil {
+			t.Fatalf("decode update: %v", err)
+		}
+		if got.Device != "192.168.1.10:apc:[REDACTED]" {
+			t.Fatalf("device = %q, want 192.168.1.10:apc:[REDACTED]", got.Device)
+		}
+
+		// GET returns masked credential too.
+		getRes, getText := callToolJSON(t, cs, "get_ups_config", nil)
+		if getRes.IsError || strings.Contains(getText, "secretpass") {
+			t.Fatalf("get_ups_config error or leaked secret: %s", getText)
+		}
+
+		// Round-trip echoing masked device preserves real secret on disk.
+		rtRes, rtText := callToolJSON(t, cs, "update_ups_config", map[string]any{
+			"device":        "192.168.1.10:apc:[REDACTED]",
+			"battery_level": 18,
+			"confirm":       true,
+		})
+		if rtRes.IsError {
+			t.Fatalf("round-trip update failed: %s", rtText)
+		}
+		confRaw, err := os.ReadFile(fixture.confPath)
+		if err != nil {
+			t.Fatalf("read conf: %v", err)
+		}
+		if !strings.Contains(string(confRaw), "DEVICE 192.168.1.10:apc:secretpass") {
+			t.Fatalf("apcupsd.conf lost real pcnet secret:\n%s", string(confRaw))
+		}
+
+		// Bogus [REDACTED] fails with IsError.
+		badRes, _ := callToolJSON(t, cs, "update_ups_config", map[string]any{
+			"device":  "10.0.0.1:apc:[REDACTED]",
+			"confirm": true,
+		})
+		if !badRes.IsError {
+			t.Fatalf("expected IsError for mismatched [REDACTED] placeholder")
+		}
+
+		// SNMP IPv6 credential masking.
+		snmpRes, snmpText := callToolJSON(t, cs, "update_ups_config", map[string]any{
+			"ups_type": "snmp",
+			"device":   "[2001:db8::5]:161:APC:mycommunity",
+			"confirm":  true,
+		})
+		if snmpRes.IsError || strings.Contains(snmpText, "mycommunity") {
+			t.Fatalf("snmp update failed or leaked secret: %s", snmpText)
+		}
+		if err := json.Unmarshal([]byte(snmpText), &got); err != nil {
+			t.Fatalf("decode snmp update: %v", err)
+		}
+		if got.Device != "[2001:db8::5]:161:APC:[REDACTED]" {
+			t.Fatalf("snmp device = %q, want [2001:db8::5]:161:APC:[REDACTED]", got.Device)
+		}
+	})
+
+	t.Run("stripRequiredField removes target while preserving other fields", func(t *testing.T) {
+		if got := stripRequiredField(nil, "override_ups_capacity"); len(got) != 0 {
+			t.Errorf("got %v, want empty", got)
+		}
+		got := stripRequiredField([]string{"enabled", "override_ups_capacity", "confirm"}, "override_ups_capacity")
+		if !slices.Equal(got, []string{"enabled", "confirm"}) {
+			t.Errorf("got %v, want [enabled confirm]", got)
+		}
+	})
 }

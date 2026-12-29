@@ -89,3 +89,80 @@ func TestUPSConfigUpdateRequest_NullableIntTriState(t *testing.T) {
 		})
 	}
 }
+
+func TestNullableInt_MarshalJSON(t *testing.T) {
+	t.Run("unset marshals to null", func(t *testing.T) {
+		data, err := json.Marshal(NullableInt{})
+		if err != nil {
+			t.Fatalf("Marshal error: %v", err)
+		}
+		if string(data) != "null" {
+			t.Errorf("got %s, want null", string(data))
+		}
+	})
+
+	t.Run("explicit null marshals to null", func(t *testing.T) {
+		data, err := json.Marshal(NullableInt{Set: true, Value: nil})
+		if err != nil {
+			t.Fatalf("Marshal error: %v", err)
+		}
+		if string(data) != "null" {
+			t.Errorf("got %s, want null", string(data))
+		}
+	})
+
+	t.Run("explicit integer marshals to number", func(t *testing.T) {
+		v := 1200
+		data, err := json.Marshal(NullableInt{Set: true, Value: &v})
+		if err != nil {
+			t.Fatalf("Marshal error: %v", err)
+		}
+		if string(data) != "1200" {
+			t.Errorf("got %s, want 1200", string(data))
+		}
+	})
+
+	t.Run("omitzero omits unset NullableInt inside UPSConfigUpdateRequest", func(t *testing.T) {
+		battery := 15
+		data, err := json.Marshal(UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err != nil {
+			t.Fatalf("Marshal error: %v", err)
+		}
+		if string(data) != `{"battery_level":15}` {
+			t.Errorf("got %s, want {\"battery_level\":15}", string(data))
+		}
+	})
+}
+
+func TestUPSConfigUpdateRequest_HasUpdates(t *testing.T) {
+	var nilReq *UPSConfigUpdateRequest
+	if nilReq.HasUpdates() {
+		t.Errorf("nil request HasUpdates() = true, want false")
+	}
+
+	b := true
+	s := "usb"
+	n := 10
+	cases := []struct {
+		name string
+		req  UPSConfigUpdateRequest
+	}{
+		{name: "enabled", req: UPSConfigUpdateRequest{Enabled: &b}},
+		{name: "ups_cable", req: UPSConfigUpdateRequest{UPSCable: &s}},
+		{name: "custom_ups_cable", req: UPSConfigUpdateRequest{CustomUPSCable: &s}},
+		{name: "ups_type", req: UPSConfigUpdateRequest{UPSType: &s}},
+		{name: "device", req: UPSConfigUpdateRequest{Device: &s}},
+		{name: "override_ups_capacity", req: UPSConfigUpdateRequest{OverrideUPSCapacity: NullableInt{Set: true}}},
+		{name: "battery_level", req: UPSConfigUpdateRequest{BatteryLevel: &n}},
+		{name: "minutes", req: UPSConfigUpdateRequest{Minutes: &n}},
+		{name: "timeout", req: UPSConfigUpdateRequest{Timeout: &n}},
+		{name: "kill_ups", req: UPSConfigUpdateRequest{KillUPS: &b}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !tc.req.HasUpdates() {
+				t.Errorf("HasUpdates() = false for %s, want true", tc.name)
+			}
+		})
+	}
+}

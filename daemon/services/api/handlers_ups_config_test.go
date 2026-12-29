@@ -530,3 +530,216 @@ func TestUPSRefresh_StopRaceAndPanicRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestUPSConfigHTTP_CredentialMaskingAndRoundTrip(t *testing.T) {
+	ctx := &domain.Context{
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+		Hub:    domain.NewEventBus(16),
+	}
+	server, _, dir := setupUPSAPITestServer(t, ctx, true, true, true, true)
+	server.upsRefreshFn = func(context.Context) {}
+
+	confPath := filepath.Join(dir, "etc", "apcupsd", "apcupsd.conf")
+
+	// 1. Set pcnet credential -> response masks passphrase while disk stores raw secret.
+	putReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ups", strings.NewReader(`{"ups_type":"pcnet","device":"192.168.1.10:apc:supersecret:3052"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putRR := httptest.NewRecorder()
+	server.router.ServeHTTP(putRR, putReq)
+	if putRR.Code != http.StatusOK {
+		t.Fatalf("PUT pcnet status = %d, want 200; body=%s", putRR.Code, putRR.Body.String())
+	}
+	if strings.Contains(putRR.Body.String(), "supersecret") {
+		t.Fatalf("PUT response leaked pcnet passphrase: %s", putRR.Body.String())
+	}
+	var got dto.UPSConfig
+	if err := json.Unmarshal(putRR.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode PUT: %v", err)
+	}
+	if got.Device != "192.168.1.10:apc:[REDACTED]:3052" {
+		t.Fatalf("PUT masked device = %q, want 192.168.1.10:apc:[REDACTED]:3052", got.Device)
+	}
+
+	// 2. GET also returns masked device.
+	getRR := httptest.NewRecorder()
+	server.router.ServeHTTP(getRR, httptest.NewRequest(http.MethodGet, "/api/v1/settings/ups", nil))
+	if getRR.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", getRR.Code)
+	}
+	if strings.Contains(getRR.Body.String(), "supersecret") {
+		t.Fatalf("GET response leaked pcnet passphrase: %s", getRR.Body.String())
+	}
+
+	// 3. GET-modify-PUT round-trip echoing masked value preserves real secret on disk.
+	roundTripReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ups", strings.NewReader(`{"ups_type":"pcnet","device":"192.168.1.10:apc:[REDACTED]:3052","battery_level":18}`))
+	roundTripReq.Header.Set("Content-Type", "application/json")
+	roundTripRR := httptest.NewRecorder()
+	server.router.ServeHTTP(roundTripRR, roundTripReq)
+	if roundTripRR.Code != http.StatusOK {
+		t.Fatalf("round-trip PUT status = %d, want 200; body=%s", roundTripRR.Code, roundTripRR.Body.String())
+	}
+	confBytes, err := os.ReadFile(confPath)
+	if err != nil {
+		t.Fatalf("read conf: %v", err)
+	}
+	if !strings.Contains(string(confBytes), "DEVICE 192.168.1.10:apc:supersecret:3052") {
+		t.Fatalf("apcupsd.conf lost unmasked pcnet secret:\n%s", string(confBytes))
+	}
+
+	// 4. Bogus [REDACTED] value that does not match current masked device returns 400.
+	bogusReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ups", strings.NewReader(`{"device":"192.168.1.99:apc:[REDACTED]:3052"}`))
+	bogusReq.Header.Set("Content-Type", "application/json")
+	bogusRR := httptest.NewRecorder()
+	server.router.ServeHTTP(bogusRR, bogusReq)
+	if bogusRR.Code != http.StatusBadRequest {
+		t.Fatalf("bogus [REDACTED] PUT status = %d, want 400; body=%s", bogusRR.Code, bogusRR.Body.String())
+	}
+
+	// 5. SNMP community masking.
+	snmpReq := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ups", strings.NewReader(`{"ups_type":"snmp","device":"192.168.1.20:161:APC:mycommunity"}`))
+	snmpReq.Header.Set("Content-Type", "application/json")
+	snmpRR := httptest.NewRecorder()
+	server.router.ServeHTTP(snmpRR, snmpReq)
+	if snmpRR.Code != http.StatusOK {
+		t.Fatalf("PUT snmp status = %d, want 200; body=%s", snmpRR.Code, snmpRR.Body.String())
+	}
+	if strings.Contains(snmpRR.Body.String(), "mycommunity") {
+		t.Fatalf("PUT response leaked snmp community: %s", snmpRR.Body.String())
+	}
+	var snmpGot dto.UPSConfig
+	if err := json.Unmarshal(snmpRR.Body.Bytes(), &snmpGot); err != nil {
+		t.Fatalf("decode snmp PUT: %v", err)
+	}
+	if snmpGot.Device != "192.168.1.20:161:APC:[REDACTED]" {
+		t.Fatalf("snmp masked device = %q, want 192.168.1.20:161:APC:[REDACTED]", snmpGot.Device)
+	}
+}
+
+func TestUPSRefresh_NilGuardsLazyControllerCoalescingAndRealCollectorStop(t *testing.T) {
+	t.Run("nil server and zero server TriggerUPSRefresh are safe no-ops", func(t *testing.T) {
+		var nilServer *Server
+		nilServer.TriggerUPSRefresh()
+
+		zeroServer := &Server{}
+		zeroServer.TriggerUPSRefresh()
+	})
+
+	t.Run("SetUPSConfigController(nil) triggers lazy single-instance initialization", func(t *testing.T) {
+		ctx := &domain.Context{Hub: domain.NewEventBus(8)}
+		server := NewServer(ctx)
+		t.Cleanup(server.Stop)
+
+		server.SetUPSConfigController(nil)
+
+		const workers = 8
+		got := make([]*controllers.UPSConfigController, workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				got[idx] = server.GetUPSConfigController()
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if got[0] == nil {
+			t.Fatal("expected lazily initialized UPSConfigController")
+		}
+		for i := 1; i < workers; i++ {
+			if got[i] != got[0] {
+				t.Fatalf("worker %d got %p, want %p", i, got[i], got[0])
+			}
+		}
+	})
+
+	t.Run("concurrent triggers while running coalesce into one trailing pass", func(t *testing.T) {
+		ctx := &domain.Context{Hub: domain.NewEventBus(8)}
+		server := NewServer(ctx)
+		t.Cleanup(server.Stop)
+
+		firstStarted := make(chan struct{}, 1)
+		releaseFirst := make(chan struct{})
+		secondDone := make(chan struct{}, 1)
+		var runs atomic.Int32
+
+		server.upsRefreshFn = func(_ context.Context) {
+			n := runs.Add(1)
+			if n == 1 {
+				firstStarted <- struct{}{}
+				<-releaseFirst
+				return
+			}
+			if n == 2 {
+				secondDone <- struct{}{}
+			}
+		}
+
+		server.TriggerUPSRefresh()
+		select {
+		case <-firstStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("first refresh did not start")
+		}
+
+		// Queue multiple triggers while the first run is blocked; they must coalesce into 1 trailing run.
+		server.TriggerUPSRefresh()
+		server.TriggerUPSRefresh()
+		server.TriggerUPSRefresh()
+		close(releaseFirst)
+
+		select {
+		case <-secondDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("coalesced trailing refresh did not run")
+		}
+		// Wait for goroutine to exit cleanly.
+		server.upsRefreshWG.Wait()
+		if got := runs.Load(); got != 2 {
+			t.Errorf("runs = %d, want 2 (1 initial + 1 coalesced trailing)", got)
+		}
+	})
+
+	t.Run("Server.Stop cancels real in-flight UPSCollector subprocess promptly", func(t *testing.T) {
+		binDir := t.TempDir()
+		markerPath := filepath.Join(binDir, "started")
+		scriptPath := filepath.Join(binDir, "apcaccess")
+		script := "#!/bin/sh\necho started > \"" + markerPath + "\"\nexec sleep 30\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake apcaccess: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		ctx := &domain.Context{Hub: domain.NewEventBus(8)}
+		server := NewServer(ctx)
+		// Leave server.upsRefreshFn nil to exercise the real UPSCollector.CollectWithContext(s.cancelCtx) path.
+		server.TriggerUPSRefresh()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(markerPath); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if _, err := os.Stat(markerPath); err != nil {
+			server.Stop()
+			t.Fatalf("real UPSCollector did not launch fake apcaccess: %v", err)
+		}
+
+		stopDone := make(chan struct{})
+		go func() {
+			defer close(stopDone)
+			server.Stop()
+		}()
+
+		select {
+		case <-stopDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("Server.Stop() blocked on real UPSCollector subprocess instead of canceling it")
+		}
+	})
+}

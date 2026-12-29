@@ -743,15 +743,6 @@ func (s *Server) TriggerUPSRefresh() {
 
 	go func() {
 		defer s.upsRefreshWG.Done()
-		defer func() {
-			if r := recover(); r != nil {
-				logger.LogPanicWithStack("UPS background refresh goroutine", r)
-				s.upsRefreshMu.Lock()
-				s.upsRefreshPending = false
-				s.upsRefreshRunning = false
-				s.upsRefreshMu.Unlock()
-			}
-		}()
 		for {
 			if s.cancelCtx.Err() == nil {
 				func() {
@@ -763,7 +754,7 @@ func (s *Server) TriggerUPSRefresh() {
 					if refreshFn != nil {
 						refreshFn(s.cancelCtx)
 					} else {
-						collectors.NewUPSCollector(s.ctx).Collect()
+						collectors.NewUPSCollector(s.ctx).CollectWithContext(s.cancelCtx)
 					}
 				}()
 			}

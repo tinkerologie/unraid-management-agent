@@ -6091,7 +6091,8 @@ definitions:
         type: string
       device:
         description: UPS device path or network target (DEVICE); empty when ups_type
-          is "usb"
+          is "usb"; pcnet passphrases and snmp community/v3 credentials are masked
+          as [REDACTED]
         example: ""
         type: string
       enabled:

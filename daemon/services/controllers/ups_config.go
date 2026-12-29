@@ -3,9 +3,11 @@ package controllers
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -40,7 +42,9 @@ const (
 	defaultRc6FileMode     os.FileMode = 0o755
 	rc6PoweroffCmd                     = "/sbin/poweroff"
 	rc6KillpowerCmd                    = "/etc/apcupsd/apccontrol killpower; /sbin/poweroff"
-	rc6ApccontrolSubstring             = "apccontrol"
+	rc6ApccontrolName                  = "apccontrol"
+	rc6KillpowerArg                    = "killpower"
+	upsDeviceRedacted                  = "[REDACTED]"
 )
 
 var validUPSCables = map[string]bool{
@@ -142,6 +146,9 @@ func (c *UPSConfigController) GetUPSConfig(ctx context.Context) (*dto.UPSConfig,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	confBytes, confExists, _, err := readRegularFileOptional(c.confPath, maxUPSConfigFileSize)
 	if err != nil {
@@ -158,7 +165,12 @@ func (c *UPSConfigController) GetUPSConfig(ctx context.Context) (*dto.UPSConfig,
 	}
 
 	cfg := mergeUPSConfig(confBytes, confExists, cfgBytes, cfgExists)
-	cfg.Running = c.isRunning(ctx)
+	running, err := c.queryDaemonRunning(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check apcupsd status: %w", err)
+	}
+	cfg.Running = running
+	cfg.Device = maskUPSDevice(cfg.UPSType, cfg.Device)
 	cfg.Timestamp = c.now().UTC()
 	return cfg, nil
 }
@@ -179,6 +191,9 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := validateUPSConfigRequest(req); err != nil {
 		return nil, err
 	}
@@ -191,6 +206,10 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 			onUpdated = c.onUpdated
 			c.mu.Unlock()
 		}()
+
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 
 		unlockPaths := lockConfigPathsDeterministic(c.confPath, c.pluginCfgPath, c.rc6Path)
 		defer unlockPaths()
@@ -242,10 +261,21 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 			return nil, err
 		}
 
-		wasRunning := c.isRunning(ctx)
+		wasRunning, err := c.queryDaemonRunning(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check apcupsd status before applying configuration: %w", err)
+		}
 		if wasRunning {
-			if err := c.stopDaemon(ctx); err != nil {
-				return nil, fmt.Errorf("failed to stop apcupsd before applying configuration: %w", err)
+			if stopErr := c.stopDaemon(ctx); stopErr != nil {
+				rbCtx := context.WithoutCancel(ctx)
+				stillRunning, statusErr := c.queryDaemonRunning(rbCtx)
+				if statusErr == nil && stillRunning {
+					return nil, fmt.Errorf("failed to stop apcupsd before applying configuration: %w (daemon still running)", stopErr)
+				}
+				if restartErr := c.startAndVerifyDaemon(rbCtx); restartErr != nil {
+					return nil, fmt.Errorf("failed to stop apcupsd before applying configuration: %w (recovery restart failed: %v)", stopErr, restartErr)
+				}
+				return nil, fmt.Errorf("failed to stop apcupsd before applying configuration: %w (previously running daemon restarted)", stopErr)
 			}
 		}
 
@@ -255,15 +285,18 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 		)
 
 		rollback := func(cause error) error {
-			// Pass a non-canceled context directly; stopDaemon, isRunning, and
+			// Pass a non-canceled context directly; stopDaemon, queryDaemonRunning, and
 			// startAndVerifyDaemon each enforce their own per-command timeout.
 			rbCtx := context.WithoutCancel(ctx)
 
 			var rollbackErrs []string
 
 			if startAttempted {
-				if stopErr := c.stopDaemon(rbCtx); stopErr != nil && c.isRunning(rbCtx) {
-					rollbackErrs = append(rollbackErrs, fmt.Sprintf("stop apcupsd: %v", stopErr))
+				if stopErr := c.stopDaemon(rbCtx); stopErr != nil {
+					running, statusErr := c.queryDaemonRunning(rbCtx)
+					if statusErr != nil || running {
+						rollbackErrs = append(rollbackErrs, fmt.Sprintf("stop apcupsd: %v", stopErr))
+					}
 				}
 			}
 
@@ -348,6 +381,7 @@ func (c *UPSConfigController) UpdateUPSConfig(ctx context.Context, req *dto.UPSC
 
 		refreshed := mergeUPSConfig(patchedConf, true, patchedCfg, true)
 		refreshed.Running = target.Enabled
+		refreshed.Device = maskUPSDevice(refreshed.UPSType, refreshed.Device)
 		refreshed.Timestamp = c.now().UTC()
 		return refreshed, nil
 	}()
@@ -470,6 +504,20 @@ func computeTargetUPSConfig(current *dto.UPSConfig, req *dto.UPSConfigUpdateRequ
 		target.Device = ""
 	}
 
+	// Preserve existing unmasked device credentials on GET-modify-PUT round-trips
+	// when the caller echoes back the exact masked value; reject any other use of
+	// the [REDACTED] placeholder so it is never written to apcupsd.conf.
+	if req.Device != nil && target.UPSType != "usb" && strings.Contains(*req.Device, upsDeviceRedacted) {
+		if current.UPSType == target.UPSType &&
+			current.Device != "" &&
+			!strings.Contains(current.Device, upsDeviceRedacted) &&
+			*req.Device == maskUPSDevice(target.UPSType, current.Device) {
+			target.Device = current.Device
+		} else {
+			return nil, fmt.Errorf("%w: device must not contain %s placeholder", ErrInvalidRequest, upsDeviceRedacted)
+		}
+	}
+
 	// Cross-field validation on merged state.
 	if !validUPSCables[target.UPSCable] {
 		return nil, fmt.Errorf("%w: invalid effective ups_cable %q", ErrInvalidRequest, target.UPSCable)
@@ -542,23 +590,105 @@ func lockConfigPathsDeterministic(paths ...string) func() {
 	}
 }
 
-func (c *UPSConfigController) isRunning(ctx context.Context) bool {
-	info, err := os.Stat(c.rcScriptPath)
-	if err != nil || info.IsDir() {
+func maskUPSDevice(upsType, device string) string {
+	if device == "" {
+		return ""
+	}
+	switch upsType {
+	case "pcnet":
+		// apcupsd pcnet format: ipaddr:username:passphrase[:port] (with optional [ipv6])
+		fields := splitUPSDeviceFields(device)
+		if len(fields) < 3 {
+			return device
+		}
+		if len(fields) == 4 && isValidPortSegment(fields[3]) {
+			return strings.Join([]string{fields[0], fields[1], upsDeviceRedacted, fields[3]}, ":")
+		}
+		return strings.Join([]string{fields[0], fields[1], upsDeviceRedacted}, ":")
+	case "snmp":
+		// apcupsd snmp format: hostname:port:vendor:community[...] (with optional [ipv6])
+		fields := splitUPSDeviceFields(device)
+		if len(fields) < 4 {
+			return device
+		}
+		return strings.Join([]string{fields[0], fields[1], fields[2], upsDeviceRedacted}, ":")
+	default:
+		return device
+	}
+}
+
+func splitUPSDeviceFields(device string) []string {
+	if strings.HasPrefix(device, "[") {
+		if closeIdx := strings.IndexByte(device, ']'); closeIdx > 0 {
+			host := device[:closeIdx+1]
+			rest := device[closeIdx+1:]
+			if rest == "" {
+				return []string{host}
+			}
+			if strings.HasPrefix(rest, ":") {
+				return append([]string{host}, strings.Split(rest[1:], ":")...)
+			}
+		}
+	}
+	return strings.Split(device, ":")
+}
+
+func isValidPortSegment(seg string) bool {
+	if seg == "" {
 		return false
+	}
+	port, err := strconv.Atoi(seg)
+	return err == nil && port >= 1 && port <= 65535
+}
+
+func (c *UPSConfigController) queryDaemonRunning(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	info, err := os.Stat(c.rcScriptPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("unable to stat %s: %w", c.rcScriptPath, err)
+	}
+	if info.IsDir() {
+		return false, nil
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, apcupsdCommandTimeout)
 	defer cancel()
 
 	out, err := c.execOutput(cmdCtx, c.rcScriptPath, "status")
 	if err != nil {
-		return false
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
+		if cmdErr := cmdCtx.Err(); cmdErr != nil {
+			return false, cmdErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+			return false, err
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code := exitErr.ExitCode()
+			if code == 1 || code == 3 {
+				return false, nil
+			}
+			return false, fmt.Errorf("rc.apcupsd status exited with code %d: %w", code, err)
+		}
+		lower := strings.ToLower(out)
+		if strings.Contains(lower, "not running") || strings.Contains(lower, "stopped") {
+			return false, nil
+		}
+		return false, fmt.Errorf("rc.apcupsd status failed: %w", err)
 	}
 	lower := strings.ToLower(out)
 	if strings.Contains(lower, "not running") || strings.Contains(lower, "stopped") {
-		return false
+		return false, nil
 	}
-	return true
+	return true, nil
 }
 
 func (c *UPSConfigController) stopDaemon(ctx context.Context) error {
@@ -583,7 +713,11 @@ func (c *UPSConfigController) startAndVerifyDaemon(ctx context.Context) error {
 	if strings.Contains(strings.ToLower(out), "failed") {
 		return fmt.Errorf("rc.apcupsd start reported failure: %s", strings.TrimSpace(out))
 	}
-	if !c.isRunning(ctx) {
+	running, statusErr := c.queryDaemonRunning(ctx)
+	if statusErr != nil {
+		return fmt.Errorf("failed to verify apcupsd status after start: %w", statusErr)
+	}
+	if !running {
 		return fmt.Errorf("apcupsd is not running after rc.apcupsd start")
 	}
 	return nil
@@ -729,7 +863,7 @@ func patchApcupsdConf(orig []byte, target *dto.UPSConfig) []byte {
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line.raw)
 		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			key, _ := splitApcupsdDirective(trimmed)
+			key, _, commentSuffix := splitApcupsdDirectiveParts(trimmed)
 			if key == "NISIP" {
 				hasNISIP = true
 			}
@@ -742,6 +876,7 @@ func patchApcupsdConf(orig []byte, target *dto.UPSConfig) []byte {
 					out.WriteByte(' ')
 					out.WriteString(val)
 				}
+				out.WriteString(commentSuffix)
 				out.WriteString(line.eol)
 				written[key] = true
 				continue
@@ -895,6 +1030,172 @@ func matchRc6PoweroffLine(raw string) (int, bool) {
 	return i, true
 }
 
+func splitShellInlineComment(raw string) (string, string) {
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if ch == '#' && !inSingle && !inDouble {
+			if i == 0 || raw[i-1] == ' ' || raw[i-1] == '\t' ||
+				raw[i-1] == ';' || raw[i-1] == '&' || raw[i-1] == '|' ||
+				raw[i-1] == '(' || raw[i-1] == ')' {
+				return raw[:i], raw[i:]
+			}
+		}
+	}
+	return raw, ""
+}
+
+func splitShellCommandSegments(code string) []string {
+	var segments []string
+	start := 0
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(code); i++ {
+		ch := code[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if !inSingle && !inDouble && (ch == ';' || ch == '&' || ch == '|') {
+			segments = append(segments, code[start:i])
+			start = i + 1
+		}
+	}
+	if start <= len(code) {
+		segments = append(segments, code[start:])
+	}
+	return segments
+}
+
+func tokenizeShellWords(segment string) []string {
+	var words []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(segment); i++ {
+		ch := segment[i]
+		if escaped {
+			cur.WriteByte(ch)
+			inToken = true
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			inToken = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			inToken = true
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			inToken = true
+			continue
+		}
+		if !inSingle && !inDouble && (ch == ' ' || ch == '\t') {
+			if inToken {
+				words = append(words, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+		inToken = true
+	}
+	if inToken {
+		words = append(words, cur.String())
+	}
+	return words
+}
+
+func isShellAssignmentWord(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		ch := word[i]
+		isLetter := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if !isLetter && (i == 0 || !isDigit) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasRc6KillpowerInvocation(code string) bool {
+	for _, seg := range splitShellCommandSegments(code) {
+		words := tokenizeShellWords(seg)
+		idx := 0
+		for idx < len(words) {
+			w := words[idx]
+			switch w {
+			case "if", "elif", "then", "else", "do", "!", "run", "exec":
+				idx++
+				continue
+			}
+			if isShellAssignmentWord(w) {
+				idx++
+				continue
+			}
+			break
+		}
+		if idx >= len(words) {
+			continue
+		}
+		cmd := words[idx]
+		if cmd == rc6ApccontrolName || strings.HasSuffix(cmd, "/"+rc6ApccontrolName) {
+			for _, arg := range words[idx+1:] {
+				if arg == rc6KillpowerArg {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func patchRc6Killpower(orig []byte, enableKillpower bool) ([]byte, bool) {
 	lines := splitTextLines(orig)
 	if len(lines) == 0 {
@@ -903,11 +1204,11 @@ func patchRc6Killpower(orig []byte, enableKillpower bool) ([]byte, bool) {
 
 	if enableKillpower {
 		for _, line := range lines {
-			trimmed := strings.TrimSpace(line.raw)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			code, _ := splitShellInlineComment(line.raw)
+			if strings.TrimSpace(code) == "" {
 				continue
 			}
-			if strings.Contains(line.raw, rc6ApccontrolSubstring) {
+			if hasRc6KillpowerInvocation(code) {
 				return orig, false
 			}
 		}
@@ -937,13 +1238,14 @@ func patchRc6Killpower(orig []byte, enableKillpower bool) ([]byte, bool) {
 	out.Grow(len(orig))
 	changed := false
 	for _, line := range lines {
-		trimmed := strings.TrimSpace(line.raw)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") && strings.Contains(line.raw, rc6KillpowerCmd) {
-			replaced := strings.ReplaceAll(line.raw, rc6KillpowerCmd, rc6PoweroffCmd)
-			if replaced != line.raw {
+		code, comment := splitShellInlineComment(line.raw)
+		if strings.TrimSpace(code) != "" && strings.Contains(code, rc6KillpowerCmd) {
+			replaced := strings.ReplaceAll(code, rc6KillpowerCmd, rc6PoweroffCmd)
+			if replaced != code {
 				changed = true
 			}
 			out.WriteString(replaced)
+			out.WriteString(comment)
 			out.WriteString(line.eol)
 			continue
 		}
@@ -1088,19 +1390,27 @@ func parseApcupsdConf(data []byte) map[string]string {
 }
 
 func splitApcupsdDirective(trimmed string) (string, string) {
+	key, val, _ := splitApcupsdDirectiveParts(trimmed)
+	return key, val
+}
+
+func splitApcupsdDirectiveParts(trimmed string) (string, string, string) {
 	idx := strings.IndexAny(trimmed, " \t")
 	if idx < 0 {
-		return trimmed, ""
+		return trimmed, "", ""
 	}
 	key := trimmed[:idx]
 	rest := trimmed[idx:]
 	for i := 1; i < len(rest); i++ {
 		if rest[i] == '#' && (rest[i-1] == ' ' || rest[i-1] == '\t') {
-			rest = rest[:i]
-			break
+			wsStart := i
+			for wsStart > 0 && (rest[wsStart-1] == ' ' || rest[wsStart-1] == '\t') {
+				wsStart--
+			}
+			return key, strings.TrimSpace(rest[:wsStart]), rest[wsStart:]
 		}
 	}
-	return key, strings.TrimSpace(rest)
+	return key, strings.TrimSpace(rest), ""
 }
 
 func parseDynamixLineKey(raw string) (string, bool) {

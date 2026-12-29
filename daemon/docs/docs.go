@@ -15733,7 +15733,7 @@ const docTemplate = `{
                     "example": ""
                 },
                 "device": {
-                    "description": "UPS device path or network target (DEVICE); empty when ups_type is \"usb\"",
+                    "description": "UPS device path or network target (DEVICE); empty when ups_type is \"usb\"; pcnet passphrases and snmp community/v3 credentials are masked as [REDACTED]",
                     "type": "string",
                     "example": ""
                 },
