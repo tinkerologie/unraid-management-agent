@@ -14,20 +14,31 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
+	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
-// RefreshNotificationsCache recomputes the NotificationList snapshot directly
-// from disk and installs it into the server cache so subsequent reads
-// immediately observe the post-mutation state.
-func (s *Server) RefreshNotificationsCache() *dto.NotificationList {
-	list := controllers.CollectNotificationList()
-	s.notificationsCache.Store(list)
-	s.markInstalled(constants.TopicNotificationsUpdate.Name, list.Timestamp)
-	return list
+// RefreshNotificationsCache installs a fresh NotificationList snapshot into the
+// server cache (using the precomputed post-mutation snapshot when provided, or
+// reading from disk when called without one) and publishes it to the Hub so
+// WebSocket clients receive immediate updates.
+func (s *Server) RefreshNotificationsCache(snapshots ...*dto.NotificationList) *dto.NotificationList {
+	var list *dto.NotificationList
+	if len(snapshots) > 0 && snapshots[0] != nil {
+		list = snapshots[0]
+	} else {
+		list = controllers.CollectNotificationList()
+	}
+	if s.StoreNotificationsCache(list) {
+		s.markInstalled(constants.TopicNotificationsUpdate.Name, list.Timestamp)
+		if s.ctx != nil && s.ctx.Hub != nil {
+			domain.Publish(s.ctx.Hub, constants.TopicNotificationsUpdate, list)
+		}
+	}
+	return s.GetNotificationsCache()
 }
 
 // handleNotifications godoc
@@ -258,30 +269,7 @@ func (s *Server) handleNotificationByID(w http.ResponseWriter, r *http.Request) 
 //	@Router			/notifications [post]
 func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request) {
 	var req dto.NotificationCreateRequest
-
-	if r == nil || r.Body == nil {
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-	limited := http.MaxBytesReader(w, r.Body, maxStrictJSONBodyBytes)
-	dec := json.NewDecoder(limited)
-	if err := dec.Decode(&req); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			respondWithError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit))
-			return
-		}
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			respondWithError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Request body too large: exceeds %d bytes", maxBytesErr.Limit))
-			return
-		}
-		respondWithError(w, http.StatusBadRequest, "Invalid request body")
+	if !decodeStrictJSON(w, r, &req) {
 		return
 	}
 
@@ -313,7 +301,7 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 	}
 
 	if res.Created {
-		s.RefreshNotificationsCache()
+		s.RefreshNotificationsCache(res.Snapshot)
 		respondJSON(w, http.StatusCreated, res)
 		return
 	}
@@ -329,6 +317,7 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 //	@Produce		json
 //	@Param			id	path		string				true	"Notification ID"
 //	@Success		200	{object}	map[string]string	"Notification archived"
+//	@Failure		400	{object}	dto.Response		"Invalid notification ID"
 //	@Failure		403	{object}	map[string]string	"Network write lock active"
 //	@Failure		500	{object}	dto.Response		"Failed to archive"
 //	@Router			/notifications/{id}/archive [post]
@@ -336,13 +325,18 @@ func (s *Server) handleArchiveNotification(w http.ResponseWriter, r *http.Reques
 	vars := mux.Vars(r)
 	id := vars["id"]
 
-	if err := controllers.ArchiveNotification(id); err != nil {
-		logger.Error("API: Failed to archive notification %s: %v", id, err)
+	snapshot, err := controllers.ArchiveNotificationWithSnapshot(id)
+	if err != nil {
+		if errors.Is(err, controllers.ErrInvalidNotificationInput) {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		logger.Error("API: Failed to archive notification %q: %v", id, err)
 		respondWithError(w, http.StatusInternalServerError, "Failed to archive notification")
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(snapshot)
 	respondJSON(w, http.StatusOK, map[string]string{"message": "Notification archived successfully"})
 }
 
@@ -354,6 +348,7 @@ func (s *Server) handleArchiveNotification(w http.ResponseWriter, r *http.Reques
 //	@Produce		json
 //	@Param			id	path		string				true	"Notification ID"
 //	@Success		200	{object}	map[string]string	"Notification unarchived"
+//	@Failure		400	{object}	dto.Response		"Invalid notification ID"
 //	@Failure		403	{object}	map[string]string	"Network write lock active"
 //	@Failure		500	{object}	dto.Response		"Failed to unarchive"
 //	@Router			/notifications/{id}/unarchive [post]
@@ -361,13 +356,18 @@ func (s *Server) handleUnarchiveNotification(w http.ResponseWriter, r *http.Requ
 	vars := mux.Vars(r)
 	id := vars["id"]
 
-	if err := controllers.UnarchiveNotification(id); err != nil {
-		logger.Error("API: Failed to unarchive notification %s: %v", id, err)
+	snapshot, err := controllers.UnarchiveNotificationWithSnapshot(id)
+	if err != nil {
+		if errors.Is(err, controllers.ErrInvalidNotificationInput) {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		logger.Error("API: Failed to unarchive notification %q: %v", id, err)
 		respondWithError(w, http.StatusInternalServerError, "Failed to unarchive notification")
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(snapshot)
 	respondJSON(w, http.StatusOK, map[string]string{"message": "Notification unarchived successfully"})
 }
 
@@ -380,6 +380,7 @@ func (s *Server) handleUnarchiveNotification(w http.ResponseWriter, r *http.Requ
 //	@Param			id			path		string				true	"Notification ID"
 //	@Param			archived	query		boolean				false	"Whether notification is archived"
 //	@Success		200			{object}	map[string]string	"Notification deleted"
+//	@Failure		400			{object}	dto.Response		"Invalid notification ID"
 //	@Failure		403			{object}	map[string]string	"Network write lock active"
 //	@Failure		500			{object}	dto.Response		"Failed to delete"
 //	@Router			/notifications/{id} [delete]
@@ -390,13 +391,18 @@ func (s *Server) handleDeleteNotification(w http.ResponseWriter, r *http.Request
 	// Check if notification is in archive
 	isArchived := r.URL.Query().Get("archived") == "true"
 
-	if err := controllers.DeleteNotification(id, isArchived); err != nil {
-		logger.Error("API: Failed to delete notification %s: %v", id, err)
+	snapshot, err := controllers.DeleteNotificationWithSnapshot(id, isArchived)
+	if err != nil {
+		if errors.Is(err, controllers.ErrInvalidNotificationInput) {
+			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		logger.Error("API: Failed to delete notification %q: %v", id, err)
 		respondWithError(w, http.StatusInternalServerError, "Failed to delete notification")
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(snapshot)
 	respondJSON(w, http.StatusOK, map[string]string{"message": "Notification deleted successfully"})
 }
 
@@ -493,7 +499,7 @@ func (s *Server) handleArchiveAllNotifications(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(res.Snapshot)
 	respondJSON(w, http.StatusOK, res)
 }
 
@@ -528,7 +534,7 @@ func (s *Server) handleUnarchiveAllNotifications(w http.ResponseWriter, r *http.
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(res.Snapshot)
 	respondJSON(w, http.StatusOK, res)
 }
 
@@ -563,7 +569,7 @@ func (s *Server) handleArchiveNotificationsBatch(w http.ResponseWriter, r *http.
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(res.Snapshot)
 	respondJSON(w, http.StatusOK, res)
 }
 
@@ -598,7 +604,7 @@ func (s *Server) handleUnarchiveNotificationsBatch(w http.ResponseWriter, r *htt
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(res.Snapshot)
 	respondJSON(w, http.StatusOK, res)
 }
 
@@ -620,6 +626,6 @@ func (s *Server) handlePurgeArchivedNotifications(w http.ResponseWriter, _ *http
 		return
 	}
 
-	s.RefreshNotificationsCache()
+	s.RefreshNotificationsCache(res.Snapshot)
 	respondJSON(w, http.StatusOK, res)
 }

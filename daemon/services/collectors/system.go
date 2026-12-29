@@ -189,8 +189,12 @@ func (c *SystemCollector) collectSystemInfo() (*dto.SystemInfo, error) {
 		info.Hostname = hostname
 	}
 
+	// Load var.ini once per collection cycle and share across version fallback,
+	// parity check speed, and boot/configuration health flags.
+	varSection := c.loadVarIni()
+
 	// Get Unraid version
-	info.Version = c.getUnraidVersion()
+	info.Version = c.getUnraidVersionFromVarIni(varSection)
 
 	// Get Management Agent version
 	info.AgentVersion = c.ctx.Version
@@ -284,10 +288,10 @@ func (c *SystemCollector) collectSystemInfo() (*dto.SystemInfo, error) {
 	// Get additional system information
 	info.OpenSSLVersion = c.getOpenSSLVersion()
 	info.KernelVersion = c.getKernelVersion()
-	info.ParityCheckSpeed = c.getParityCheckSpeed()
+	info.ParityCheckSpeed = parityCheckSpeedFromVarIni(varSection)
 
 	// Get boot and configuration health flags from var.ini
-	c.populateBootConfigHealth(info)
+	populateBootConfigHealthFromVarIni(info, varSection)
 
 	// Get CPU power consumption from Intel RAPL
 	cpuPower, dramPower := c.getCPUPower()
@@ -1146,8 +1150,20 @@ func (c *SystemCollector) getKernelVersion() string {
 	return strings.TrimSpace(output)
 }
 
-// getUnraidVersion gets the Unraid OS version
-func (c *SystemCollector) getUnraidVersion() string {
+// loadVarIni loads and parses var.ini once, returning its default section or
+// nil when the file is missing or unreadable.
+func (c *SystemCollector) loadVarIni() *ini.Section {
+	cfg, err := ini.Load(c.varIniPath())
+	if err != nil {
+		logger.Debug("System: Failed to load %s: %v", c.varIniPath(), err)
+		return nil
+	}
+	return cfg.Section("")
+}
+
+// getUnraidVersionFromVarIni gets the Unraid OS version from /etc/unraid-version
+// or falls back to the already-parsed var.ini section.
+func (c *SystemCollector) getUnraidVersionFromVarIni(section *ini.Section) string {
 	// Try reading from /etc/unraid-version first
 	data, err := os.ReadFile("/etc/unraid-version")
 	if err == nil {
@@ -1162,63 +1178,34 @@ func (c *SystemCollector) getUnraidVersion() string {
 		return content
 	}
 
-	// Fallback: try reading from var.ini
-	// #nosec G304 -- varIni path is configured from constants.VarIni or test fixtures.
-	varIniData, err := os.ReadFile(c.varIniPath())
-	if err == nil {
-		lines := strings.SplitSeq(string(varIniData), "\n")
-		for line := range lines {
-			line = strings.TrimSpace(line)
-			if after, ok := strings.CutPrefix(line, "version="); ok {
-				version := after
-				version = strings.Trim(version, "\"")
-				return version
-			}
-		}
+	// Fallback: read from parsed var.ini
+	if section != nil && section.HasKey("version") {
+		return strings.TrimSpace(strings.Trim(section.Key("version").String(), `"`))
 	}
 
 	// If all else fails, return empty string
 	return ""
 }
 
-// getParityCheckSpeed gets the parity check speed from var.ini
-func (c *SystemCollector) getParityCheckSpeed() string {
-	// Try to read from var.ini
-	// #nosec G304 -- varIni path is configured from constants.VarIni or test fixtures.
-	data, err := os.ReadFile(c.varIniPath())
-	if err != nil {
+// parityCheckSpeedFromVarIni extracts the parity check speed from the parsed var.ini section.
+func parityCheckSpeedFromVarIni(section *ini.Section) string {
+	if section == nil || !section.HasKey("sbSynced") {
 		return ""
 	}
-
-	// Parse for sbSynced line which contains parity check speed
-	lines := strings.SplitSeq(string(data), "\n")
-	for line := range lines {
-		if strings.HasPrefix(line, "sbSynced=") {
-			// Extract the speed part (e.g., "18645 MB/s + 38044 MB/s")
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				value := strings.Trim(parts[1], "\"")
-				// Look for the speed pattern
-				if strings.Contains(value, "MB/s") {
-					return value
-				}
-			}
-		}
+	value := strings.Trim(section.Key("sbSynced").String(), `"`)
+	if strings.Contains(value, "MB/s") {
+		return value
 	}
-
 	return ""
 }
 
-// populateBootConfigHealth parses boot and configuration health flags from var.ini.
+// populateBootConfigHealthFromVarIni parses boot and configuration health flags from var.ini.
 // Pointer fields remain nil when var.ini is missing/unreadable or keys are absent/invalid,
 // so absent runtime state never fabricates a false config_valid=false alarm.
-func (c *SystemCollector) populateBootConfigHealth(info *dto.SystemInfo) {
-	cfg, err := ini.Load(c.varIniPath())
-	if err != nil {
-		logger.Debug("System: Failed to load %s for boot/config health: %v", c.varIniPath(), err)
+func populateBootConfigHealthFromVarIni(info *dto.SystemInfo, section *ini.Section) {
+	if section == nil {
 		return
 	}
-	section := cfg.Section("")
 
 	if section.HasKey("safeMode") {
 		if val, ok := parseVarIniBool(section.Key("safeMode").String()); ok {

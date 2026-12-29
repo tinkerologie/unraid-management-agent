@@ -80,7 +80,7 @@ func cacheBindings() []eventBinding {
 			c.registrationCache.Store(v)
 		}),
 		bind(constants.TopicNotificationsUpdate, func(c *CacheStore, v *dto.NotificationList) {
-			c.notificationsCache.Store(v)
+			c.StoreNotificationsCache(v)
 		}),
 		bind(constants.TopicUnassignedDevicesUpdate, func(c *CacheStore, v *dto.UnassignedDeviceList) {
 			c.unassignedCache.Store(v)

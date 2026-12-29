@@ -423,3 +423,213 @@ func TestFilterWarningsAndAlerts_DeduplicatesNewestFirstAndLimits(t *testing.T) 
 		t.Errorf("empty input: got %#v (totalUnique=%d), want non-nil empty slice", empty, totalUnique)
 	}
 }
+
+func TestCreateNotificationWithOptions_RejectsNullBytes(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	cases := []struct {
+		name        string
+		title       string
+		subject     string
+		description string
+		link        string
+	}{
+		{"null in title", "Disk\x00Alert", "Sub", "Desc", "/Main"},
+		{"null in subject", "Disk Alert", "Sub\x00ject", "Desc", "/Main"},
+		{"null in description", "Disk Alert", "Sub", "Desc\x00ription", "/Main"},
+		{"null in link", "Disk Alert", "Sub", "Desc", "/Main\x00evil"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := CreateNotificationWithOptions(tc.title, tc.subject, tc.description, "info", tc.link, false); !errors.Is(err, ErrInvalidNotificationInput) {
+				t.Errorf("err = %v, want ErrInvalidNotificationInput", err)
+			}
+		})
+	}
+}
+
+func TestCreateNotificationWithOptions_ININewlineInjectionAndMultilineIfUnique(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	// Attempt INI line injection via link and multi-line description/subject/title.
+	first, err := CreateNotificationWithOptions(
+		"Disk\nAlert",
+		"Sub\r\nject",
+		"Line 1\nLine 2\r\nLine 3\rLine 4",
+		"info",
+		"/Dashboard\nimportance=alert",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("first CreateNotificationWithOptions failed: %v", err)
+	}
+	if !first.Created || first.Snapshot == nil || first.Snapshot.Overview.Unread.Info != 1 || first.Snapshot.Overview.Unread.Alert != 0 {
+		t.Fatalf("unexpected first result or snapshot: %+v (snapshot=%+v)", first, first.Snapshot)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(notificationsDir, first.ID))
+	if err != nil {
+		t.Fatalf("read created file: %v", err)
+	}
+	if strings.Contains(string(raw), "\nimportance=alert") {
+		t.Fatalf("INI line injection succeeded:\n%s", string(raw))
+	}
+
+	// Verify parsed notification preserved info importance and single-line values.
+	if len(first.Snapshot.Notifications) == 0 {
+		t.Fatal("expected parsed notification in snapshot")
+	}
+	var unread dto.Notification
+	found := false
+	for _, n := range first.Snapshot.Notifications {
+		if n.Type == "unread" && n.ID == first.ID {
+			unread = n
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("created unread notification %q missing from snapshot", first.ID)
+	}
+	if unread.Importance != "info" {
+		t.Errorf("importance = %q, want info (INI injection altered importance)", unread.Importance)
+	}
+	if unread.Description != "Line 1 Line 2 Line 3 Line 4" {
+		t.Errorf("description = %q, want single-line sanitized description", unread.Description)
+	}
+
+	// Repeating the exact same multi-line input with if_unique=true MUST deduplicate.
+	dup, err := CreateNotificationWithOptions(
+		"Disk\nAlert",
+		"Sub\r\nject",
+		"Line 1\nLine 2\r\nLine 3\rLine 4",
+		"normal",
+		"/Dashboard\nimportance=alert",
+		true,
+	)
+	if err != nil {
+		t.Fatalf("duplicate CreateNotificationWithOptions failed: %v", err)
+	}
+	if dup.Created || !dup.Deduplicated || dup.ExistingID != first.ID {
+		t.Fatalf("expected multi-line if_unique deduplication against %q, got %+v", first.ID, dup)
+	}
+}
+
+func TestArchiveAllNotificationsFiltered_MissingUnreadDir(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingUnread := filepath.Join(tmpDir, "missing-unread")
+	archiveDir := filepath.Join(tmpDir, "archive")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestNotifyFile(t, archiveDir, "existing_arch.notify", "warning", "Arch", "S", "D", "", 1751500001)
+
+	restore := SetNotificationDirsForTest(missingUnread, archiveDir)
+	defer restore()
+
+	res, err := ArchiveAllNotificationsFiltered("")
+	if err != nil {
+		t.Fatalf("ArchiveAllNotificationsFiltered on missing unread dir failed: %v", err)
+	}
+	if res.AffectedCount != 0 || res.SkippedCount != 0 {
+		t.Errorf("counts = (%d, %d), want (0, 0)", res.AffectedCount, res.SkippedCount)
+	}
+	if res.Overview.Unread.Total != 0 || res.Overview.Archive.Total != 1 {
+		t.Errorf("unexpected overview: %+v", res.Overview)
+	}
+	if res.Snapshot == nil {
+		t.Errorf("expected non-nil post-mutation snapshot")
+	}
+}
+
+func TestNotificationControllers_RejectSymlinkAndDirectoryTargets(t *testing.T) {
+	cleanup := setupNotificationTestDirs(t)
+	defer cleanup()
+
+	victimDir := t.TempDir()
+	victimPath := filepath.Join(victimDir, "secret.txt")
+	if err := os.WriteFile(victimPath, []byte("do not touch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create symlink and directory named *.notify in both unread and archive dirs.
+	for _, dir := range []string{notificationsDir, notificationsArchiveDir} {
+		if err := os.Symlink(victimPath, filepath.Join(dir, "evil_link.notify")); err != nil {
+			t.Fatalf("symlink in %s: %v", dir, err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "evil_dir.notify"), 0o755); err != nil {
+			t.Fatalf("mkdir in %s: %v", dir, err)
+		}
+	}
+
+	// Single-ID operations MUST reject symlinks and directories with ErrInvalidNotificationInput.
+	for _, id := range []string{"evil_link.notify", "evil_dir.notify"} {
+		if err := ArchiveNotification(id); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("ArchiveNotification(%q) = %v, want ErrInvalidNotificationInput", id, err)
+		}
+		if err := UnarchiveNotification(id); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("UnarchiveNotification(%q) = %v, want ErrInvalidNotificationInput", id, err)
+		}
+		if err := DeleteNotification(id, false); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("DeleteNotification(%q, false) = %v, want ErrInvalidNotificationInput", id, err)
+		}
+		if err := DeleteNotification(id, true); !errors.Is(err, ErrInvalidNotificationInput) {
+			t.Errorf("DeleteNotification(%q, true) = %v, want ErrInvalidNotificationInput", id, err)
+		}
+	}
+
+	// Batch operations MUST fail non-regular targets without touching them.
+	archBatch, err := ArchiveNotificationsBatch([]string{"evil_link.notify", "evil_dir.notify"})
+	if err != nil {
+		t.Fatalf("ArchiveNotificationsBatch failed: %v", err)
+	}
+	if archBatch.Succeeded != 0 || archBatch.Failed != 2 {
+		t.Errorf("ArchiveNotificationsBatch = %+v, want succeeded=0 failed=2", archBatch)
+	}
+
+	// Remove unread copies temporarily so unarchive batch checks archive targets instead of skipping.
+	_ = os.Remove(filepath.Join(notificationsDir, "evil_link.notify"))
+	_ = os.Remove(filepath.Join(notificationsDir, "evil_dir.notify"))
+
+	unarchBatch, err := UnarchiveNotificationsBatch([]string{"evil_link.notify", "evil_dir.notify"})
+	if err != nil {
+		t.Fatalf("UnarchiveNotificationsBatch failed: %v", err)
+	}
+	if unarchBatch.Succeeded != 0 || unarchBatch.Failed != 2 {
+		t.Errorf("UnarchiveNotificationsBatch = %+v, want succeeded=0 failed=2", unarchBatch)
+	}
+
+	// Restore unread symlink/dir and verify bulk/purge operations ignore them.
+	if err := os.Symlink(victimPath, filepath.Join(notificationsDir, "evil_link.notify")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(notificationsDir, "evil_dir.notify"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if res, err := ArchiveAllNotificationsFiltered(""); err != nil || res.AffectedCount != 0 {
+		t.Errorf("ArchiveAllNotificationsFiltered = (%+v, %v), want affected=0", res, err)
+	}
+	if res, err := UnarchiveAllNotificationsFiltered(""); err != nil || res.AffectedCount != 0 {
+		t.Errorf("UnarchiveAllNotificationsFiltered = (%+v, %v), want affected=0", res, err)
+	}
+	if res, err := PurgeArchivedNotifications(); err != nil || res.AffectedCount != 0 {
+		t.Errorf("PurgeArchivedNotifications = (%+v, %v), want affected=0", res, err)
+	}
+
+	// Victim file, symlinks, and directories MUST all still exist untouched.
+	data, err := os.ReadFile(victimPath)
+	if err != nil || string(data) != "do not touch" {
+		t.Fatalf("victim file altered or removed: %q (err=%v)", string(data), err)
+	}
+	for _, dir := range []string{notificationsDir, notificationsArchiveDir} {
+		for _, name := range []string{"evil_link.notify", "evil_dir.notify"} {
+			if _, err := os.Lstat(filepath.Join(dir, name)); err != nil {
+				t.Errorf("expected %s/%s to remain untouched: %v", dir, name, err)
+			}
+		}
+	}
+}

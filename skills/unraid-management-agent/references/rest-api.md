@@ -27,7 +27,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/vm/{name}/snapshots` | VM snapshots |
 | `/gpu`, `/ups`, `/nut` | GPU / UPS / NUT status |
 | `/network/access-urls` | Access URLs (LAN/WAN/WireGuard/mDNS/IPv6) |
-| `/notifications`, `/notifications/overview` | Notifications / counts |
+| `/notifications`, `/notifications/overview`, `/notifications/warnings-and-alerts` | Notifications / counts / deduplicated unread warnings and alerts |
 | `/array/parity-check/history`, `/array/parity-check/schedule` | Parity history / schedule |
 | `/settings/system`, `/settings/docker`, `/settings/vm`, `/settings/disks` | Settings |
 | `/system/flash` | USB flash drive health |
@@ -47,7 +47,10 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/array/parity-check/start` `/stop` `/pause` `/resume` | Parity check control |
 | `/system/reboot` ⚠️, `/system/shutdown` ⚠️ | Reboot / power off |
 | `/user-scripts/{name}/execute` ⚠️ | Run a user script |
-| `/notifications/{id}/archive`, `/notifications/archive/all` | Archive notifications |
+| `/notifications` (POST) | Create notification (supports `if_unique`) |
+| `/notifications/{id}/archive`, `/notifications/archive/all`, `/notifications/archive/batch` | Archive one / all (optional `importance`) / batch of notifications |
+| `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one / all (optional `importance`) / batch of notifications |
+| `/notifications/archive` (DELETE) ⚠️ | Purge all archived `.notify` files |
 
 ⚠️ = high-impact: confirm with the user before calling.
 

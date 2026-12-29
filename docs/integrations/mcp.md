@@ -314,19 +314,19 @@ native Unraid user template. Verify application readiness separately.
 
 ### Notifications & Logs Tools
 
-| Tool                            | Description                                                                                                         |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `get_notifications`             | System notifications, alerts, and warnings                                                                          |
-| `get_notifications_overview`    | Summary counts of notifications by type                                                                             |
-| `get_warnings_and_alerts`       | Deduplicated unread warning and alert notifications ordered newest-first with optional `limit` (1–200, default 50)  |
-| `create_notification`           | Create a system notification (`title`, `importance`, optional `subject`/`description`/`link`, and `if_unique`)      |
-| `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (optional `importance`; requires `confirm: true`)      |
-| `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (skips live unread copies; `confirm: true` on all) |
-| `delete_archived_notifications` | Permanently purge all archived `.notify` files while preserving the directory/non-`.notify` files (`confirm: true`) |
-| `list_log_files`                | List available log files                                                                                            |
-| `get_log_content`               | Retrieve content from a specific log file                                                                           |
-| `get_syslog`                    | System log entries with optional line limit                                                                         |
-| `get_docker_log`                | Docker daemon log entries                                                                                           |
+| Tool                            | Description                                                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `get_notifications`             | System notifications, alerts, and warnings                                                                                      |
+| `get_notifications_overview`    | Summary counts of notifications by type                                                                                         |
+| `get_warnings_and_alerts`       | Deduplicated unread warning and alert notifications ordered newest-first with optional `limit` (1–200, default 50)              |
+| `create_notification`           | Create a system notification (`title`, `importance`, optional `subject`/`description`/`link`, and `if_unique`)                  |
+| `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (optional `importance`; requires `confirm: true` when `all: true`) |
+| `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (skips live unread copies; `confirm: true` on all)             |
+| `delete_archived_notifications` | Permanently purge all archived `.notify` files while preserving the directory/non-`.notify` files (`confirm: true`)             |
+| `list_log_files`                | List available log files                                                                                                        |
+| `get_log_content`               | Retrieve content from a specific log file                                                                                       |
+| `get_syslog`                    | System log entries with optional line limit                                                                                     |
+| `get_docker_log`                | Docker daemon log entries                                                                                                       |
 
 ### Collector Management Tools
 

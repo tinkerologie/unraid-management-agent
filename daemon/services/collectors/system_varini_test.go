@@ -223,12 +223,55 @@ func TestSystemCollectorVarIniSeamUsedForVersionAndParitySpeed(t *testing.T) {
 	}
 	c := NewSystemCollector(&domain.Context{Hub: domain.NewEventBus(1)})
 	c.varIni = p
-	if got := c.getParityCheckSpeed(); got != "186 MB/s" {
-		t.Errorf("getParityCheckSpeed() = %q, want %q", got, "186 MB/s")
+	sec := c.loadVarIni()
+	if got := parityCheckSpeedFromVarIni(sec); got != "186 MB/s" {
+		t.Errorf("parityCheckSpeedFromVarIni() = %q, want %q", got, "186 MB/s")
 	}
 	if _, err := os.Stat("/etc/unraid-version"); os.IsNotExist(err) {
-		if got := c.getUnraidVersion(); got != "7.3.1" {
-			t.Errorf("getUnraidVersion() = %q, want %q", got, "7.3.1")
+		if got := c.getUnraidVersionFromVarIni(sec); got != "7.3.1" {
+			t.Errorf("getUnraidVersionFromVarIni() = %q, want %q", got, "7.3.1")
+		}
+	}
+}
+
+func TestSystemCollectorSingleVarIniLoadPopulatesAllFields(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "var.ini")
+	content := `version="7.3.1"
+sbSynced="195 MB/s"
+safeMode="yes"
+startMode="Maintenance"
+configValid="no"
+configError="ERROR_KEY_MISSING"
+`
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write var.ini: %v", err)
+	}
+	c := NewSystemCollector(&domain.Context{Hub: domain.NewEventBus(1), Version: "test"})
+	c.sysfsRoot = t.TempDir()
+	c.varIni = p
+
+	info, err := c.collectSystemInfo()
+	if err != nil {
+		t.Fatalf("collectSystemInfo() failed: %v", err)
+	}
+	if info.ParityCheckSpeed != "195 MB/s" {
+		t.Errorf("ParityCheckSpeed = %q, want %q", info.ParityCheckSpeed, "195 MB/s")
+	}
+	if info.SafeMode == nil || !*info.SafeMode {
+		t.Errorf("SafeMode = %v, want true", info.SafeMode)
+	}
+	if info.StartMode != "Maintenance" {
+		t.Errorf("StartMode = %q, want Maintenance", info.StartMode)
+	}
+	if info.ConfigValid == nil || *info.ConfigValid {
+		t.Errorf("ConfigValid = %v, want false", info.ConfigValid)
+	}
+	if info.ConfigError != "ERROR_KEY_MISSING" {
+		t.Errorf("ConfigError = %q, want ERROR_KEY_MISSING", info.ConfigError)
+	}
+	if _, err := os.Stat("/etc/unraid-version"); os.IsNotExist(err) {
+		if info.Version != "7.3.1" {
+			t.Errorf("Version = %q, want 7.3.1", info.Version)
 		}
 	}
 }

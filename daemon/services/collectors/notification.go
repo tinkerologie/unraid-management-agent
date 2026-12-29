@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,7 +19,13 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
-const defaultNotificationsBase = "/boot/config/plugins/dynamix/notifications"
+const (
+	defaultNotificationsBase = "/boot/config/plugins/dynamix/notifications"
+
+	// maxNotificationFileSize bounds single .notify reads so an oversized or
+	// hostile file cannot exhaust memory when scanning notification directories.
+	maxNotificationFileSize = 256 * 1024 // 256 KiB
+)
 
 // Package-level variables for notification directories (overridable in tests)
 var (
@@ -80,6 +87,10 @@ func NewNotificationCollector(ctx *domain.Context) *NotificationCollector {
 // Exported so controllers and API handlers reuse the exact collector parsing and
 // overview calculation after notification mutations.
 func CollectNotificationList(unreadDir, archiveDir string) *dto.NotificationList {
+	// Capture the snapshot timestamp before scanning disk so an in-flight
+	// collector scan started before a mutation carries an earlier timestamp
+	// than the post-mutation snapshot installed by RefreshNotificationsCache.
+	collectedAt := time.Now()
 	unread := CollectNotificationsFromDir(unreadDir, "unread")
 	archived := CollectNotificationsFromDir(archiveDir, "archive")
 
@@ -92,7 +103,7 @@ func CollectNotificationList(unreadDir, archiveDir string) *dto.NotificationList
 	return &dto.NotificationList{
 		Overview:      overview,
 		Notifications: all,
-		Timestamp:     time.Now(),
+		Timestamp:     collectedAt,
 	}
 }
 
@@ -118,7 +129,7 @@ func CollectNotificationsFromDir(dir string, notifType string) []dto.Notificatio
 
 	notifications := []dto.Notification{}
 	for _, file := range files {
-		if file.IsDir() || !strings.HasSuffix(file.Name(), ".notify") {
+		if file.IsDir() || !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".notify") {
 			continue
 		}
 
@@ -137,10 +148,35 @@ func CollectNotificationsFromDir(dir string, notifType string) []dto.Notificatio
 }
 
 // ParseNotificationFile parses a single .notify file and returns a Notification.
+// Symlinks, directories, and other non-regular files are rejected via Lstat,
+// and reads are bounded to maxNotificationFileSize bytes.
 func ParseNotificationFile(path string, notifType string) *dto.Notification {
-	content, err := os.ReadFile(path) // #nosec G304 - Path is from controlled directory scan
+	info, err := os.Lstat(path)
 	if err != nil {
-		logger.Debug("Failed to read notification file %s: %v", path, err)
+		logger.Debug("Failed to stat notification file %q: %v", path, err)
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		logger.Debug("Skipping non-regular notification file %q (mode=%s)", path, info.Mode())
+		return nil
+	}
+
+	f, err := os.Open(path) // #nosec G304 - Path is from controlled directory scan and Lstat-verified regular file
+	if err != nil {
+		logger.Debug("Failed to open notification file %q: %v", path, err)
+		return nil
+	}
+	defer f.Close() //nolint:errcheck
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		logger.Debug("Skipping non-regular opened notification file %q: %v", path, err)
+		return nil
+	}
+
+	content, err := io.ReadAll(io.LimitReader(f, maxNotificationFileSize))
+	if err != nil {
+		logger.Debug("Failed to read notification file %q: %v", path, err)
 		return nil
 	}
 
@@ -191,10 +227,8 @@ func ParseNotificationFile(path string, notifType string) *dto.Notification {
 
 	// If timestamp wasn't parsed, use file modification time
 	if notification.Timestamp.IsZero() {
-		if info, err := os.Stat(path); err == nil {
-			notification.Timestamp = info.ModTime().UTC()
-			notification.FormattedTimestamp = notification.Timestamp.Format(time.RFC3339)
-		}
+		notification.Timestamp = fi.ModTime().UTC()
+		notification.FormattedTimestamp = notification.Timestamp.Format(time.RFC3339)
 	}
 
 	return notification

@@ -122,14 +122,41 @@ type notificationFingerprint struct {
 	link        string
 }
 
+var notificationLineBreakReplacer = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+func sanitizeNotificationField(s string) (string, error) {
+	if strings.ContainsRune(s, 0) {
+		return "", errors.New("notification fields must not contain null bytes")
+	}
+	return notificationLineBreakReplacer.Replace(s), nil
+}
+
 func makeNotificationFingerprint(importance, title, subject, description, link string) notificationFingerprint {
 	return notificationFingerprint{
 		importance:  lib.NormalizeNotificationImportance(importance),
-		title:       strings.TrimSpace(title),
-		subject:     strings.TrimSpace(subject),
-		description: strings.TrimSpace(description),
-		link:        strings.TrimSpace(link),
+		title:       strings.TrimSpace(notificationLineBreakReplacer.Replace(title)),
+		subject:     strings.TrimSpace(notificationLineBreakReplacer.Replace(subject)),
+		description: strings.TrimSpace(notificationLineBreakReplacer.Replace(description)),
+		link:        strings.TrimSpace(notificationLineBreakReplacer.Replace(link)),
 	}
+}
+
+// ensureRegularNotificationFile verifies via Lstat that path exists and is a
+// regular file, rejecting symlinks, directories, FIFOs, and other special files.
+func ensureRegularNotificationFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return invalidNotificationInput(errors.New("notification target is not a regular file"))
+	}
+	return nil
+}
+
+func isRegularNotificationFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // CreateNotification creates a new notification file in the same format as the
@@ -150,6 +177,20 @@ func CreateNotification(title, subject, description, importance, link string) er
 // runs under an in-process mutex so concurrent callers never race.
 func CreateNotificationWithOptions(title, subject, description, importance, link string, ifUnique bool) (*dto.NotificationCreateResponse, error) {
 	if err := lib.ValidateNotificationImportance(importance); err != nil {
+		return nil, invalidNotificationInput(err)
+	}
+
+	var err error
+	if title, err = sanitizeNotificationField(title); err != nil {
+		return nil, invalidNotificationInput(err)
+	}
+	if subject, err = sanitizeNotificationField(subject); err != nil {
+		return nil, invalidNotificationInput(err)
+	}
+	if description, err = sanitizeNotificationField(description); err != nil {
+		return nil, invalidNotificationInput(err)
+	}
+	if link, err = sanitizeNotificationField(link); err != nil {
 		return nil, invalidNotificationInput(err)
 	}
 
@@ -198,9 +239,9 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 	// ignores its failure; only the unread copy decides the call's outcome.
 	// #nosec G301 - Unraid standard permissions (0755 for directories)
 	if err := os.MkdirAll(notificationsArchiveDir, 0755); err != nil {
-		logger.Warning("Failed to create archive directory for notification %s: %v", filename, err)
+		logger.Warning("Failed to create archive directory for notification %q: %v", filename, err)
 	} else if err := writeFileAtomic(notificationsArchiveDir, filename, []byte(fields)); err != nil {
-		logger.Warning("Failed to write archive copy of notification %s: %v", filename, err)
+		logger.Warning("Failed to write archive copy of notification %q: %v", filename, err)
 	}
 
 	unread := fields + fmt.Sprintf("link=%s\n", iniQuote(link))
@@ -209,11 +250,13 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 		return nil, fmt.Errorf("failed to create notification: %w", err)
 	}
 
-	logger.Info("Created notification: %s", filename)
+	logger.Info("Created notification: %q", filename)
+	snapshot := collectNotificationListLocked()
 	return &dto.NotificationCreateResponse{
-		Created: true,
-		ID:      filename,
-		Message: "Notification created successfully",
+		Created:  true,
+		ID:       filename,
+		Message:  "Notification created successfully",
+		Snapshot: snapshot,
 	}, nil
 }
 
@@ -234,10 +277,10 @@ func uniqueNotificationFilenameLocked(event string, epoch int64) string {
 }
 
 func notificationFileExists(name string) bool {
-	if _, err := os.Stat(filepath.Join(notificationsDir, name)); err == nil {
+	if _, err := os.Lstat(filepath.Join(notificationsDir, name)); err == nil {
 		return true
 	}
-	if _, err := os.Stat(filepath.Join(notificationsArchiveDir, name)); err == nil {
+	if _, err := os.Lstat(filepath.Join(notificationsArchiveDir, name)); err == nil {
 		return true
 	}
 	return false
@@ -245,77 +288,113 @@ func notificationFileExists(name string) bool {
 
 // ArchiveNotification moves a notification to the archive directory
 func ArchiveNotification(id string) error {
+	_, err := ArchiveNotificationWithSnapshot(id)
+	return err
+}
+
+// ArchiveNotificationWithSnapshot moves a notification to the archive directory
+// and returns the post-mutation NotificationList snapshot captured under the
+// notification write lock.
+func ArchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return invalidNotificationInput(err)
+		return nil, invalidNotificationInput(err)
 	}
 
 	src := filepath.Join(notificationsDir, id)
 	dst := filepath.Join(notificationsArchiveDir, id)
 
-	// Check if source file exists
-	if _, err := os.Stat(src); os.IsNotExist(err) {
-		return fmt.Errorf("notification not found: %s", id)
+	// Verify source exists and is a regular file (reject symlinks/directories).
+	if err := ensureRegularNotificationFile(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("notification not found: %s", id)
+		}
+		return nil, err
 	}
 
 	// Ensure archive directory exists
 	// #nosec G301 - Unraid standard permissions (0755 for directories)
 	if err := os.MkdirAll(notificationsArchiveDir, 0755); err != nil {
-		return fmt.Errorf("failed to create archive directory: %w", err)
+		return nil, fmt.Errorf("failed to create archive directory: %w", err)
 	}
 
 	if err := archiveOrRemove(src, dst); err != nil {
-		logger.Error("Failed to archive notification %s: %v", id, err)
-		return fmt.Errorf("failed to archive notification: %w", err)
+		logger.Error("Failed to archive notification %q: %v", id, err)
+		return nil, fmt.Errorf("failed to archive notification: %w", err)
 	}
 
-	logger.Info("Archived notification: %s", id)
-	return nil
+	logger.Info("Archived notification: %q", id)
+	return collectNotificationListLocked(), nil
 }
 
 // UnarchiveNotification moves a notification from archive back to active
 func UnarchiveNotification(id string) error {
+	_, err := UnarchiveNotificationWithSnapshot(id)
+	return err
+}
+
+// UnarchiveNotificationWithSnapshot moves a notification from archive back to
+// active and returns the post-mutation NotificationList snapshot captured under
+// the notification write lock.
+func UnarchiveNotificationWithSnapshot(id string) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return invalidNotificationInput(err)
+		return nil, invalidNotificationInput(err)
 	}
 
 	src := filepath.Join(notificationsArchiveDir, id)
 	dst := filepath.Join(notificationsDir, id)
 
-	// Check if source file exists
-	if _, err := os.Stat(src); os.IsNotExist(err) {
-		return fmt.Errorf("archived notification not found: %s", id)
+	// Verify source exists and is a regular file (reject symlinks/directories).
+	if err := ensureRegularNotificationFile(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("archived notification not found: %s", id)
+		}
+		return nil, err
 	}
 
 	// #nosec G301 - Unraid standard permissions (0755 for directories)
 	if err := os.MkdirAll(notificationsDir, 0755); err != nil {
-		return fmt.Errorf("failed to create notifications directory: %w", err)
+		return nil, fmt.Errorf("failed to create notifications directory: %w", err)
+	}
+
+	if dstInfo, err := os.Lstat(dst); err == nil && !dstInfo.Mode().IsRegular() {
+		return nil, invalidNotificationInput(errors.New("unread notification target is not a regular file"))
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to inspect unread notification target: %w", err)
 	}
 
 	if err := os.Rename(src, dst); err != nil {
-		logger.Error("Failed to unarchive notification %s: %v", id, err)
-		return fmt.Errorf("failed to unarchive notification: %w", err)
+		logger.Error("Failed to unarchive notification %q: %v", id, err)
+		return nil, fmt.Errorf("failed to unarchive notification: %w", err)
 	}
 
-	logger.Info("Unarchived notification: %s", id)
-	return nil
+	logger.Info("Unarchived notification: %q", id)
+	return collectNotificationListLocked(), nil
 }
 
 // DeleteNotification deletes a notification file
 func DeleteNotification(id string, isArchived bool) error {
+	_, err := DeleteNotificationWithSnapshot(id, isArchived)
+	return err
+}
+
+// DeleteNotificationWithSnapshot deletes a notification file and returns the
+// post-mutation NotificationList snapshot captured under the notification write
+// lock.
+func DeleteNotificationWithSnapshot(id string, isArchived bool) (*dto.NotificationList, error) {
 	notificationWriteMu.Lock()
 	defer notificationWriteMu.Unlock()
 
 	// Validate notification ID to prevent path traversal
 	if err := validateNotificationID(id); err != nil {
-		return invalidNotificationInput(err)
+		return nil, invalidNotificationInput(err)
 	}
 
 	dir := notificationsDir
@@ -324,18 +403,21 @@ func DeleteNotification(id string, isArchived bool) error {
 	}
 	path := filepath.Join(dir, id)
 
-	// Check if file exists
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		return fmt.Errorf("notification not found: %s", id)
+	// Verify target exists and is a regular file (reject symlinks/directories).
+	if err := ensureRegularNotificationFile(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("notification not found: %s", id)
+		}
+		return nil, err
 	}
 
 	if err := os.Remove(path); err != nil {
-		logger.Error("Failed to delete notification %s: %v", id, err)
-		return fmt.Errorf("failed to delete notification: %w", err)
+		logger.Error("Failed to delete notification %q: %v", id, err)
+		return nil, fmt.Errorf("failed to delete notification: %w", err)
 	}
 
-	logger.Info("Deleted notification: %s", id)
-	return nil
+	logger.Info("Deleted notification: %q", id)
+	return collectNotificationListLocked(), nil
 }
 
 // ArchiveAllNotifications archives all unread notifications
@@ -361,6 +443,17 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 
 	files, err := os.ReadDir(notificationsDir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			snapshot := collectNotificationListLocked()
+			return &dto.NotificationBulkResponse{
+				Message:       "All notifications archived successfully",
+				AffectedCount: 0,
+				SkippedCount:  0,
+				Overview:      snapshot.Overview,
+				Timestamp:     snapshot.Timestamp,
+				Snapshot:      snapshot,
+			}, nil
+		}
 		return nil, fmt.Errorf("failed to read notifications directory: %w", err)
 	}
 
@@ -378,6 +471,9 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 		}
 
 		src := filepath.Join(notificationsDir, file.Name())
+		if !isRegularNotificationFile(src) {
+			continue
+		}
 		if wantImportance != "" {
 			parsed := collectors.ParseNotificationFile(src, "unread")
 			if parsed == nil || lib.NormalizeNotificationImportance(parsed.Importance) != wantImportance {
@@ -387,7 +483,7 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 
 		dst := filepath.Join(notificationsArchiveDir, file.Name())
 		if err := archiveOrRemove(src, dst); err != nil {
-			logger.Warning("Failed to archive %s: %v", file.Name(), err)
+			logger.Warning("Failed to archive %q: %v", file.Name(), err)
 			skipped++
 			continue
 		}
@@ -402,6 +498,7 @@ func ArchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulkRe
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,
 		Timestamp:     snapshot.Timestamp,
+		Snapshot:      snapshot,
 	}, nil
 }
 
@@ -432,6 +529,7 @@ func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulk
 				SkippedCount:  0,
 				Overview:      snapshot.Overview,
 				Timestamp:     snapshot.Timestamp,
+				Snapshot:      snapshot,
 			}, nil
 		}
 		return nil, fmt.Errorf("failed to read archive directory: %w", err)
@@ -451,6 +549,9 @@ func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulk
 		}
 
 		src := filepath.Join(notificationsArchiveDir, file.Name())
+		if !isRegularNotificationFile(src) {
+			continue
+		}
 		if wantImportance != "" {
 			parsed := collectors.ParseNotificationFile(src, "archive")
 			if parsed == nil || lib.NormalizeNotificationImportance(parsed.Importance) != wantImportance {
@@ -459,18 +560,18 @@ func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulk
 		}
 
 		dst := filepath.Join(notificationsDir, file.Name())
-		if _, err := os.Stat(dst); err == nil {
+		if _, err := os.Lstat(dst); err == nil {
 			// Skip creation-time archive copy whose ID is still present in unread/.
 			skipped++
 			continue
 		} else if !os.IsNotExist(err) {
-			logger.Warning("Failed to inspect unread notification %s: %v", file.Name(), err)
+			logger.Warning("Failed to inspect unread notification %q: %v", file.Name(), err)
 			skipped++
 			continue
 		}
 
 		if err := os.Rename(src, dst); err != nil {
-			logger.Warning("Failed to unarchive %s: %v", file.Name(), err)
+			logger.Warning("Failed to unarchive %q: %v", file.Name(), err)
 			skipped++
 			continue
 		}
@@ -485,6 +586,7 @@ func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulk
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,
 		Timestamp:     snapshot.Timestamp,
+		Snapshot:      snapshot,
 	}, nil
 }
 
@@ -505,6 +607,7 @@ func PurgeArchivedNotifications() (*dto.NotificationBulkResponse, error) {
 				SkippedCount:  0,
 				Overview:      snapshot.Overview,
 				Timestamp:     snapshot.Timestamp,
+				Snapshot:      snapshot,
 			}, nil
 		}
 		return nil, fmt.Errorf("failed to read archive directory: %w", err)
@@ -518,8 +621,11 @@ func PurgeArchivedNotifications() (*dto.NotificationBulkResponse, error) {
 		}
 
 		target := filepath.Join(notificationsArchiveDir, file.Name())
+		if !isRegularNotificationFile(target) {
+			continue
+		}
 		if err := os.Remove(target); err != nil {
-			logger.Warning("Failed to remove archived notification %s: %v", file.Name(), err)
+			logger.Warning("Failed to remove archived notification %q: %v", file.Name(), err)
 			skipped++
 			continue
 		}
@@ -534,6 +640,7 @@ func PurgeArchivedNotifications() (*dto.NotificationBulkResponse, error) {
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,
 		Timestamp:     snapshot.Timestamp,
+		Snapshot:      snapshot,
 	}, nil
 }
 
@@ -586,7 +693,8 @@ func ArchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, er
 		src := filepath.Join(notificationsDir, id)
 		dst := filepath.Join(notificationsArchiveDir, id)
 
-		if _, err := os.Stat(src); err != nil {
+		info, err := os.Lstat(src)
+		if err != nil {
 			failed++
 			msg := "notification not found"
 			if !os.IsNotExist(err) {
@@ -599,9 +707,18 @@ func ArchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, er
 			})
 			continue
 		}
+		if !info.Mode().IsRegular() {
+			failed++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: "notification target is not a regular file",
+			})
+			continue
+		}
 
 		if err := archiveOrRemove(src, dst); err != nil {
-			logger.Warning("Failed to archive notification %s in batch: %v", id, err)
+			logger.Warning("Failed to archive notification %q in batch: %v", id, err)
 			failed++
 			results = append(results, dto.NotificationBatchItemResult{
 				ID:      id,
@@ -627,6 +744,7 @@ func ArchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, er
 		Results:   results,
 		Overview:  snapshot.Overview,
 		Timestamp: snapshot.Timestamp,
+		Snapshot:  snapshot,
 	}, nil
 }
 
@@ -655,7 +773,7 @@ func UnarchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, 
 		src := filepath.Join(notificationsArchiveDir, id)
 		dst := filepath.Join(notificationsDir, id)
 
-		if _, err := os.Stat(dst); err == nil {
+		if _, err := os.Lstat(dst); err == nil {
 			skipped++
 			results = append(results, dto.NotificationBatchItemResult{
 				ID:      id,
@@ -673,7 +791,8 @@ func UnarchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, 
 			continue
 		}
 
-		if _, err := os.Stat(src); err != nil {
+		info, err := os.Lstat(src)
+		if err != nil {
 			failed++
 			msg := "archived notification not found"
 			if !os.IsNotExist(err) {
@@ -686,9 +805,18 @@ func UnarchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, 
 			})
 			continue
 		}
+		if !info.Mode().IsRegular() {
+			failed++
+			results = append(results, dto.NotificationBatchItemResult{
+				ID:      id,
+				Status:  "failed",
+				Message: "archived notification target is not a regular file",
+			})
+			continue
+		}
 
 		if err := os.Rename(src, dst); err != nil {
-			logger.Warning("Failed to unarchive notification %s in batch: %v", id, err)
+			logger.Warning("Failed to unarchive notification %q in batch: %v", id, err)
 			failed++
 			results = append(results, dto.NotificationBatchItemResult{
 				ID:      id,
@@ -714,6 +842,7 @@ func UnarchiveNotificationsBatch(ids []string) (*dto.NotificationBatchResponse, 
 		Results:   results,
 		Overview:  snapshot.Overview,
 		Timestamp: snapshot.Timestamp,
+		Snapshot:  snapshot,
 	}, nil
 }
 
@@ -841,9 +970,21 @@ func writeFileAtomic(dir, name string, content []byte) error {
 // copy, and neither risk is worth taking blind.
 func archiveOrRemove(src, dst string) error {
 	if _, err := os.Stat(dst); err == nil {
+		linfo, lerr := os.Lstat(dst)
+		if lerr != nil {
+			return lerr
+		}
+		if !linfo.Mode().IsRegular() {
+			return invalidNotificationInput(errors.New("archive destination is not a regular file"))
+		}
 		return os.Remove(src)
 	} else if !os.IsNotExist(err) {
 		return err
+	}
+	if _, lerr := os.Lstat(dst); lerr == nil {
+		return invalidNotificationInput(errors.New("archive destination is not a regular file"))
+	} else if !os.IsNotExist(lerr) {
+		return lerr
 	}
 	return os.Rename(src, dst)
 }

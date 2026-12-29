@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
@@ -573,5 +574,135 @@ func TestNotificationWriteEndpoints_ObeyADR0005WriteLock(t *testing.T) {
 		if rr.Code != http.StatusOK {
 			t.Errorf("GET %s under write lock: status = %d, want 200", path, rr.Code)
 		}
+	}
+}
+
+func TestCreateNotification_StrictJSONAndNullByteRejection(t *testing.T) {
+	server, _, _ := setupNotificationParityEnv(t)
+
+	// Unknown JSON field (e.g. camelCase ifUnique instead of if_unique) -> 400 Bad Request.
+	reqUnknown := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"title":"x","ifUnique":true}`))
+	rrUnknown := httptest.NewRecorder()
+	server.router.ServeHTTP(rrUnknown, reqUnknown)
+	if rrUnknown.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field status = %d, want 400 (body=%s)", rrUnknown.Code, rrUnknown.Body.String())
+	}
+
+	// Null byte in field -> 400 Bad Request.
+	reqNull := httptest.NewRequest(http.MethodPost, "/api/v1/notifications", strings.NewReader(`{"title":"Test","description":"bad\u0000desc","importance":"info"}`))
+	rrNull := httptest.NewRecorder()
+	server.router.ServeHTTP(rrNull, reqNull)
+	if rrNull.Code != http.StatusBadRequest {
+		t.Fatalf("null byte status = %d, want 400 (body=%s)", rrNull.Code, rrNull.Body.String())
+	}
+}
+
+func TestSingleNotificationMutations_InvalidIDReturns400(t *testing.T) {
+	server, _, _ := setupNotificationParityEnv(t)
+
+	cases := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/notifications/missing-ext/archive"},
+		{http.MethodPost, "/api/v1/notifications/missing-ext/unarchive"},
+		{http.MethodDelete, "/api/v1/notifications/missing-ext"},
+		{http.MethodPost, "/api/v1/notifications/.notify/archive"},
+		{http.MethodPost, "/api/v1/notifications/.notify/unarchive"},
+		{http.MethodDelete, "/api/v1/notifications/.notify"},
+	}
+	for _, tc := range cases {
+		rr := httptest.NewRecorder()
+		server.router.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
+		if rr.Code != http.StatusBadRequest {
+			t.Errorf("%s %s status = %d, want 400 (body=%s)", tc.method, tc.path, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestArchiveAllNotifications_MissingUnreadDirReturns200(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingUnread := filepath.Join(tmpDir, "does-not-exist")
+	archiveDir := filepath.Join(tmpDir, "archive")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	restore := controllers.SetNotificationDirsForTest(missingUnread, archiveDir)
+	t.Cleanup(restore)
+
+	server, _ := setupTestServer()
+	rr := httptest.NewRecorder()
+	server.router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/archive/all", nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	var resp dto.NotificationBulkResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.AffectedCount != 0 || resp.SkippedCount != 0 {
+		t.Errorf("unexpected counts: %+v", resp)
+	}
+}
+
+func TestRefreshNotificationsCache_PublishesToHubAndGuardsStaleOverwrite(t *testing.T) {
+	server, _, _ := setupNotificationParityEnv(t)
+	if server.ctx.Hub == nil {
+		server.ctx.Hub = domain.NewEventBus(16)
+	}
+
+	sub := server.ctx.Hub.Sub(constants.TopicNotificationsUpdate.Name)
+	defer server.ctx.Hub.Unsub(sub)
+
+	t1 := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Second)
+	t3 := t2.Add(5 * time.Second)
+
+	newer := &dto.NotificationList{
+		Overview:      dto.NotificationOverview{Unread: dto.NotificationCounts{Alert: 1, Total: 1}},
+		Notifications: []dto.Notification{{ID: "new.notify", Type: "unread", Importance: "alert"}},
+		Timestamp:     t2,
+	}
+	stale := &dto.NotificationList{
+		Overview:      dto.NotificationOverview{Unread: dto.NotificationCounts{Info: 1, Total: 1}},
+		Notifications: []dto.Notification{{ID: "old.notify", Type: "unread", Importance: "info"}},
+		Timestamp:     t1,
+	}
+	newest := &dto.NotificationList{
+		Overview:      dto.NotificationOverview{Unread: dto.NotificationCounts{Warning: 1, Total: 1}},
+		Notifications: []dto.Notification{{ID: "newest.notify", Type: "unread", Importance: "warning"}},
+		Timestamp:     t3,
+	}
+
+	// Installing a precomputed snapshot stores it immediately without re-scanning disk
+	// and publishes it to TopicNotificationsUpdate for WebSocket consumers.
+	got := server.RefreshNotificationsCache(newer)
+	if got != newer || server.GetNotificationsCache() != newer {
+		t.Fatalf("expected RefreshNotificationsCache to install provided snapshot pointer directly")
+	}
+	select {
+	case msg := <-sub:
+		published, ok := msg.(*dto.NotificationList)
+		if !ok || published != newer {
+			t.Fatalf("unexpected Hub event: %#v", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected RefreshNotificationsCache to publish to TopicNotificationsUpdate")
+	}
+
+	// A stale pre-mutation collector snapshot must NOT overwrite the newer cached snapshot.
+	if stored := server.StoreNotificationsCache(stale); stored {
+		t.Fatal("expected stale snapshot to be rejected")
+	}
+	if cur := server.GetNotificationsCache(); cur != newer {
+		t.Fatalf("stale snapshot overwrote cache: got %+v, want %+v", cur, newer)
+	}
+
+	// A strictly newer collector snapshot MUST replace the cached snapshot.
+	if stored := server.StoreNotificationsCache(newest); !stored {
+		t.Fatal("expected newer snapshot to be stored")
+	}
+	if cur := server.GetNotificationsCache(); cur != newest {
+		t.Fatalf("newer snapshot not stored: got %+v, want %+v", cur, newest)
 	}
 }

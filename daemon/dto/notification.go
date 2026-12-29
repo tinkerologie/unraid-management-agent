@@ -48,11 +48,12 @@ type NotificationCreateRequest struct {
 
 // NotificationCreateResponse represents the result of creating a notification.
 type NotificationCreateResponse struct {
-	Created      bool   `json:"created" example:"true"`
-	Deduplicated bool   `json:"deduplicated,omitempty" example:"false"`
-	ID           string `json:"id,omitempty" example:"Array_Started_1751500000.notify"`
-	ExistingID   string `json:"existing_id,omitempty" example:"Array_Started_1751500000.notify"`
-	Message      string `json:"message" example:"Notification created successfully"`
+	Created      bool              `json:"created" example:"true"`
+	Deduplicated bool              `json:"deduplicated,omitempty" example:"false"`
+	ID           string            `json:"id,omitempty" example:"Array_Started_1751500000.notify"`
+	ExistingID   string            `json:"existing_id,omitempty" example:"Array_Started_1751500000.notify"`
+	Message      string            `json:"message" example:"Notification created successfully"`
+	Snapshot     *NotificationList `json:"-"`
 }
 
 // NotificationBulkFilterRequest represents an optional importance filter for bulk operations.
@@ -67,6 +68,7 @@ type NotificationBulkResponse struct {
 	SkippedCount  int                  `json:"skipped_count" example:"0"`
 	Overview      NotificationOverview `json:"overview"`
 	Timestamp     time.Time            `json:"timestamp"`
+	Snapshot      *NotificationList    `json:"-"`
 }
 
 // NotificationBatchRequest represents a batch notification archive or unarchive request.
@@ -89,6 +91,7 @@ type NotificationBatchResponse struct {
 	Results   []NotificationBatchItemResult `json:"results"`
 	Overview  NotificationOverview          `json:"overview"`
 	Timestamp time.Time                     `json:"timestamp"`
+	Snapshot  *NotificationList             `json:"-"`
 }
 
 // WarningsAndAlertsResponse represents the deduplicated unread warnings and alerts view.

@@ -1745,9 +1745,9 @@ func TestArchiveNotificationEndpointActual(t *testing.T) {
 	rr := httptest.NewRecorder()
 	server.router.ServeHTTP(rr, req)
 
-	// Should return error for nonexistent notification
-	if status := rr.Code; status != http.StatusOK && status != http.StatusNotFound && status != http.StatusInternalServerError {
-		t.Errorf("handler returned unexpected status code: got %v", status)
+	// Should return 400 Bad Request for invalid notification ID (missing .notify suffix)
+	if status := rr.Code; status != http.StatusBadRequest {
+		t.Errorf("handler returned unexpected status code: got %v, want %v", status, http.StatusBadRequest)
 	}
 }
 
@@ -1762,9 +1762,9 @@ func TestUnarchiveNotificationEndpointActual(t *testing.T) {
 	rr := httptest.NewRecorder()
 	server.router.ServeHTTP(rr, req)
 
-	// Should return error for nonexistent notification
-	if status := rr.Code; status != http.StatusOK && status != http.StatusNotFound && status != http.StatusInternalServerError {
-		t.Errorf("handler returned unexpected status code: got %v", status)
+	// Should return 400 Bad Request for invalid notification ID (missing .notify suffix)
+	if status := rr.Code; status != http.StatusBadRequest {
+		t.Errorf("handler returned unexpected status code: got %v, want %v", status, http.StatusBadRequest)
 	}
 }
 
@@ -1779,9 +1779,9 @@ func TestDeleteNotificationEndpointActual(t *testing.T) {
 	rr := httptest.NewRecorder()
 	server.router.ServeHTTP(rr, req)
 
-	// Should return error for nonexistent notification
-	if status := rr.Code; status != http.StatusOK && status != http.StatusNotFound && status != http.StatusInternalServerError {
-		t.Errorf("handler returned unexpected status code: got %v", status)
+	// Should return 400 Bad Request for invalid notification ID (missing .notify suffix)
+	if status := rr.Code; status != http.StatusBadRequest {
+		t.Errorf("handler returned unexpected status code: got %v, want %v", status, http.StatusBadRequest)
 	}
 }
 

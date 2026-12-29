@@ -51,17 +51,19 @@ volumes:
 
 ### System Metrics
 
-| Metric                           | Type  | Labels                           | Description                                                             |
-| -------------------------------- | ----- | -------------------------------- | ----------------------------------------------------------------------- |
-| `unraid_system_info`             | Gauge | hostname, version, agent_version | Unraid system information (always 1)                                    |
-| `unraid_cpu_usage_percent`       | Gauge | -                                | CPU usage percentage (0-100)                                            |
-| `unraid_cpu_temperature_celsius` | Gauge | -                                | CPU temperature in Celsius                                              |
-| `unraid_memory_used_bytes`       | Gauge | -                                | Memory used in bytes                                                    |
-| `unraid_memory_total_bytes`      | Gauge | -                                | Total memory in bytes                                                   |
-| `unraid_memory_usage_percent`    | Gauge | -                                | Memory usage percentage (0-100)                                         |
-| `unraid_system_uptime_seconds`   | Gauge | -                                | System uptime in seconds                                                |
-| `unraid_cpu_power_watts`         | Gauge | -                                | CPU package power consumption in watts (Intel RAPL, 0 when unavailable) |
-| `unraid_dram_power_watts`        | Gauge | -                                | DRAM power consumption in watts (Intel RAPL, 0 when unavailable)        |
+| Metric                           | Type  | Labels                           | Description                                                                       |
+| -------------------------------- | ----- | -------------------------------- | --------------------------------------------------------------------------------- |
+| `unraid_system_info`             | Gauge | hostname, version, agent_version | Unraid system information (always 1)                                              |
+| `unraid_cpu_usage_percent`       | Gauge | -                                | CPU usage percentage (0-100)                                                      |
+| `unraid_cpu_temperature_celsius` | Gauge | -                                | CPU temperature in Celsius                                                        |
+| `unraid_memory_used_bytes`       | Gauge | -                                | Memory used in bytes                                                              |
+| `unraid_memory_total_bytes`      | Gauge | -                                | Total memory in bytes                                                             |
+| `unraid_memory_usage_percent`    | Gauge | -                                | Memory usage percentage (0-100)                                                   |
+| `unraid_system_uptime_seconds`   | Gauge | -                                | System uptime in seconds                                                          |
+| `unraid_cpu_power_watts`         | Gauge | -                                | CPU package power consumption in watts (Intel RAPL, 0 when unavailable)           |
+| `unraid_dram_power_watts`        | Gauge | -                                | DRAM power consumption in watts (Intel RAPL, 0 when unavailable)                  |
+| `unraid_system_safe_mode`        | Gauge | -                                | System booted in safe mode (1=safe mode, 0=normal; omitted when unavailable)      |
+| `unraid_system_config_valid`     | Gauge | -                                | Unraid boot configuration validity (1=valid, 0=invalid; omitted when unavailable) |
 
 Only `unraid_system_info` has the `hostname` label. The other families in this document do not have it.
 
@@ -78,6 +80,10 @@ Only `unraid_system_info` has the `hostname` label. The other families in this d
 | `unraid_parity_valid`                            | Gauge | -      | Parity valid (0=invalid, 1=valid)                                               |
 | `unraid_parity_check_running`                    | Gauge | -      | 1 for any non-empty parity check status except `IDLE` or `idle`, else 0         |
 | `unraid_parity_check_progress`                   | Gauge | -      | Parity check progress (0-100)                                                   |
+| `unraid_array_disabled_disks`                    | Gauge | -      | Number of disabled disks in the array                                           |
+| `unraid_array_invalid_disks`                     | Gauge | -      | Number of invalid disks in the array                                            |
+| `unraid_array_missing_disks`                     | Gauge | -      | Number of missing disks in the array                                            |
+| `unraid_array_unmountable_disks`                 | Gauge | -      | Number of unmountable disks in the array                                        |
 
 ### Disk Metrics
 
@@ -348,7 +354,7 @@ Check collector intervals in plugin settings. Increase scrape frequency or decre
 ---
 
 **Last Updated**: January 2026  
-**Metrics Count**: 62 application families (61 `unraid_` families and one `mcp_` family)
+**Metrics Count**: 68 application families (67 `unraid_` families and one `mcp_` family)
 
 The endpoint also exposes the Go runtime (`go_*`) and process (`process_*`) families. The count does not include them.
 

@@ -52,10 +52,60 @@ func notificationToolError(msg string) (*mcp.CallToolResult, any, error) {
 	return res, nil, nil
 }
 
-func (s *Server) refreshNotificationsCache() {
+func (s *Server) refreshNotificationsCache(snapshot *dto.NotificationList) {
 	if apiServer, ok := s.cacheProvider.(*api.Server); ok {
-		apiServer.RefreshNotificationsCache()
+		apiServer.RefreshNotificationsCache(snapshot)
 	}
+}
+
+type notificationMutationArgs struct {
+	IDs        []string
+	All        bool
+	Importance string
+	Confirm    bool
+}
+
+func (s *Server) handleBulkOrBatchNotificationTool(
+	toolName, verb, gerund string,
+	args notificationMutationArgs,
+	batchFn func([]string) (*dto.NotificationBatchResponse, error),
+	bulkFn func(string) (*dto.NotificationBulkResponse, error),
+) (*mcp.CallToolResult, any, error) {
+	hasIDs := args.IDs != nil
+	if hasIDs && args.All {
+		return notificationToolError("Specify either 'ids' or 'all=true', not both")
+	}
+	if !hasIDs && !args.All {
+		return notificationToolError("Specify either 'ids' (1-200 notification IDs) or 'all=true'")
+	}
+
+	if hasIDs {
+		if strings.TrimSpace(args.Importance) != "" {
+			return notificationToolError("'importance' filter is only supported when all=true")
+		}
+		logger.Info("MCP: %s(batch=%d)", toolName, len(args.IDs))
+		res, err := batchFn(args.IDs)
+		if err != nil {
+			logger.Error("MCP: %s batch failed: %v", toolName, err)
+			return notificationToolError(fmt.Sprintf("Failed to %s notifications: %v", verb, err))
+		}
+		s.refreshNotificationsCache(res.Snapshot)
+		return jsonResult(res)
+	}
+
+	if !args.Confirm {
+		return textResult(fmt.Sprintf("%s all notifications requires confirm=true. Set confirm=true to proceed.", gerund)), nil, nil
+	}
+
+	importance := strings.TrimSpace(args.Importance)
+	logger.Info("MCP: %s(all=true, importance=%q)", toolName, importance)
+	res, err := bulkFn(importance)
+	if err != nil {
+		logger.Error("MCP: %s all failed: %v", toolName, err)
+		return notificationToolError(fmt.Sprintf("Failed to %s all notifications: %v", verb, err))
+	}
+	s.refreshNotificationsCache(res.Snapshot)
+	return jsonResult(res)
 }
 
 // registerNotificationTools registers the read/write notification parity MCP tools.
@@ -113,7 +163,7 @@ func (s *Server) registerNotificationTools() {
 			return notificationToolError("Importance is required (must be alert, warning, normal, or info)")
 		}
 
-		logger.Info("MCP: create_notification(importance=%s, if_unique=%v)", args.Importance, args.IfUnique)
+		logger.Info("MCP: create_notification(importance=%q, if_unique=%v)", args.Importance, args.IfUnique)
 
 		res, err := controllers.CreateNotificationWithOptions(
 			args.Title,
@@ -128,7 +178,7 @@ func (s *Server) registerNotificationTools() {
 			return notificationToolError(fmt.Sprintf("Failed to create notification: %v", err))
 		}
 		if res.Created {
-			s.refreshNotificationsCache()
+			s.refreshNotificationsCache(res.Snapshot)
 		}
 		return jsonResult(res)
 	})
@@ -141,41 +191,14 @@ func (s *Server) registerNotificationTools() {
 			DestructiveHint: new(false),
 		},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args archiveNotificationsArgs) (*mcp.CallToolResult, any, error) {
-		hasIDs := args.IDs != nil
-		if hasIDs && args.All {
-			return notificationToolError("Specify either 'ids' or 'all=true', not both")
-		}
-		if !hasIDs && !args.All {
-			return notificationToolError("Specify either 'ids' (1-200 notification IDs) or 'all=true'")
-		}
-
-		if hasIDs {
-			if strings.TrimSpace(args.Importance) != "" {
-				return notificationToolError("'importance' filter is only supported when all=true")
-			}
-			logger.Info("MCP: archive_notifications(batch=%d)", len(args.IDs))
-			res, err := controllers.ArchiveNotificationsBatch(args.IDs)
-			if err != nil {
-				logger.Error("MCP: archive_notifications batch failed: %v", err)
-				return notificationToolError(fmt.Sprintf("Failed to archive notifications: %v", err))
-			}
-			s.refreshNotificationsCache()
-			return jsonResult(res)
-		}
-
-		if !args.Confirm {
-			return textResult("Archiving all notifications requires confirm=true. Set confirm=true to proceed."), nil, nil
-		}
-
-		importance := strings.TrimSpace(args.Importance)
-		logger.Info("MCP: archive_notifications(all=true, importance=%q)", importance)
-		res, err := controllers.ArchiveAllNotificationsFiltered(importance)
-		if err != nil {
-			logger.Error("MCP: archive_notifications all failed: %v", err)
-			return notificationToolError(fmt.Sprintf("Failed to archive all notifications: %v", err))
-		}
-		s.refreshNotificationsCache()
-		return jsonResult(res)
+		return s.handleBulkOrBatchNotificationTool(
+			"archive_notifications",
+			"archive",
+			"Archiving",
+			notificationMutationArgs(args),
+			controllers.ArchiveNotificationsBatch,
+			controllers.ArchiveAllNotificationsFiltered,
+		)
 	})
 
 	addWriteTool(s, &mcp.Tool{
@@ -186,41 +209,14 @@ func (s *Server) registerNotificationTools() {
 			DestructiveHint: new(false),
 		},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args unarchiveNotificationsArgs) (*mcp.CallToolResult, any, error) {
-		hasIDs := args.IDs != nil
-		if hasIDs && args.All {
-			return notificationToolError("Specify either 'ids' or 'all=true', not both")
-		}
-		if !hasIDs && !args.All {
-			return notificationToolError("Specify either 'ids' (1-200 notification IDs) or 'all=true'")
-		}
-
-		if hasIDs {
-			if strings.TrimSpace(args.Importance) != "" {
-				return notificationToolError("'importance' filter is only supported when all=true")
-			}
-			logger.Info("MCP: unarchive_notifications(batch=%d)", len(args.IDs))
-			res, err := controllers.UnarchiveNotificationsBatch(args.IDs)
-			if err != nil {
-				logger.Error("MCP: unarchive_notifications batch failed: %v", err)
-				return notificationToolError(fmt.Sprintf("Failed to unarchive notifications: %v", err))
-			}
-			s.refreshNotificationsCache()
-			return jsonResult(res)
-		}
-
-		if !args.Confirm {
-			return textResult("Unarchiving all notifications requires confirm=true. Set confirm=true to proceed."), nil, nil
-		}
-
-		importance := strings.TrimSpace(args.Importance)
-		logger.Info("MCP: unarchive_notifications(all=true, importance=%q)", importance)
-		res, err := controllers.UnarchiveAllNotificationsFiltered(importance)
-		if err != nil {
-			logger.Error("MCP: unarchive_notifications all failed: %v", err)
-			return notificationToolError(fmt.Sprintf("Failed to unarchive all notifications: %v", err))
-		}
-		s.refreshNotificationsCache()
-		return jsonResult(res)
+		return s.handleBulkOrBatchNotificationTool(
+			"unarchive_notifications",
+			"unarchive",
+			"Unarchiving",
+			notificationMutationArgs(args),
+			controllers.UnarchiveNotificationsBatch,
+			controllers.UnarchiveAllNotificationsFiltered,
+		)
 	})
 
 	addWriteTool(s, &mcp.Tool{
@@ -241,7 +237,7 @@ func (s *Server) registerNotificationTools() {
 			logger.Error("MCP: delete_archived_notifications failed: %v", err)
 			return notificationToolError(fmt.Sprintf("Failed to delete archived notifications: %v", err))
 		}
-		s.refreshNotificationsCache()
+		s.refreshNotificationsCache(res.Snapshot)
 		return jsonResult(res)
 	})
 }

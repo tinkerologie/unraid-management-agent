@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -516,5 +517,57 @@ func TestCollectNotificationList_ReadsUnreadAndArchiveWithOverview(t *testing.T)
 	// Unread should be sorted newest-first before archived.
 	if list.Notifications[0].ID != "u_warn.notify" || list.Notifications[1].ID != "u_normal.notify" || list.Notifications[2].ID != "a_alert.notify" {
 		t.Errorf("unexpected order: %q, %q, %q", list.Notifications[0].ID, list.Notifications[1].ID, list.Notifications[2].ID)
+	}
+}
+
+func TestParseNotificationFile_RejectsSymlinkDirectoryAndBoundsSize(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Target file outside the notification directory.
+	targetDir := t.TempDir()
+	targetFile := filepath.Join(targetDir, "target.notify")
+	if err := os.WriteFile(targetFile, []byte("timestamp=1751500000\nevent=\"Secret\"\nimportance=\"alert\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink named *.notify must be rejected by ParseNotificationFile and CollectNotificationsFromDir.
+	symlinkPath := filepath.Join(tmpDir, "evil_link.notify")
+	if err := os.Symlink(targetFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseNotificationFile(symlinkPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(symlink) = %+v, want nil", got)
+	}
+
+	// Directory named *.notify must be rejected.
+	dirPath := filepath.Join(tmpDir, "evil_dir.notify")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseNotificationFile(dirPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(dir) = %+v, want nil", got)
+	}
+
+	// CollectNotificationsFromDir skips both symlink and directory.
+	if list := CollectNotificationsFromDir(tmpDir, "unread"); len(list) != 0 {
+		t.Errorf("CollectNotificationsFromDir returned %d items, want 0", len(list))
+	}
+
+	// Oversized file (>256 KiB) has its read bounded to maxNotificationFileSize.
+	bigPath := filepath.Join(tmpDir, "big.notify")
+	bigContent := "timestamp=1751500000\nevent=\"Big\"\nimportance=\"warning\"\ndescription=\"" +
+		strings.Repeat("x", maxNotificationFileSize+4096) + "\"\nlink=\"/AfterLimit\"\n"
+	if err := os.WriteFile(bigPath, []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := ParseNotificationFile(bigPath, "unread")
+	if got == nil {
+		t.Fatal("expected bounded parse of oversized .notify file to succeed")
+	}
+	if got.Title != "Big" || got.Importance != "warning" {
+		t.Errorf("unexpected parsed fields: %+v", got)
+	}
+	if got.Link != "" {
+		t.Errorf("expected link past %d byte limit to not be read, got %q", maxNotificationFileSize, got.Link)
 	}
 }
