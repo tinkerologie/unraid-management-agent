@@ -2123,6 +2123,55 @@ curl -H "Authorization: Bearer $TOKEN" -o plex.png http://192.168.20.21:8043/api
 
 ---
 
+### GET /docker/{id}/logs/stream
+
+Stream live stdout/stderr (or TTY) logs from a Docker container over Server-Sent Events (`text/event-stream`).
+
+**Path Parameters**:
+
+| Parameter | Type   | Required | Description          | Examples               |
+| --------- | ------ | -------- | -------------------- | ---------------------- |
+| `id`      | string | Yes      | Container ID or name | `plex`, `fedcb3e1ba1f` |
+
+**Query Parameters**:
+
+| Parameter    | Type    | Required | Description                                                                        | Default |
+| ------------ | ------- | -------- | ---------------------------------------------------------------------------------- | ------- |
+| `lines`      | integer | No       | Initial tail lines (`0`-`500`; `0` streams new output only)                        | `50`    |
+| `since`      | string  | No       | Only logs since this timestamp (RFC3339/RFC3339Nano or non-negative Unix seconds)  | —       |
+| `timestamps` | boolean | No       | Include parsed RFC3339Nano `timestamp` field on each `event: log` (`true`/`false`) | `false` |
+
+**Response Headers**:
+
+- `Content-Type: text/event-stream`
+- `Cache-Control: no-cache`
+- `Connection: keep-alive`
+- `X-Accel-Buffering: no`
+
+**SSE Event Types**:
+
+- `event: log` — JSON object `{"stream":"stdout"|"stderr"|"tty","line":"...","timestamp":"...","truncated":true}` (`timestamp` is present when `timestamps=true`; `truncated` is included only when a line exceeds 64 KiB and is safely truncated at a UTF-8 boundary)
+- `event: heartbeat` — Periodic keepalive every 20 seconds: `{"timestamp":"2026-05-01T10:00:20Z"}`
+- `event: eof` — Emitted after flushing any trailing partial line when the container log stream ends: `{"reason":"stream_ended","timestamp":"2026-05-01T10:01:00Z"}`
+- `event: error` — Emitted if a daemon or stream read error occurs after streaming begins: `{"error":"...","timestamp":"2026-05-01T10:01:00Z"}`
+
+**Pre-Stream Error Responses** (`application/json` `dto.Response`):
+
+- `400 Bad Request` — Invalid container reference or query parameter
+- `401 Unauthorized` — Missing or invalid Bearer token when `API_TOKEN` is configured
+- `404 Not Found` — Container not found
+- `429 Too Many Requests` — Global concurrent SSE stream limit (`16`, shared with `GET /logs/{filename}/stream`) reached
+- `500 Internal Server Error` — Failed to open Docker container log stream
+
+**Example**:
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  "http://192.168.20.21:8043/api/v1/docker/plex/logs/stream?lines=50&timestamps=true"
+```
+
+---
+
 ### POST /docker/{id}/start
 
 Start a Docker container.
@@ -3484,6 +3533,53 @@ Retrieve a specific log file by filename.
   "message": "Log file not found: unknown.log",
   "timestamp": "2025-11-28T12:00:00+10:00"
 }
+```
+
+---
+
+### GET /logs/{filename}/stream
+
+Stream an initial tail followed by live appended lines from an allowlisted Unraid system or plugin log file over Server-Sent Events (`text/event-stream`).
+
+**Path Parameters**:
+
+| Parameter  | Type   | Required | Description                                | Examples               |
+| ---------- | ------ | -------- | ------------------------------------------ | ---------------------- |
+| `filename` | string | Yes      | Log filename from the known-logs allowlist | `syslog`, `docker.log` |
+
+**Query Parameters**:
+
+| Parameter | Type    | Required | Description                                                  | Default |
+| --------- | ------- | -------- | ------------------------------------------------------------ | ------- |
+| `lines`   | integer | No       | Initial tail lines (`0`-`500`; `0` streams new appends only) | `50`    |
+
+**Response Headers**:
+
+- `Content-Type: text/event-stream`
+- `Cache-Control: no-cache`
+- `Connection: keep-alive`
+- `X-Accel-Buffering: no`
+
+**SSE Event Types**:
+
+- `event: log` — JSON object `{"line":"...","truncated":true}` (`truncated` is included only when a line exceeds 64 KiB and is safely truncated at a UTF-8 boundary)
+- `event: heartbeat` — Periodic keepalive every 20 seconds: `{"timestamp":"2026-05-01T10:00:20Z"}`
+- `event: rotated` — Emitted when the watched file is truncated in place (`"reason":"truncated"`) or renamed/replaced (`"reason":"rotated"`): `{"filename":"syslog","reason":"rotated","timestamp":"2026-05-01T10:01:00Z"}`
+- `event: error` — Emitted if a stream error occurs after streaming begins (for example, rotation to a non-regular file): `{"error":"...","timestamp":"2026-05-01T10:01:00Z"}`
+
+**Pre-Stream Error Responses** (`application/json` `dto.Response`):
+
+- `400 Bad Request` — Invalid filename, query parameter, or non-regular file target
+- `401 Unauthorized` — Missing or invalid Bearer token when `API_TOKEN` is configured
+- `404 Not Found` — Log file not in the known-logs allowlist or missing on disk
+- `429 Too Many Requests` — Global concurrent SSE stream limit (`16`, shared with `GET /docker/{id}/logs/stream`) reached
+- `500 Internal Server Error` — Failed to open or inspect the log file
+
+**Example**:
+
+```bash
+curl -N -H "Authorization: Bearer $TOKEN" \
+  "http://192.168.20.21:8043/api/v1/logs/syslog/stream?lines=50"
 ```
 
 ---

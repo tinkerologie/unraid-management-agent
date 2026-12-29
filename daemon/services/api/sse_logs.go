@@ -29,6 +29,7 @@ const (
 	sseEventLog       = "log"
 	sseEventHeartbeat = "heartbeat"
 	sseEventRotated   = "rotated"
+	sseEventEOF       = "eof"
 	sseEventError     = "error"
 )
 
@@ -251,6 +252,13 @@ func (sw *sseWriter) SendHeartbeat(ts time.Time) error {
 func (sw *sseWriter) SendRotated(filename, reason string, ts time.Time) error {
 	return sw.SendEvent(sseEventRotated, dto.LogStreamRotated{
 		Filename:  filename,
+		Reason:    reason,
+		Timestamp: ts,
+	})
+}
+
+func (sw *sseWriter) SendEOF(reason string, ts time.Time) error {
+	return sw.SendEvent(sseEventEOF, dto.LogStreamEOF{
 		Reason:    reason,
 		Timestamp: ts,
 	})

@@ -9171,6 +9171,67 @@ paths:
       summary: Get Docker container logs
       tags:
       - Docker
+  /docker/{id}/logs/stream:
+    get:
+      description: 'Streams an initial tail (?lines=0..500, default 50) followed by
+        live stdout/stderr (or TTY) log lines from a Docker container over Server-Sent
+        Events (text/event-stream). Supports optional ?since= and ?timestamps=true
+        query parameters, emits periodic heartbeat keepalives, truncates lines exceeding
+        64 KiB (truncated: true), and emits event: eof when the container log stream
+        ends.'
+      parameters:
+      - description: Container ID or name
+        in: path
+        name: id
+        required: true
+        type: string
+      - default: 50
+        description: Number of initial tail lines (0-500, default 50)
+        in: query
+        maximum: 500
+        minimum: 0
+        name: lines
+        type: integer
+      - description: Only logs since this timestamp (RFC3339/RFC3339Nano or non-negative
+          Unix seconds)
+        in: query
+        name: since
+        type: string
+      - description: Parse and include RFC3339Nano timestamps on each log event (true
+          or false)
+        in: query
+        name: timestamps
+        type: boolean
+      produces:
+      - text/event-stream
+      responses:
+        "200":
+          description: 'Server-Sent Events stream (event: log, heartbeat, eof, error)'
+          schema:
+            type: string
+        "400":
+          description: Invalid container reference or query parameter
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Container not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "429":
+          description: Maximum concurrent SSE log streams reached
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to open Docker container log stream
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Stream Docker container logs live via SSE
+      tags:
+      - Docker
   /docker/{id}/networks/attach:
     post:
       consumes:
@@ -10337,6 +10398,57 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Get specific log file
+      tags:
+      - Logs
+  /logs/{filename}/stream:
+    get:
+      description: 'Streams an initial tail (?lines=0..500, default 50) followed by
+        live appended lines from an allowlisted Unraid system or plugin log file over
+        Server-Sent Events (text/event-stream). Emits periodic heartbeat keepalives,
+        truncates lines exceeding 64 KiB (truncated: true), and detects file truncation
+        or rename rotation (emitting event: rotated).'
+      parameters:
+      - description: Log filename from the known-logs allowlist
+        in: path
+        name: filename
+        required: true
+        type: string
+      - default: 50
+        description: Number of initial tail lines (0-500, default 50)
+        in: query
+        maximum: 500
+        minimum: 0
+        name: lines
+        type: integer
+      produces:
+      - text/event-stream
+      responses:
+        "200":
+          description: 'Server-Sent Events stream (event: log, heartbeat, rotated,
+            error)'
+          schema:
+            type: string
+        "400":
+          description: Invalid filename, query parameter, or non-regular file
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Log file not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "429":
+          description: Maximum concurrent SSE log streams reached
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to open log file
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Stream a system log file live via SSE
       tags:
       - Logs
   /mcp/tool-policy:
