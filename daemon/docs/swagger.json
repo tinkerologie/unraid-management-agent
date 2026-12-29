@@ -3587,6 +3587,12 @@
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
+                    "408": {
+                        "description": "Request canceled",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Internal error reading PCI devices",
                         "schema": {
@@ -3595,6 +3601,12 @@
                     },
                     "503": {
                         "description": "PCI sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "504": {
+                        "description": "Request timed out",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -3625,6 +3637,12 @@
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
+                    "408": {
+                        "description": "Request canceled",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Internal error reading USB devices",
                         "schema": {
@@ -3633,6 +3651,12 @@
                     },
                     "503": {
                         "description": "USB sysfs inventory source unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "504": {
+                        "description": "Request timed out",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }

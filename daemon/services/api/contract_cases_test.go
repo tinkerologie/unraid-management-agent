@@ -1081,7 +1081,7 @@ func hardwareCPUBootContracts() []contractCapture {
 		Version:         "7.3.1",
 		AgentVersion:    "2026.12.01",
 		Uptime:          86400,
-		CPUUsage:        37.5,
+		CPUUsage:        35.2,
 		CPUModel:        "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz",
 		CPUCores:        40,
 		CPUThreads:      80,

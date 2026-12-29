@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
@@ -37,10 +38,92 @@ var (
 	// ErrUSBInventoryUnavailable indicates that the USB sysfs directory cannot be read.
 	ErrUSBInventoryUnavailable = errors.New("usb inventory source unavailable")
 
+	errLspciInFlight = errors.New("lspci: previous invocation has not exited yet; skipped")
+	errLsusbInFlight = errors.New("lsusb: previous invocation has not exited yet; skipped")
+
 	pciFullAddressRe  = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	pciShortAddressRe = regexp.MustCompile(`^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	hexID4Re          = regexp.MustCompile(`^[0-9a-f]{4}$`)
 	lsusbLineRe       = regexp.MustCompile(`^Bus\s+(\d+)\s+Device\s+(\d+):\s+ID\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})(?:\s+(.*))?$`)
+)
+
+type guardedCommandExecFunc func(ctx context.Context, timeout time.Duration, command string, args ...string) (string, <-chan struct{}, error)
+
+// commandInflightGuard ensures at most one guarded subprocess runs at a time
+// and skips subsequent invocations while a previous timed-out child process
+// (e.g. wedged in uninterruptible D-state) has not yet exited.
+type commandInflightGuard struct {
+	mu       sync.Mutex
+	inflight bool
+	done     <-chan struct{}
+	execFn   guardedCommandExecFunc
+	errBusy  error
+}
+
+func (g *commandInflightGuard) busyError(command string) error {
+	if g.errBusy != nil {
+		return g.errBusy
+	}
+	return fmt.Errorf("%s: previous invocation has not exited yet; skipped", command)
+}
+
+func (g *commandInflightGuard) exec(ctx context.Context, timeout time.Duration, command string, args ...string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	g.mu.Lock()
+	if g.inflight {
+		busyErr := g.busyError(command)
+		g.mu.Unlock()
+		return "", busyErr
+	}
+	if g.done != nil {
+		select {
+		case <-g.done:
+			g.done = nil
+		default:
+			busyErr := g.busyError(command)
+			g.mu.Unlock()
+			return "", busyErr
+		}
+	}
+	g.inflight = true
+	execFn := g.execFn
+	if execFn == nil {
+		execFn = lib.ExecCommandStdoutGuarded
+	}
+	g.mu.Unlock()
+
+	output, done, err := execFn(ctx, timeout, command, args...)
+
+	g.mu.Lock()
+	g.inflight = false
+	if done != nil {
+		select {
+		case <-done:
+			g.done = nil
+		default:
+			g.done = done
+		}
+	}
+	g.mu.Unlock()
+
+	return output, err
+}
+
+var (
+	defaultLspciGuard = &commandInflightGuard{
+		execFn:  lib.ExecCommandStdoutGuarded,
+		errBusy: errLspciInFlight,
+	}
+	defaultLsusbGuard = &commandInflightGuard{
+		execFn:  lib.ExecCommandStdoutGuarded,
+		errBusy: errLsusbInFlight,
+	}
 )
 
 // HardwareInventoryOptions configures a HardwareInventoryProvider.
@@ -106,16 +189,14 @@ func defaultRunLspci(ctx context.Context) (string, error) {
 	if !lib.CommandExists("lspci") {
 		return "", errors.New("lspci not found")
 	}
-	out, _, err := lib.ExecCommandStdoutGuarded(ctx, pciUSBCommandTimeout, "lspci", "-Dmm")
-	return out, err
+	return defaultLspciGuard.exec(ctx, pciUSBCommandTimeout, "lspci", "-Dmm")
 }
 
 func defaultRunLsusb(ctx context.Context) (string, error) {
 	if !lib.CommandExists("lsusb") {
 		return "", errors.New("lsusb not found")
 	}
-	out, _, err := lib.ExecCommandStdoutGuarded(ctx, pciUSBCommandTimeout, "lsusb")
-	return out, err
+	return defaultLsusbGuard.exec(ctx, pciUSBCommandTimeout, "lsusb")
 }
 
 // ListPCI reads host PCI devices from sysfs, enriches VFIO configuration status
@@ -344,6 +425,9 @@ func loadLsusbRecords(ctx context.Context, runLsusb func(context.Context) (strin
 			description: strings.TrimSpace(m[5]),
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		logger.Debug("HardwareInventory: error scanning lsusb output: %v", err)
+	}
 	return records, nil
 }
 
@@ -355,7 +439,7 @@ func loadVFIOPciBindings(cfgPath string) map[string][]vfioBindRule {
 	if cfgPath == "" {
 		return nil
 	}
-	data, err := readBoundedNonSymlinkFile(cfgPath, maxVFIOPciCfgBytes)
+	data, err := lib.ReadBoundedRegularFile(cfgPath, maxVFIOPciCfgBytes)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			logger.Debug("HardwareInventory: unable to read %s: %v", cfgPath, err)
@@ -363,6 +447,27 @@ func loadVFIOPciBindings(cfgPath string) map[string][]vfioBindRule {
 		return nil
 	}
 	return parseVFIOPciCfg(bytes.NewReader(data))
+}
+
+// stripUnquotedShellComment removes an inline `#...` comment occurring outside
+// single or double quotes.
+func stripUnquotedShellComment(s string) string {
+	var quote byte
+	for i := range len(s) {
+		ch := s[i]
+		if quote == 0 {
+			if ch == '"' || ch == '\'' {
+				quote = ch
+				continue
+			}
+			if ch == '#' {
+				return s[:i]
+			}
+		} else if ch == quote {
+			quote = 0
+		}
+	}
+	return s
 }
 
 func parseVFIOPciCfg(r io.Reader) map[string][]vfioBindRule {
@@ -378,8 +483,12 @@ func parseVFIOPciCfg(r io.Reader) map[string][]vfioBindRule {
 		if !ok || strings.TrimSpace(key) != "BIND" {
 			continue
 		}
-		val := strings.TrimSpace(rawVal)
-		val = strings.Trim(val, `"'`)
+		val := strings.TrimSpace(stripUnquotedShellComment(rawVal))
+		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+			val = val[1 : len(val)-1]
+		} else {
+			val = strings.Trim(val, `"'`)
+		}
 		for _, tok := range strings.Fields(val) {
 			addrPart, vidPidPart, hasID := strings.Cut(tok, "|")
 			addr := normalizePCIAddress(addrPart)
@@ -396,6 +505,9 @@ func parseVFIOPciCfg(r io.Reader) map[string][]vfioBindRule {
 			}
 			bindings[addr] = append(bindings[addr], rule)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		logger.Debug("HardwareInventory: error scanning vfio-pci.cfg: %v", err)
 	}
 	return bindings
 }
@@ -476,6 +588,9 @@ func loadLspciRecords(ctx context.Context, runLspci func(context.Context) (strin
 		}
 		records[strings.ToLower(rec.PCIID)] = rec
 	}
+	if err := scanner.Err(); err != nil {
+		logger.Debug("HardwareInventory: error scanning lspci output: %v", err)
+	}
 	return records, nil
 }
 
@@ -506,56 +621,9 @@ func readSysfsIOMMUGroup(path string) *int {
 // readBoundedSysfsAttr reads a small regular sysfs attribute file without
 // following a symlink at the attribute leaf or reading unbounded data.
 func readBoundedSysfsAttr(path string) string {
-	data, err := readBoundedNonSymlinkFile(path, maxSysfsAttrBytes)
+	data, err := lib.ReadBoundedRegularFile(path, maxSysfsAttrBytes)
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(data))
-}
-
-// readBoundedNonSymlinkFile reads a regular file up to maxBytes, refusing
-// symlinks (via Lstat), non-regular files (FIFOs, sockets, devices), and
-// files larger than maxBytes.
-func readBoundedNonSymlinkFile(path string, maxBytes int64) ([]byte, error) {
-	linfo, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !linfo.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
-	}
-	if linfo.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-
-	// #nosec G304 -- path is built from configured sysfs/boot roots and validated device entries, never arbitrary user input.
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if closeErr := f.Close(); closeErr != nil {
-			logger.Debug("HardwareInventory: error closing %s: %v", path, closeErr)
-		}
-	}()
-
-	stat, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if !stat.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to read non-regular file: %s", path)
-	}
-	if stat.Size() > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("file exceeds maximum size of %d bytes: %s", maxBytes, path)
-	}
-	return data, nil
 }

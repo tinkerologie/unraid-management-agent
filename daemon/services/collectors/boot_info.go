@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +18,8 @@ import (
 )
 
 const (
-	maxBootVarIniBytes int64 = 1 << 20 // 1 MiB
+	maxBootVarIniBytes    int64  = 1 << 20 // 1 MiB
+	maxBootSizeDefaultMiB uint64 = math.MaxUint64 / (1024 * 1024)
 
 	// GPT partition type GUIDs relevant to Unraid 7.3+ internal boot layouts.
 	gptEFISystemPartitionGUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
@@ -124,13 +126,14 @@ func (p *BootInfoProvider) Get(ctx context.Context) (*dto.SystemBootInfo, error)
 }
 
 func (p *BootInfoProvider) populateFromVarIni(info *dto.SystemBootInfo) {
-	data, err := readBoundedRegularFile(p.varIniPath, maxBootVarIniBytes)
+	data, err := lib.ReadBoundedRegularFile(p.varIniPath, maxBootVarIniBytes)
 	if err != nil {
 		logger.Debug("BootInfo: var.ini unavailable (%s): %v", p.varIniPath, err)
 		return
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 0, 64*1024), int(maxBootVarIniBytes))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
@@ -153,7 +156,7 @@ func (p *BootInfoProvider) populateFromVarIni(info *dto.SystemBootInfo) {
 				info.EnableBootTransfer = new(parsed)
 			}
 		case "bootSizeDefault":
-			if parsed, convErr := strconv.Atoi(val); convErr == nil && parsed > 0 {
+			if parsed, convErr := strconv.Atoi(val); convErr == nil && parsed > 0 && uint64(parsed) <= maxBootSizeDefaultMiB {
 				info.BootSizeDefaultMiB = new(parsed)
 			}
 		case "mdState":
@@ -253,7 +256,7 @@ func isUnraidBootPartLabel(label string) bool {
 }
 
 func (p *BootInfoProvider) populateCandidateDrives(info *dto.SystemBootInfo, bootBaseDevice string, lsblkByDevice map[string]lsblkDiskMeta) {
-	data, err := readBoundedRegularFile(p.devsIniPath, maxAssignableDevsIniBytes)
+	data, err := lib.ReadBoundedRegularFile(p.devsIniPath, maxAssignableDevsIniBytes)
 	if err != nil {
 		logger.Debug("BootInfo: devs.ini unavailable (%s): %v", p.devsIniPath, err)
 		return
@@ -313,14 +316,19 @@ func evaluateBootCandidateDrive(disk dto.AssignableDisk, bootSizeDefaultMiB *int
 
 	if bootSizeDefaultMiB != nil && *bootSizeDefaultMiB > 0 {
 		minMiB := *bootSizeDefaultMiB
-		minBytes := uint64(minMiB) * 1024 * 1024
-		switch {
-		case disk.Size == 0:
+		if uint64(minMiB) > maxBootSizeDefaultMiB {
 			eligible = false
-			warnings = append(warnings, fmt.Sprintf("Drive capacity could not be determined (requires at least %d MiB)", minMiB))
-		case disk.Size < minBytes:
-			eligible = false
-			warnings = append(warnings, fmt.Sprintf("Capacity (%d MiB) is below the default internal boot size (%d MiB)", disk.Size/(1024*1024), minMiB))
+			warnings = append(warnings, fmt.Sprintf("Default internal boot size (%d MiB) exceeds supported drive capacity", minMiB))
+		} else {
+			minBytes := uint64(minMiB) * 1024 * 1024
+			switch {
+			case disk.Size == 0:
+				eligible = false
+				warnings = append(warnings, fmt.Sprintf("Drive capacity could not be determined (requires at least %d MiB)", minMiB))
+			case disk.Size < minBytes:
+				eligible = false
+				warnings = append(warnings, fmt.Sprintf("Capacity (%d MiB) is below the default internal boot size (%d MiB)", disk.Size/(1024*1024), minMiB))
+			}
 		}
 	}
 

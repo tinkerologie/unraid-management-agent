@@ -356,3 +356,76 @@ Tctl:
 		assertFloatPtrNear(t, "pkg1 temp", pkgs[1].TempCelsius, new(56.0))
 	})
 }
+
+func TestSystemCollectorCPUPackagesIgnoresPsysAndNonCPUHwmon(t *testing.T) {
+	t.Run("excludes psys top-level RAPL zone from cpu_packages and CPUPowerWatts", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		sysfsRoot := t.TempDir()
+
+		// Simulate Intel Skylake-Raptor Lake host with package-0 + psys.
+		writeFakeRAPLZone(t, sysfsRoot, "intel-rapl:0", "package-0", 100_000_000, 262143328850)
+		writeFakeRAPLZone(t, sysfsRoot, "intel-rapl:1", "psys", 400_000_000, 262143328850)
+		writeFakeHwmonTemp(t, sysfsRoot, 0, "coretemp", 1, "Package id 0", 49000)
+
+		now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+		collector := NewSystemCollector(&domain.Context{Version: "test"})
+		collector.sysfsRoot = sysfsRoot
+		collector.now = func() time.Time { return now }
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("cpu 20 0 10 70 0 0 0 0\n")), nil
+		}
+
+		if _, err := collector.collectSystemInfo(); err != nil {
+			t.Fatalf("cycle 1: %v", err)
+		}
+
+		// Advance 2s: package-0 +60M µJ (30W), psys +140M µJ (70W) must be ignored.
+		now = now.Add(2 * time.Second)
+		writeFakeRAPLZone(t, sysfsRoot, "intel-rapl:0", "package-0", 160_000_000, 262143328850)
+		writeFakeRAPLZone(t, sysfsRoot, "intel-rapl:1", "psys", 540_000_000, 262143328850)
+
+		info, err := collector.collectSystemInfo()
+		if err != nil {
+			t.Fatalf("cycle 2: %v", err)
+		}
+
+		assertFloatPtrNear(t, "CPUPowerWatts", info.CPUPowerWatts, new(30.0))
+		if len(info.CPUPackages) != 1 {
+			t.Fatalf("len(CPUPackages) = %d, want 1 (only package-0): %+v", len(info.CPUPackages), info.CPUPackages)
+		}
+		if info.CPUPackages[0].ID != 0 || info.CPUPackages[0].Name != "package-0" {
+			t.Errorf("CPUPackages[0] = %+v, want package-0", info.CPUPackages[0])
+		}
+		assertFloatPtrNear(t, "pkg0 power", info.CPUPackages[0].PowerWatts, new(30.0))
+		assertFloatPtrNear(t, "pkg0 temp", info.CPUPackages[0].TempCelsius, new(49.0))
+	})
+
+	t.Run("skips non-CPU hwmon drivers such as nvme and iwlwifi", func(t *testing.T) {
+		sysfsRoot := t.TempDir()
+		// Even if non-CPU hwmon chips had misleading labels, readHwmonPackageTemps must skip them.
+		writeFakeHwmonTemp(t, sysfsRoot, 0, "nvme", 1, "Package id 0", 95000)
+		writeFakeHwmonTemp(t, sysfsRoot, 1, "iwlwifi_1", 1, "Package id 1", 88000)
+		writeFakeHwmonTemp(t, sysfsRoot, 2, "iwlwifi", 1, "Tdie", 84000)
+		writeFakeHwmonTemp(t, sysfsRoot, 3, "coretemp", 1, "Package id 0", 47500)
+
+		collector := NewSystemCollector(&domain.Context{Version: "test"})
+		collector.sysfsRoot = sysfsRoot
+
+		got := collector.readHwmonPackageTemps()
+		if len(got) != 1 {
+			t.Fatalf("readHwmonPackageTemps() = %v, want only coretemp package 0", got)
+		}
+		if temp, ok := got[0]; !ok || math.Abs(temp-47.5) > 1e-6 {
+			t.Errorf("got[0] = (%v, %v), want (47.5, true)", temp, ok)
+		}
+
+		// With only non-CPU drivers present, returns nil.
+		nonCPURoot := t.TempDir()
+		writeFakeHwmonTemp(t, nonCPURoot, 0, "nvme", 1, "Package id 0", 55000)
+		writeFakeHwmonTemp(t, nonCPURoot, 1, "iwlwifi", 1, "Package id 1", 60000)
+		collector.sysfsRoot = nonCPURoot
+		if gotNone := collector.readHwmonPackageTemps(); len(gotNone) != 0 {
+			t.Errorf("readHwmonPackageTemps() on non-CPU chips = %v, want empty", gotNone)
+		}
+	})
+}

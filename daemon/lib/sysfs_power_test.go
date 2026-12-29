@@ -245,6 +245,20 @@ func TestEnergyDelta(t *testing.T) {
 			expected: 200, // (1000 - 900) + 100
 		},
 		{
+			name:     "wraparound when max range equals prev",
+			prev:     1000,
+			curr:     100,
+			maxRange: 1000,
+			expected: 100, // (1000 - 1000) + 100
+		},
+		{
+			name:     "max range smaller than prev returns 0 instead of underflowing",
+			prev:     1500,
+			curr:     100,
+			maxRange: 1000,
+			expected: 0,
+		},
+		{
 			name:     "wraparound without max range",
 			prev:     ^uint64(0) - 9, // max - 9
 			curr:     5,
@@ -479,6 +493,83 @@ func TestReadRAPLEnergyAt(t *testing.T) {
 		}
 		if len(reading.DRAM) != 1 {
 			t.Fatalf("len(DRAM) = %d, want 1", len(reading.DRAM))
+		}
+	})
+
+	t.Run("ignores psys and other non-package top-level zones to avoid double counting", func(t *testing.T) {
+		tmpDir := t.TempDir()
+
+		writeCustomZone := func(dirName, zoneName string, energyUJ, maxRange uint64) {
+			zonePath := filepath.Join(tmpDir, dirName)
+			if err := os.MkdirAll(zonePath, 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", zonePath, err)
+			}
+			writeTestFile(t, filepath.Join(zonePath, "name"), zoneName)
+			writeTestFile(t, filepath.Join(zonePath, "energy_uj"), uintToStr(energyUJ))
+			writeTestFile(t, filepath.Join(zonePath, "max_energy_range_uj"), uintToStr(maxRange))
+		}
+
+		// Intel Skylake-Raptor Lake style layout: package-0 + whole-platform psys.
+		writeCustomZone("intel-rapl:0", "package-0", 100_000_000, 262143328850)
+		writeCustomZone("intel-rapl:0:0", "core", 70_000_000, 262143328850)
+		writeCustomZone("intel-rapl:1", "psys", 500_000_000, 262143328850)
+		writeCustomZone("intel-rapl:1:0", "dram", 50_000_000, 262143328850)
+
+		prev := ReadRAPLEnergyAt(tmpDir)
+		if prev == nil {
+			t.Fatal("prev ReadRAPLEnergyAt returned nil")
+		}
+		if len(prev.Packages) != 1 || prev.Packages[0].Name != "package-0" {
+			t.Fatalf("prev.Packages = %+v, want only package-0", prev.Packages)
+		}
+		if len(prev.DRAM) != 0 {
+			t.Fatalf("prev.DRAM = %+v, want empty (psys sub-zones must be ignored)", prev.DRAM)
+		}
+
+		// Second reading 1 second later: package-0 +25W, psys +60W.
+		writeCustomZone("intel-rapl:0", "package-0", 125_000_000, 262143328850)
+		writeCustomZone("intel-rapl:1", "psys", 560_000_000, 262143328850)
+
+		curr := ReadRAPLEnergyAt(tmpDir)
+		if curr == nil {
+			t.Fatal("curr ReadRAPLEnergyAt returned nil")
+		}
+		curr.Time = prev.Time.Add(1 * time.Second)
+
+		power := CalculateRAPLPower(prev, curr)
+		if power == nil {
+			t.Fatal("CalculateRAPLPower returned nil")
+		}
+		if len(power.Packages) != 1 || power.Packages[0].Name != "package-0" {
+			t.Fatalf("power.Packages = %+v, want only package-0", power.Packages)
+		}
+		if power.PackageWatts < 24.99 || power.PackageWatts > 25.01 {
+			t.Errorf("PackageWatts = %v, want 25.0 (psys must not be double-counted)", power.PackageWatts)
+		}
+
+		// Also verify CalculateRAPLPower itself ignores non-package zones if injected directly.
+		now := time.Now()
+		directPower := CalculateRAPLPower(
+			&RAPLReading{
+				Packages: []RAPLZone{
+					{Name: "package-0", EnergyUJ: 100_000_000, MaxRange: 262143328850},
+					{Name: "psys", EnergyUJ: 500_000_000, MaxRange: 262143328850},
+				},
+				Time: now,
+			},
+			&RAPLReading{
+				Packages: []RAPLZone{
+					{Name: "package-0", EnergyUJ: 120_000_000, MaxRange: 262143328850},
+					{Name: "psys", EnergyUJ: 550_000_000, MaxRange: 262143328850},
+				},
+				Time: now.Add(1 * time.Second),
+			},
+		)
+		if directPower == nil || len(directPower.Packages) != 1 || directPower.Packages[0].Name != "package-0" {
+			t.Fatalf("direct CalculateRAPLPower Packages = %+v, want only package-0", directPower)
+		}
+		if directPower.PackageWatts < 19.99 || directPower.PackageWatts > 20.01 {
+			t.Errorf("direct PackageWatts = %v, want 20.0", directPower.PackageWatts)
 		}
 	})
 }

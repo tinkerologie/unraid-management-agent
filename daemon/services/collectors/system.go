@@ -1440,32 +1440,20 @@ func (c *SystemCollector) extractCPUPackageTemps(temperatures map[string]float64
 const maxHwmonAttrBytes = 4096
 
 func readBoundedHwmonFile(path string) (string, bool) {
-	linfo, err := os.Lstat(path)
-	if err != nil || !linfo.Mode().IsRegular() {
-		return "", false
-	}
-
-	// #nosec G304 -- path is constructed from c.sysfsRoot/class/hwmon entries.
-	f, err := os.Open(path)
+	data, err := lib.ReadBoundedRegularFile(path, maxHwmonAttrBytes)
 	if err != nil {
 		return "", false
 	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			logger.Debug("Error closing hwmon file %s: %v", path, cerr)
-		}
-	}()
-
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return "", false
-	}
-
-	data, err := io.ReadAll(io.LimitReader(f, maxHwmonAttrBytes+1))
-	if err != nil || len(data) > maxHwmonAttrBytes {
-		return "", false
-	}
 	return strings.TrimSpace(string(data)), true
+}
+
+func isCPUHwmonDriver(chipLower string) bool {
+	switch chipLower {
+	case "coretemp", "k10temp", "zenpower", "fam15h_power", "amd_energy", "k8temp":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *SystemCollector) readHwmonPackageTemps() map[int]float64 {
@@ -1500,8 +1488,11 @@ func (c *SystemCollector) readHwmonPackageTemps() map[int]float64 {
 
 	for _, hd := range hwmonDirs {
 		chipDir := filepath.Join(hwmonRoot, hd.name)
-		chipName, _ := readBoundedHwmonFile(filepath.Join(chipDir, "name"))
+		chipName, ok := readBoundedHwmonFile(filepath.Join(chipDir, "name"))
 		chipLower := strings.ToLower(chipName)
+		if !ok || !isCPUHwmonDriver(chipLower) {
+			continue
+		}
 		isAMD := chipLower == "k10temp" || chipLower == "zenpower"
 
 		var hasTdie, hasTctl bool
