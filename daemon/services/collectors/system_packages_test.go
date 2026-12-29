@@ -400,9 +400,11 @@ func TestSystemCollectorCPUPackagesIgnoresPsysAndNonCPUHwmon(t *testing.T) {
 		assertFloatPtrNear(t, "pkg0 temp", info.CPUPackages[0].TempCelsius, new(49.0))
 	})
 
-	t.Run("skips non-CPU hwmon drivers such as nvme and iwlwifi", func(t *testing.T) {
+	t.Run("skips non-CPU hwmon drivers such as nvme and iwlwifi across full collection path", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir()) // Force sysfs hwmon path (no external sensors binary)
 		sysfsRoot := t.TempDir()
-		// Even if non-CPU hwmon chips had misleading labels, readHwmonPackageTemps must skip them.
+		// Even if non-CPU hwmon chips have misleading "Package id N" or "Tdie" labels,
+		// both readHwmonPackageTemps and full collectSystemInfo must skip them.
 		writeFakeHwmonTemp(t, sysfsRoot, 0, "nvme", 1, "Package id 0", 95000)
 		writeFakeHwmonTemp(t, sysfsRoot, 1, "iwlwifi_1", 1, "Package id 1", 88000)
 		writeFakeHwmonTemp(t, sysfsRoot, 2, "iwlwifi", 1, "Tdie", 84000)
@@ -410,22 +412,57 @@ func TestSystemCollectorCPUPackagesIgnoresPsysAndNonCPUHwmon(t *testing.T) {
 
 		collector := NewSystemCollector(&domain.Context{Version: "test"})
 		collector.sysfsRoot = sysfsRoot
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("cpu 20 0 10 70 0 0 0 0\n")), nil
+		}
 
-		got := collector.readHwmonPackageTemps()
-		if len(got) != 1 {
-			t.Fatalf("readHwmonPackageTemps() = %v, want only coretemp package 0", got)
+		got, scanned := collector.readHwmonPackageTemps()
+		if !scanned || len(got) != 1 {
+			t.Fatalf("readHwmonPackageTemps() = (%v, %v), want only coretemp package 0", got, scanned)
 		}
 		if temp, ok := got[0]; !ok || math.Abs(temp-47.5) > 1e-6 {
 			t.Errorf("got[0] = (%v, %v), want (47.5, true)", temp, ok)
 		}
 
-		// With only non-CPU drivers present, returns nil.
+		// Full collection path: readHwmonTemperatures strips driver prefixes, so
+		// extractCPUPackageTemps must NOT report iwlwifi's 88C as package 1.
+		info, err := collector.collectSystemInfo()
+		if err != nil {
+			t.Fatalf("collectSystemInfo: %v", err)
+		}
+		if len(info.CPUPackages) != 1 {
+			t.Fatalf("full path CPUPackages = %+v, want only coretemp package-0", info.CPUPackages)
+		}
+		assertFloatPtrNear(t, "full path pkg0 temp", info.CPUPackages[0].TempCelsius, new(47.5))
+
+		// Chip-prefixed sensors -u output with a misleading non-CPU driver must also be rejected.
+		sensorsTemps := map[string]float64{
+			"iwlwifi_1-virtual-0_Package_id_1_temp1_input": 88.0,
+			"nvme-pci-0100_Package_id_0_temp1_input":       95.0,
+			"coretemp-isa-0000_Package_id_0_temp1_input":   47.5,
+		}
+		fromSensors := collector.extractCPUPackageTemps(sensorsTemps)
+		if len(fromSensors) != 1 {
+			t.Fatalf("extractCPUPackageTemps(sensors) = %v, want only coretemp package 0", fromSensors)
+		}
+		if math.Abs(fromSensors[0]-47.5) > 1e-6 {
+			t.Errorf("fromSensors[0] = %v, want 47.5", fromSensors[0])
+		}
+
+		// With only non-CPU drivers present, both readHwmonPackageTemps and full collectSystemInfo return empty.
 		nonCPURoot := t.TempDir()
 		writeFakeHwmonTemp(t, nonCPURoot, 0, "nvme", 1, "Package id 0", 55000)
 		writeFakeHwmonTemp(t, nonCPURoot, 1, "iwlwifi", 1, "Package id 1", 60000)
 		collector.sysfsRoot = nonCPURoot
-		if gotNone := collector.readHwmonPackageTemps(); len(gotNone) != 0 {
-			t.Errorf("readHwmonPackageTemps() on non-CPU chips = %v, want empty", gotNone)
+		if gotNone, ok := collector.readHwmonPackageTemps(); !ok || len(gotNone) != 0 {
+			t.Errorf("readHwmonPackageTemps() on non-CPU chips = (%v, %v), want (empty, true)", gotNone, ok)
+		}
+		infoNone, err := collector.collectSystemInfo()
+		if err != nil {
+			t.Fatalf("collectSystemInfo (non-CPU only): %v", err)
+		}
+		if len(infoNone.CPUPackages) != 0 {
+			t.Errorf("full path CPUPackages on non-CPU chips = %+v, want empty", infoNone.CPUPackages)
 		}
 	})
 }

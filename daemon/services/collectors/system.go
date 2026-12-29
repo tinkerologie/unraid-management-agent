@@ -1349,13 +1349,17 @@ func (c *SystemCollector) getCPUPower() (cpuPower *float64, dramPower *float64, 
 // package ID from parsed temperature readings (sensors -u or hwmon) with a
 // direct hwmon sysfs scan to distinguish multi-socket AMD k10temp chips.
 func (c *SystemCollector) extractCPUPackageTemps(temperatures map[string]float64) map[int]float64 {
-	// 1. Explicit "Package id N" entries (Intel coretemp via sensors -u or hwmon).
+	// 1. Explicit "Package id N" entries from chip-prefixed CPU drivers (sensors -u).
 	pkgTemps := make(map[int]float64)
 	for name, temp := range temperatures {
 		if !lib.IsPlausibleTempC(temp) {
 			continue
 		}
-		if matches := packageIDTempRe.FindStringSubmatch(name); len(matches) == 2 {
+		chip, rest, ok := strings.Cut(name, "_")
+		if !ok || !isCPUDriverPrefix(strings.ToLower(chip)) {
+			continue
+		}
+		if matches := packageIDTempRe.FindStringSubmatch(rest); len(matches) == 2 {
 			if id, err := strconv.Atoi(matches[1]); err == nil && id >= 0 {
 				pkgTemps[id] = temp
 			}
@@ -1407,12 +1411,31 @@ func (c *SystemCollector) extractCPUPackageTemps(temperatures map[string]float64
 		return pkgTemps
 	}
 
-	// 3. Direct sysfs hwmon scan (distinguishes multi-socket k10temp chips).
-	if hwmonTemps := c.readHwmonPackageTemps(); len(hwmonTemps) > 0 {
+	// 3. Direct sysfs hwmon scan (authoritatively filters by CPU hwmon driver and
+	// distinguishes multi-socket k10temp chips).
+	hwmonTemps, hwmonScanned := c.readHwmonPackageTemps()
+	if len(hwmonTemps) > 0 {
 		return hwmonTemps
 	}
+	if hwmonScanned {
+		return nil
+	}
 
-	// 4. Bare Tdie/Tctl fallback from a synthetic temperature map.
+	// 4. Bare Package id N / Tdie / Tctl fallback only when sysfs hwmon is absent.
+	for name, temp := range temperatures {
+		if !lib.IsPlausibleTempC(temp) {
+			continue
+		}
+		if matches := packageIDTempRe.FindStringSubmatch(name); len(matches) == 2 {
+			if id, err := strconv.Atoi(matches[1]); err == nil && id >= 0 {
+				pkgTemps[id] = temp
+			}
+		}
+	}
+	if len(pkgTemps) > 0 {
+		return pkgTemps
+	}
+
 	var hasTdie, hasTctl bool
 	var tdieVal, tctlVal float64
 	for name, temp := range temperatures {
@@ -1456,11 +1479,16 @@ func isCPUHwmonDriver(chipLower string) bool {
 	}
 }
 
-func (c *SystemCollector) readHwmonPackageTemps() map[int]float64 {
+func isCPUDriverPrefix(chipLower string) bool {
+	base, _, _ := strings.Cut(chipLower, "-")
+	return isCPUHwmonDriver(base)
+}
+
+func (c *SystemCollector) readHwmonPackageTemps() (map[int]float64, bool) {
 	hwmonRoot := filepath.Join(c.sysfsRoot, "class", "hwmon")
 	entries, err := os.ReadDir(hwmonRoot)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 
 	type hwmonEntry struct {
@@ -1542,16 +1570,16 @@ func (c *SystemCollector) readHwmonPackageTemps() map[int]float64 {
 	}
 
 	if len(explicitPkg) > 0 {
-		return explicitPkg
+		return explicitPkg, true
 	}
 	if len(amdChipTemps) > 0 {
 		res := make(map[int]float64, len(amdChipTemps))
 		for i, temp := range amdChipTemps {
 			res[i] = temp
 		}
-		return res
+		return res, true
 	}
-	return nil
+	return nil, true
 }
 
 // mergeCPUPackages combines per-socket RAPL power deltas and package temperatures

@@ -35,8 +35,8 @@ Unraid 7.x's built-in per-container Tailscale sidecar configuration detected fro
 _Avoid_: Host-level Tailscale telemetry or external Tailscale control-plane API queries.
 
 **VFIO-bound device**:
-A host PCI device whose active kernel driver is `vfio-pci` (or that is configured in `/boot/config/vfio-pci.cfg` for passthrough isolation), reserving it from host drivers for direct assignment to a virtual machine.
-_Avoid_: Host-managed PCI device, USB passthrough device.
+A host PCI device whose active kernel driver is `vfio-pci` (`vfio_bound: true`), reserving it from host drivers for direct assignment to a virtual machine. Distinct from a VFIO-configured device (`vfio_configured: true`), which is listed in `/boot/config/vfio-pci.cfg` for boot-time isolation but may still be bound to a host driver until reboot.
+_Avoid_: Host-managed PCI device, USB passthrough device, calling a `vfio-pci.cfg`-only device VFIO-bound.
 
 ### Collection and source health
 

@@ -21,10 +21,8 @@ const (
 	maxBootVarIniBytes    int64  = 1 << 20 // 1 MiB
 	maxBootSizeDefaultMiB uint64 = math.MaxUint64 / (1024 * 1024)
 
-	// GPT partition type GUIDs relevant to Unraid 7.3+ internal boot layouts.
+	// GPT partition type GUID relevant to Unraid 7.3+ internal boot layouts.
 	gptEFISystemPartitionGUID = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
-	gptSolarisZFSGUID         = "6a898cc3-1dd2-11b2-99a6-080020736631"
-	gptFreeBSDZFSGUID         = "516e7cba-6ecf-11d6-8ff8-00022d09712b"
 )
 
 // BootInfoOptions configures a BootInfoProvider.
@@ -228,15 +226,11 @@ func hasInternalBootGPTLayout(disk lsblkDiskMeta) bool {
 	for _, part := range disk.Partitions {
 		partType := strings.ToLower(strings.TrimSpace(part.PartType))
 		partLabel := strings.ToLower(strings.TrimSpace(part.PartLabel))
-		fsType := strings.ToLower(strings.TrimSpace(part.FileSystem))
 
 		if partType == gptEFISystemPartitionGUID {
 			hasESP = true
 		}
 		if isUnraidBootPartLabel(partLabel) {
-			hasUnraidBootMarker = true
-		}
-		if fsType == "zfs_member" || fsType == "zfs" || partType == gptSolarisZFSGUID || partType == gptFreeBSDZFSGUID {
 			hasUnraidBootMarker = true
 		}
 	}
@@ -248,8 +242,7 @@ func isUnraidBootPartLabel(label string) bool {
 	if label == "" {
 		return false
 	}
-	return label == "boot" ||
-		label == "unraid" ||
+	return label == "unraid" ||
 		label == "unraid-boot" ||
 		label == "unraid_boot" ||
 		strings.Contains(label, "unraid")
@@ -278,7 +271,8 @@ func (p *BootInfoProvider) populateCandidateDrives(info *dto.SystemBootInfo, boo
 			continue
 		}
 
-		candidate := evaluateBootCandidateDrive(disk, info.BootSizeDefaultMiB)
+		_, hasLSBLKMeta := lsblkByDevice[disk.Device]
+		candidate := evaluateBootCandidateDrive(disk, info.BootSizeDefaultMiB, hasLSBLKMeta)
 		candidates = append(candidates, candidate)
 	}
 
@@ -310,7 +304,7 @@ func (p *BootInfoProvider) populateCandidateDrives(info *dto.SystemBootInfo, boo
 	}
 }
 
-func evaluateBootCandidateDrive(disk dto.AssignableDisk, bootSizeDefaultMiB *int) dto.BootCandidateDrive {
+func evaluateBootCandidateDrive(disk dto.AssignableDisk, bootSizeDefaultMiB *int, hasLSBLKMeta bool) dto.BootCandidateDrive {
 	eligible := true
 	var warnings []string
 
@@ -332,7 +326,9 @@ func evaluateBootCandidateDrive(disk dto.AssignableDisk, bootSizeDefaultMiB *int
 		}
 	}
 
-	if len(disk.Partitions) > 0 {
+	if !hasLSBLKMeta {
+		warnings = append(warnings, "Partition metadata unavailable (lsblk probe failed or skipped); verify existing partitions before using for internal boot")
+	} else if len(disk.Partitions) > 0 {
 		partNames := make([]string, 0, len(disk.Partitions))
 		for _, part := range disk.Partitions {
 			if part.Name != "" {

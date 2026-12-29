@@ -157,7 +157,7 @@ func TestBootInfoProvider_FlashWithInternalBootSetupDetection(t *testing.T) {
 		wantResult bool
 	}{
 		{
-			name: "true when USB booted and non-USB NVMe has ESP plus ZFS boot pool partition",
+			name: "true when USB booted and non-USB NVMe has ESP plus Unraid boot pool partition",
 			bootInfo: &dto.BootInfo{
 				DeviceType: "usb",
 				Device:     "sda1",
@@ -181,12 +181,35 @@ func TestBootInfoProvider_FlashWithInternalBootSetupDetection(t *testing.T) {
 						"tran": "nvme",
 						"children": [
 							{"name": "nvme0n1p1", "type": "part", "size": 1073741824, "fstype": "vfat", "partlabel": "EFI", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
-							{"name": "nvme0n1p2", "type": "part", "size": 17179869184, "fstype": "zfs_member", "partlabel": "boot", "parttype": "6a898cc3-1dd2-11b2-99a6-080020736631"}
+							{"name": "nvme0n1p2", "type": "part", "size": 17179869184, "fstype": "zfs_member", "partlabel": "UNRAID-BOOT", "parttype": "6a898cc3-1dd2-11b2-99a6-080020736631"}
 						]
 					}
 				]
 			}`,
 			wantResult: true,
+		},
+		{
+			name: "false when non-USB drive has generic FreeBSD or Linux EFI plus ZFS boot partition without Unraid marker",
+			bootInfo: &dto.BootInfo{
+				DeviceType: "usb",
+				Device:     "sda1",
+				FileSystem: "vfat",
+			},
+			lsblkJSON: `{
+				"blockdevices": [
+					{
+						"name": "nvme0n1",
+						"type": "disk",
+						"size": 500107862016,
+						"tran": "nvme",
+						"children": [
+							{"name": "nvme0n1p1", "type": "part", "size": 536870912, "fstype": "vfat", "partlabel": "EFI", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+							{"name": "nvme0n1p2", "type": "part", "size": 17179869184, "fstype": "zfs_member", "partlabel": "boot", "parttype": "516e7cba-6ecf-11d6-8ff8-00022d09712b"}
+						]
+					}
+				]
+			}`,
+			wantResult: false,
 		},
 		{
 			name: "true when USB booted and non-USB SATA SSD has ESP labeled UNRAID",
@@ -465,7 +488,7 @@ transport="ata"
 		}
 	})
 
-	t.Run("degrades gracefully when lsblk fails, using devs.ini metadata", func(t *testing.T) {
+	t.Run("degrades gracefully when lsblk fails, using devs.ini metadata and warning about unverified partitions", func(t *testing.T) {
 		dir := t.TempDir()
 		varPath := filepath.Join(dir, "var.ini")
 		if err := os.WriteFile(varPath, []byte("bootSizeDefault=\"16384\"\n"), 0o600); err != nil {
@@ -477,6 +500,13 @@ name="dev1"
 device="sdd"
 id="Tiny_SSD_SN12345"
 size="8388608"
+transport="ata"
+
+["dev2"]
+name="dev2"
+device="sde"
+id="Large_SSD_SN67890"
+size="500107862"
 transport="ata"
 `
 		if err := os.WriteFile(devsPath, []byte(devsContent), 0o600); err != nil {
@@ -498,14 +528,22 @@ transport="ata"
 		if err != nil {
 			t.Fatalf("Get() error = %v", err)
 		}
-		if len(got.CandidateDrives) != 1 {
-			t.Fatalf("CandidateDrives count = %d, want 1", len(got.CandidateDrives))
+		if len(got.CandidateDrives) != 2 {
+			t.Fatalf("CandidateDrives count = %d, want 2", len(got.CandidateDrives))
 		}
 		if got.CandidateDrives[0].Eligible {
 			t.Errorf("expected undersized drive from devs.ini fallback to be ineligible: %+v", got.CandidateDrives[0])
 		}
 		if got.CandidateDrives[0].SizeBytes != 8388608*1024 {
 			t.Errorf("SizeBytes = %d, want %d", got.CandidateDrives[0].SizeBytes, 8388608*1024)
+		}
+		// Large drive whose partitions could not be probed via lsblk must still emit an unverified-partition warning.
+		large := got.CandidateDrives[1]
+		if large.Device != "sde" || !large.Eligible {
+			t.Fatalf("expected large drive sde to remain size-eligible, got: %+v", large)
+		}
+		if len(large.Warnings) == 0 || !strings.Contains(strings.ToLower(large.Warnings[0]), "partition metadata unavailable") {
+			t.Errorf("expected lsblk-unavailable partition warning on sde, got: %v", large.Warnings)
 		}
 	})
 
@@ -710,7 +748,7 @@ func TestBootInfoProvider_LongVarIniLineAndOverflowBootSizeDefault(t *testing.T)
 			Size:          8 * 1024 * 1024 * 1024, // 8 GiB
 			InterfaceType: "sata",
 		}
-		cand := evaluateBootCandidateDrive(tinyDrive, &overflowMiB)
+		cand := evaluateBootCandidateDrive(tinyDrive, &overflowMiB, true)
 		if cand.Eligible {
 			t.Fatalf("undersized drive must not be marked eligible when bootSizeDefaultMiB overflows uint64: %+v", cand)
 		}

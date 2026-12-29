@@ -54,7 +54,7 @@ const apiSampleBootLSBLK = `{
 			"tran": "nvme",
 			"children": [
 				{"name": "nvme0n1p1", "type": "part", "size": 1073741824, "fstype": "vfat", "partlabel": "EFI", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
-				{"name": "nvme0n1p2", "type": "part", "size": 17179869184, "fstype": "zfs_member", "partlabel": "boot", "parttype": "6a898cc3-1dd2-11b2-99a6-080020736631"}
+				{"name": "nvme0n1p2", "type": "part", "size": 17179869184, "fstype": "zfs_member", "partlabel": "UNRAID-BOOT", "parttype": "6a898cc3-1dd2-11b2-99a6-080020736631"}
 			]
 		},
 		{
