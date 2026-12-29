@@ -97,6 +97,8 @@ type Server struct {
 	flashBackupController    *controllers.FlashBackupController
 	assignableDisksMu        sync.RWMutex
 	assignableDisksProvider  *collectors.AssignableDisksProvider
+	bootInfoMu               sync.RWMutex
+	bootInfoProvider         *collectors.BootInfoProvider
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
 
@@ -290,6 +292,7 @@ func (s *Server) setupRoutes() {
 	// System control endpoints
 	api.HandleFunc("/system/reboot", s.handleSystemReboot).Methods("POST")
 	api.HandleFunc("/system/shutdown", s.handleSystemShutdown).Methods("POST")
+	api.HandleFunc("/system/boot", s.handleSystemBoot).Methods("GET")
 	api.HandleFunc("/system/flash", s.handleFlashHealth).Methods("GET") // Issue #51
 	api.HandleFunc("/system/flash/backup", s.handleFlashBackupDownload).Methods("GET")
 	api.HandleFunc("/system/flash/backup", s.handleFlashBackupCreate).Methods("POST")
