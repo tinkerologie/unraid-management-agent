@@ -249,9 +249,9 @@ func TestUPSConfigToolsRegisteredAndSchema(t *testing.T) {
 		t.Fatalf("marshal InputSchema: %v", err)
 	}
 	var schema struct {
-		Type       string                       `json:"type"`
-		Required   []string                     `json:"required"`
-		Properties map[string]map[string]any    `json:"properties"`
+		Type       string                    `json:"type"`
+		Required   []string                  `json:"required"`
+		Properties map[string]map[string]any `json:"properties"`
 	}
 	if err := json.Unmarshal(rawSchema, &schema); err != nil {
 		t.Fatalf("unmarshal InputSchema: %v (raw=%s)", err, string(rawSchema))
