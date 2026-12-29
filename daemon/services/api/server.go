@@ -39,6 +39,12 @@ type CollectorManagerInterface interface {
 	GetAllStatus() dto.CollectorsStatusResponse
 }
 
+type collectorTriggerer interface {
+	TriggerCollector(name string) bool
+}
+
+const defaultDiskArrayRefreshStopTimeout = 2 * time.Second
+
 // MQTTClientInterface defines the methods required from MQTT client for API integration
 type MQTTClientInterface interface {
 	IsConnected() bool
@@ -85,6 +91,10 @@ type Server struct {
 	systemSettingsController *controllers.SystemSettingsController
 	upsConfigMu              sync.RWMutex
 	upsConfigController      *controllers.UPSConfigController
+	arraySlotMu              sync.RWMutex
+	arraySlotController      *controllers.ArraySlotController
+	assignableDisksMu        sync.RWMutex
+	assignableDisksProvider  *collectors.AssignableDisksProvider
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
 
@@ -118,6 +128,15 @@ type Server struct {
 	upsRefreshStopped bool
 	upsRefreshWG      sync.WaitGroup
 	upsRefreshFn      func(ctx context.Context)
+
+	// Coalesced best-effort background refresh of disk and array telemetry after slot changes.
+	diskArrayRefreshMu          sync.Mutex
+	diskArrayRefreshRunning     bool
+	diskArrayRefreshPending     bool
+	diskArrayRefreshStopped     bool
+	diskArrayRefreshWG          sync.WaitGroup
+	diskArrayRefreshFn          func(ctx context.Context)
+	diskArrayRefreshStopTimeout time.Duration
 
 	// notificationsPublishMu serializes cache installation and Hub publication
 	// in RefreshNotificationsCache so concurrent refreshes never publish
@@ -161,6 +180,9 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 	})
 	s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{
 		OnUpdated: s.TriggerUPSRefresh,
+	})
+	s.arraySlotController = controllers.NewArraySlotController(controllers.ArraySlotOptions{
+		OnUpdated: s.TriggerDiskAndArrayRefresh,
 	})
 
 	if !ctx.WebSocketDisabled {
@@ -227,6 +249,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/system", s.handleSystem).Methods("GET")
 	api.HandleFunc("/array", s.handleArray).Methods("GET")
 	api.HandleFunc("/disks", s.handleDisks).Methods("GET")
+	// Static /disks/assignable MUST stay before parameterized /disks/{id}.
+	api.HandleFunc("/disks/assignable", s.handleAssignableDisks).Methods("GET")
 	api.HandleFunc("/disks/{id}", s.handleDisk).Methods("GET")
 	api.HandleFunc("/shares", s.handleShares).Methods("GET")
 	api.HandleFunc("/docker", s.handleDockerList).Methods("GET")
@@ -316,6 +340,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/array/parity-check/history", s.handleParityCheckHistory).Methods("GET")
 	api.HandleFunc("/array/parity-check/schedule", s.handleParitySchedule).Methods("GET") // Issue #47
 	api.HandleFunc("/array/clear-disk-stats", s.handleClearDiskStats).Methods("POST")
+	api.HandleFunc("/array/slots/{slot}", s.handleAssignArraySlot).Methods("PUT")
+	api.HandleFunc("/array/slots/{slot}", s.handleUnassignArraySlot).Methods("DELETE")
 	api.HandleFunc("/disks/{id}/spinup", s.handleDiskSpinUp).Methods("POST")
 	api.HandleFunc("/disks/{id}/spindown", s.handleDiskSpinDown).Methods("POST")
 
@@ -635,9 +661,34 @@ func (s *Server) Stop() {
 	s.upsRefreshStopped = true
 	s.upsRefreshMu.Unlock()
 	s.upsRefreshWG.Wait()
+	s.diskArrayRefreshMu.Lock()
+	s.diskArrayRefreshStopped = true
+	s.diskArrayRefreshMu.Unlock()
+	s.waitDiskArrayRefreshStop()
 	s.communityAppsService.Close()
 	if s.pluginLifecycleService != nil {
 		s.pluginLifecycleService.Close()
+	}
+}
+
+func (s *Server) waitDiskArrayRefreshStop() {
+	done := make(chan struct{})
+	go func() {
+		s.diskArrayRefreshWG.Wait()
+		close(done)
+	}()
+
+	timeout := s.diskArrayRefreshStopTimeout
+	if timeout <= 0 {
+		timeout = defaultDiskArrayRefreshStopTimeout
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+		logger.Warning("API: timed out after %v waiting for background disk/array refresh to stop", timeout)
 	}
 }
 
@@ -769,6 +820,88 @@ func (s *Server) TriggerUPSRefresh() {
 			s.upsRefreshPending = false
 			refreshFn = s.upsRefreshFn
 			s.upsRefreshMu.Unlock()
+		}
+	}()
+}
+
+// TriggerDiskAndArrayRefresh requests best-effort asynchronous refreshes of the
+// disk and array collectors after array slot assignment changes. When a
+// collector manager is wired, refreshes are routed through the single managed
+// collector runners (in both Dynamic and Manual modes) so scheduled runs and
+// post-mutation refreshes remain serialized. Only when no collector manager is
+// wired (or when diskArrayRefreshFn is injected in tests) does it run a
+// coalesced background collection pass.
+func (s *Server) TriggerDiskAndArrayRefresh() {
+	if s == nil {
+		return
+	}
+	if s.diskArrayRefreshFn == nil {
+		if s.dynamic != nil {
+			s.dynamic.RequestRefresh("disk")
+			s.dynamic.RequestRefresh("array")
+			return
+		}
+		if tr, ok := s.collectorManager.(collectorTriggerer); ok {
+			tr.TriggerCollector("disk")
+			tr.TriggerCollector("array")
+			return
+		}
+		if s.collectorManager != nil {
+			return
+		}
+	}
+	if s.ctx == nil || s.ctx.Hub == nil || s.cancelCtx == nil {
+		return
+	}
+
+	s.diskArrayRefreshMu.Lock()
+	if s.diskArrayRefreshStopped || s.cancelCtx.Err() != nil {
+		s.diskArrayRefreshMu.Unlock()
+		return
+	}
+	if s.diskArrayRefreshRunning {
+		s.diskArrayRefreshPending = true
+		s.diskArrayRefreshMu.Unlock()
+		return
+	}
+	s.diskArrayRefreshRunning = true
+	refreshFn := s.diskArrayRefreshFn
+	s.diskArrayRefreshWG.Add(1)
+	s.diskArrayRefreshMu.Unlock()
+
+	go func() {
+		defer s.diskArrayRefreshWG.Done()
+		for {
+			if s.cancelCtx.Err() == nil {
+				func() {
+					defer func() {
+						if r := recover(); r != nil {
+							logger.LogPanicWithStack("Disk/Array background refresh", r)
+						}
+					}()
+					if refreshFn != nil {
+						refreshFn(s.cancelCtx)
+						return
+					}
+					if s.cancelCtx.Err() == nil {
+						collectors.NewDiskCollector(s.ctx).CollectWithContext(s.cancelCtx)
+					}
+					if s.cancelCtx.Err() == nil {
+						collectors.NewArrayCollector(s.ctx).Collect()
+					}
+				}()
+			}
+
+			s.diskArrayRefreshMu.Lock()
+			if !s.diskArrayRefreshPending || s.diskArrayRefreshStopped || s.cancelCtx.Err() != nil {
+				s.diskArrayRefreshPending = false
+				s.diskArrayRefreshRunning = false
+				s.diskArrayRefreshMu.Unlock()
+				return
+			}
+			s.diskArrayRefreshPending = false
+			refreshFn = s.diskArrayRefreshFn
+			s.diskArrayRefreshMu.Unlock()
 		}
 	}()
 }
@@ -1164,6 +1297,37 @@ func (s *Server) GetUPSConfigController() *controllers.UPSConfigController {
 		})
 	}
 	return s.upsConfigController
+}
+
+// SetArraySlotController injects the controller used by guarded array slot
+// assignment REST endpoints.
+func (s *Server) SetArraySlotController(ctrl *controllers.ArraySlotController) {
+	if ctrl != nil {
+		ctrl.SetOnUpdatedIfNil(s.TriggerDiskAndArrayRefresh)
+	}
+	s.arraySlotMu.Lock()
+	s.arraySlotController = ctrl
+	s.arraySlotMu.Unlock()
+}
+
+// GetArraySlotController returns the shared array slot assignment controller,
+// lazily initializing a single instance if none is currently set.
+func (s *Server) GetArraySlotController() *controllers.ArraySlotController {
+	s.arraySlotMu.RLock()
+	ctrl := s.arraySlotController
+	s.arraySlotMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.arraySlotMu.Lock()
+	defer s.arraySlotMu.Unlock()
+	if s.arraySlotController == nil {
+		s.arraySlotController = controllers.NewArraySlotController(controllers.ArraySlotOptions{
+			OnUpdated: s.TriggerDiskAndArrayRefresh,
+		})
+	}
+	return s.arraySlotController
 }
 
 // SetAgent wires the agent service into the API server.

@@ -1399,3 +1399,83 @@ func TestValidatePort(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateArraySlotName(t *testing.T) {
+	tests := []struct {
+		name    string
+		slot    string
+		wantErr bool
+	}{
+		// Valid canonical slots
+		{name: "data slot", slot: "disk1", wantErr: false},
+		{name: "double digit data slot", slot: "disk28", wantErr: false},
+		{name: "parity slot", slot: "parity", wantErr: false},
+		{name: "parity2 slot", slot: "parity2", wantErr: false},
+		{name: "underscore and hyphen", slot: "cache_pool-1", wantErr: false},
+		{name: "max length 64", slot: strings.Repeat("a", MaxArraySlotNameLength), wantErr: false},
+
+		// Invalid slots (security and bounds)
+		{name: "empty", slot: "", wantErr: true},
+		{name: "whitespace only", slot: "   ", wantErr: true},
+		{name: "embedded space", slot: "disk 1", wantErr: true},
+		{name: "overlong 65", slot: strings.Repeat("a", MaxArraySlotNameLength+1), wantErr: true},
+		{name: "path traversal parent", slot: "../disk1", wantErr: true},
+		{name: "double dot", slot: "..", wantErr: true},
+		{name: "forward slash", slot: "disk1/evil", wantErr: true},
+		{name: "backslash", slot: `disk1\evil`, wantErr: true},
+		{name: "null byte", slot: "disk1\x00", wantErr: true},
+		{name: "newline injection", slot: "disk1\n", wantErr: true},
+		{name: "command injection semicolon", slot: "disk1;rm -rf /", wantErr: true},
+		{name: "command injection subshell", slot: "$(id)", wantErr: true},
+		{name: "command injection backtick", slot: "`id`", wantErr: true},
+		{name: "dot character", slot: "disk.1", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateArraySlotName(tt.slot)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateArraySlotName(%q) error = %v, wantErr %v", tt.slot, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateArraySlotDiskID(t *testing.T) {
+	tests := []struct {
+		name    string
+		diskID  string
+		wantErr bool
+	}{
+		// Valid real-world Unraid devs.ini disk IDs
+		{name: "wdc sata id", diskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1", wantErr: false},
+		{name: "seagate sas id", diskID: "ST16000NM001G_ZHZ12345", wantErr: false},
+		{name: "nvme with dot", diskID: "SPCC_M.2_PCIe_SSD_A240910N4M051200021", wantErr: false},
+		{name: "max length 256", diskID: strings.Repeat("X", MaxArraySlotDiskIDLength), wantErr: false},
+
+		// Invalid disk IDs (security and bounds)
+		{name: "empty", diskID: "", wantErr: true},
+		{name: "blank spaces", diskID: "   ", wantErr: true},
+		{name: "leading whitespace", diskID: " WDC_WD120EFBX-68B0EN0_ASSIGN1", wantErr: true},
+		{name: "trailing whitespace", diskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1 ", wantErr: true},
+		{name: "overlong 257", diskID: strings.Repeat("X", MaxArraySlotDiskIDLength+1), wantErr: true},
+		{name: "path traversal", diskID: "../WDC_WD120", wantErr: true},
+		{name: "double dot embedded", diskID: "WDC..WD120", wantErr: true},
+		{name: "forward slash", diskID: "/dev/sdb", wantErr: true},
+		{name: "backslash", diskID: `WDC\WD120`, wantErr: true},
+		{name: "null byte", diskID: "WDC_WD120\x00", wantErr: true},
+		{name: "newline", diskID: "WDC_WD120\n", wantErr: true},
+		{name: "carriage return", diskID: "WDC_WD120\r", wantErr: true},
+		{name: "tab control char", diskID: "WDC\tWD120", wantErr: true},
+		{name: "del control char", diskID: "WDC_WD120\x7f", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateArraySlotDiskID(tt.diskID)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateArraySlotDiskID(%q) error = %v, wantErr %v", tt.diskID, err, tt.wantErr)
+			}
+		})
+	}
+}

@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **158 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **159 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **158 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 158 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 159 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -46,8 +46,9 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R/W | Tool | Purpose |
 | --- | --- | --- |
 | R | `get_array_status` | Array state, capacity, parity, disk assignments |
-| R | `list_disks` | All disks (array, cache, unassigned) + health |
-| R | `get_disk_info` | One disk's detail incl. SMART |
+| R | `list_disks` | All disks (array, cache, unassigned) + health, SMART, firmware, interface, sector size, and partitions |
+| R | `get_disk_info` | One disk's detail incl. SMART, firmware, interface, sector size, and partitions |
+| R | `get_assignable_disks` | Physical drives in native `devs.ini` eligible for array or pool slot assignment (zero spin-up kernel metadata) |
 | R | `get_parity_history` | Past parity checks: dates, durations, speeds, errors |
 | R | `list_shares` | All network shares + settings/usage |
 | R | `get_share_config` | Allocation method, cache, disk inclusion for a share |

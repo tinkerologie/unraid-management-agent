@@ -702,6 +702,7 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/diagnostics/self-test":       true,
 	"/api/v1/capabilities":                true,
 	"/api/v1/diagnostics/bundle":          true,
+	"/api/v1/disks/assignable":            true,
 	"/api/v1/docker/port-conflicts":       true,
 	"/api/v1/docker/{id}/check-update":    true,
 	"/api/v1/docker/{id}/size":            true,

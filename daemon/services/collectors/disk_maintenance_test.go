@@ -116,7 +116,7 @@ func TestDiskCapacityCacheUsesNativeValuesAndEvictsOldDisks(t *testing.T) {
 		{"previous identity returns after eviction", fresh, false, 0, 0},
 	} {
 		disks := []dto.DiskInfo{step.disk}
-		c.enrichDisks(disks, step.idle)
+		c.enrichDisks(t.Context(), disks, step.idle)
 		if got := disks[0]; got.Free != step.free || got.Used != step.used {
 			t.Errorf("%s: free=%d used=%d, want free=%d used=%d", step.name, got.Free, got.Used, step.free, step.used)
 		}

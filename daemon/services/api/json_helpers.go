@@ -18,7 +18,20 @@ const maxStrictJSONBodyBytes int64 = 1 << 20 // 1 MiB
 // Bad Request (or 413 Request Entity Too Large when the body exceeds the size
 // cap) JSON response and returns false.
 func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return decodeStrictJSONBody(w, r, dst, false)
+}
+
+// decodeOptionalStrictJSON behaves like decodeStrictJSON except a nil or empty
+// request body succeeds without modifying dst.
+func decodeOptionalStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	return decodeStrictJSONBody(w, r, dst, true)
+}
+
+func decodeStrictJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
 	if r == nil || r.Body == nil {
+		if allowEmpty {
+			return true
+		}
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   "Invalid request body: request body is empty",
@@ -31,6 +44,9 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	dec := json.NewDecoder(limited)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
 			respondJSON(w, http.StatusRequestEntityTooLarge, dto.Response{

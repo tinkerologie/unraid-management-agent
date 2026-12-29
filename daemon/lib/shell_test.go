@@ -25,6 +25,59 @@ func TestExecCommand(t *testing.T) {
 	}
 }
 
+func TestExecCommandWithContext(t *testing.T) {
+	t.Run("success returns stdout lines", func(t *testing.T) {
+		lines, err := ExecCommandWithContext(context.Background(), 5*time.Second, "printf", "alpha\nbeta\n")
+		if err != nil {
+			t.Fatalf("ExecCommandWithContext failed: %v", err)
+		}
+		if len(lines) != 2 || lines[0] != "alpha" || lines[1] != "beta" {
+			t.Fatalf("lines = %v, want [alpha beta]", lines)
+		}
+	})
+
+	t.Run("nil parent context defaults to Background", func(t *testing.T) {
+		var nilCtx context.Context
+		lines, err := ExecCommandWithContext(nilCtx, 5*time.Second, "echo", "ok")
+		if err != nil || len(lines) != 1 || lines[0] != "ok" {
+			t.Fatalf("got lines=%v err=%v, want [ok]/nil", lines, err)
+		}
+	})
+
+	t.Run("pre-canceled parent context fails fast", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		start := time.Now()
+		_, err := ExecCommandWithContext(ctx, 5*time.Second, "sleep", "30")
+		if err == nil || !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("expected cancellation error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("pre-canceled context took %v", elapsed)
+		}
+	})
+
+	t.Run("active parent cancellation kills running child promptly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(80*time.Millisecond, cancel)
+		start := time.Now()
+		_, err := ExecCommandWithContext(ctx, 10*time.Second, "sleep", "30")
+		if err == nil || !strings.Contains(err.Error(), "canceled") {
+			t.Fatalf("expected cancellation error, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Errorf("cancellation took %v, want prompt exit", elapsed)
+		}
+	})
+
+	t.Run("timeout still fires with uncanceled parent", func(t *testing.T) {
+		_, err := ExecCommandWithContext(context.Background(), 100*time.Millisecond, "sleep", "5")
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected timeout error, got %v", err)
+		}
+	})
+}
+
 func TestExecCommandWithTimeout(t *testing.T) {
 	// Test command timeout (sleep for 2 seconds with 1 second timeout)
 	_, err := ExecCommandWithTimeout(1*time.Second, "sleep", "2")
@@ -305,17 +358,37 @@ func TestExecCommandStdoutGuarded(t *testing.T) {
 		if out != "stdout_only\n" {
 			t.Errorf("stdout = %q, want %q", out, "stdout_only\n")
 		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("done channel must already be closed when ExecCommandStdoutGuarded returns normally")
+		}
 		waitDone(t, done)
 	})
 
-	t.Run("non-zero exit keeps stdout and wraps error", func(t *testing.T) {
+	t.Run("non-zero exit keeps stdout and wraps error with stderr", func(t *testing.T) {
 		out, done, err := ExecCommandStdoutGuarded(context.Background(), 10*time.Second,
-			"sh", "-c", "echo partial; exit 3")
-		if err == nil || !strings.Contains(err.Error(), "command failed") {
-			t.Fatalf("expected command failed error, got %v", err)
+			"sh", "-c", "echo partial; echo 'lsblk: unrecognized option' >&2; exit 3")
+		if err == nil || !strings.Contains(err.Error(), "command failed") || !strings.Contains(err.Error(), "unrecognized option") {
+			t.Fatalf("expected command failed error with stderr, got %v", err)
 		}
 		if out != "partial\n" {
 			t.Errorf("stdout = %q, want %q", out, "partial\n")
+		}
+		waitDone(t, done)
+	})
+
+	t.Run("stderr capture is bounded on oversized stderr", func(t *testing.T) {
+		out, done, err := ExecCommandStdoutGuarded(context.Background(), 10*time.Second,
+			"sh", "-c", "awk 'BEGIN{for(i=0;i<6000;i++) printf \"x\"}' >&2; exit 2")
+		if err == nil || !strings.Contains(err.Error(), "command failed") {
+			t.Fatalf("expected command failed error, got %v", err)
+		}
+		if out != "" {
+			t.Errorf("stdout = %q, want empty", out)
+		}
+		if len(err.Error()) > maxGuardedStderrBytes+256 {
+			t.Errorf("error length %d exceeded bounded stderr cap", len(err.Error()))
 		}
 		waitDone(t, done)
 	})

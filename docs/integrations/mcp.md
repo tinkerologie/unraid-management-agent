@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (158 total)
+## Available Tools (159 total)
 
 ### System Monitoring Tools
 
@@ -191,14 +191,17 @@ Thus, the sum of the counts can be less than the number of disk entries.
 
 ### Disk & Storage Tools
 
-| Tool                     | Description                                                |
-| ------------------------ | ---------------------------------------------------------- |
-| `list_disks`             | All disks with health status, optionally with SMART data   |
-| `get_disk_info`          | Detailed information about a specific disk including SMART |
-| `list_shares`            | All network shares with settings and usage                 |
-| `get_share_config`       | Detailed configuration for a specific share                |
-| `get_unassigned_devices` | Unassigned devices (non-array disks, USB drives)           |
-| `get_disk_settings`      | Disk configuration settings                                |
+| Tool                     | Description                                                                                                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `list_disks`             | All disks with health status, SMART data, and kernel-only metadata (`firmware_revision`, `interface_type`, `bytes_per_sector`, `partitions`)                                   |
+| `get_disk_info`          | Detailed information about a specific disk including SMART data and kernel-only hardware/partition metadata                                                                    |
+| `get_assignable_disks`   | Physical drives reported in Unraid's native `devs.ini` as eligible for array or pool slot assignment (enriched with kernel-only `lsblk` metadata without waking standby disks) |
+| `list_shares`            | All network shares with settings and usage                                                                                                                                     |
+| `get_share_config`       | Detailed configuration for a specific share                                                                                                                                    |
+| `get_unassigned_devices` | Unassigned devices (non-array disks, USB drives)                                                                                                                               |
+| `get_disk_settings`      | Disk configuration settings                                                                                                                                                    |
+
+> **Note:** Array slot assignment (`PUT`/`DELETE /api/v1/array/slots/{slot}`) is intentionally guarded and **REST-only** (requiring a verified bearer API token even when `ALLOW_UNAUTHENTICATED_WRITES=true`); no array slot-assignment write tool is exposed over MCP.
 
 ### ZFS Tools
 
@@ -554,7 +557,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (93 tools)
+### Read-Only Tools (94 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -562,7 +565,7 @@ All monitoring and query tools are annotated with `readOnlyHint: true`, signalin
 get_system_info, get_array_status, get_hardware_info, get_health_status,
 get_diagnostic_summary, get_registration, get_network_info, get_network_access_urls,
 get_ups_status, get_ups_config, get_nut_status, get_gpu_metrics, list_disks, get_disk_info,
-get_disk_settings, list_shares, get_share_config, get_unassigned_devices,
+get_assignable_disks, get_disk_settings, list_shares, get_share_config, get_unassigned_devices,
 get_zfs_pools, get_zfs_datasets, get_zfs_snapshots, get_zfs_arc_stats,
 list_containers, list_compose_projects, get_container_info, get_container_config,
 search_containers, get_docker_settings, check_container_updates, check_container_update,

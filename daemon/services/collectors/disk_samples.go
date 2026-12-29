@@ -1,6 +1,10 @@
 package collectors
 
-import "github.com/tinkerologie/unraid-management-agent/daemon/dto"
+import (
+	"context"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+)
 
 type diskIdentity struct{ id, device string }
 
@@ -13,7 +17,7 @@ type diskSMARTSample struct {
 // Keep the last measured SMART result for the same disk during maintenance.
 // Exit bits describe the current probe only. Native errors, spin state and
 // temperature still come from the current run.
-func (c *DiskCollector) enrichDiskSMART(disk *dto.DiskInfo, idle bool, samples map[diskIdentity]diskSMARTSample) {
+func (c *DiskCollector) enrichDiskSMART(ctx context.Context, disk *dto.DiskInfo, idle bool, samples map[diskIdentity]diskSMARTSample) {
 	if disk.Device == "" {
 		return
 	}
@@ -23,7 +27,11 @@ func (c *DiskCollector) enrichDiskSMART(disk *dto.DiskInfo, idle bool, samples m
 		samples[key] = sample
 	}
 	if idle {
-		c.probeSMART(disk)
+		if c.probeSMART != nil {
+			c.probeSMART(disk)
+		} else {
+			c.enrichWithSMARTData(ctx, disk)
+		}
 		if disk.ID != "" && disk.SMARTStatus != "" && disk.SMARTStatus != "UNKNOWN" {
 			samples[key] = diskSMARTSample{
 				status: disk.SMARTStatus, attributes: disk.SMARTAttributes,
