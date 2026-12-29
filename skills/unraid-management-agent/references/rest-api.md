@@ -29,7 +29,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/network/access-urls` | Access URLs (LAN/WAN/WireGuard/mDNS/IPv6) |
 | `/notifications`, `/notifications/overview`, `/notifications/warnings-and-alerts` | Notifications / counts / deduplicated unread warnings and alerts |
 | `/array/parity-check/history`, `/array/parity-check/schedule` | Parity history / schedule |
-| `/settings/system`, `/settings/docker`, `/settings/vm`, `/settings/disks` | Settings |
+| `/settings/system`, `/settings/docker`, `/settings/vm`, `/settings/disks`, `/settings/ups` | Settings & built-in `apcupsd` UPS configuration |
 | `/system/flash` | USB flash drive health |
 | `/user-scripts` | User Scripts list |
 | `/healthchecks`, `/healthchecks/status`, `/healthchecks/history` | Health checks |
@@ -51,6 +51,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/notifications/{id}/archive`, `/notifications/archive/all`, `/notifications/archive/batch` | Archive one / all (optional `importance`) / batch of notifications |
 | `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one / all (optional `importance`) / batch of notifications |
 | `/notifications/archive` (DELETE) ⚠️ | Purge all archived `.notify` files |
+| `/settings/ups` (PUT) ⚠️ | Persist built-in `apcupsd` UPS configuration (tri-state `override_ups_capacity`, transactional rollback) |
 
 ⚠️ = high-impact: confirm with the user before calling.
 

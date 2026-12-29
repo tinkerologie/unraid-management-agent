@@ -100,6 +100,42 @@ func systemSettingsContracts() []contractCapture {
 		}))
 	}
 
+	configureUPS := func(t *testing.T, s *Server) {
+		t.Helper()
+		dir := t.TempDir()
+		confPath := filepath.Join(dir, "etc", "apcupsd", "apcupsd.conf")
+		cfgPath := filepath.Join(dir, "boot", "config", "plugins", "dynamix.apcupsd", "dynamix.apcupsd.cfg")
+		rcScriptPath := filepath.Join(dir, "etc", "rc.d", "rc.apcupsd")
+		rc6Path := filepath.Join(dir, "etc", "rc.d", "rc.6")
+		for _, f := range []struct {
+			path string
+			data string
+			mode os.FileMode
+		}{
+			{confPath, apiSampleApcupsdConf, 0o644},
+			{cfgPath, apiSampleDynamixCfg, 0o600},
+			{rcScriptPath, "#!/bin/sh\nexit 0\n", 0o755},
+			{rc6Path, apiSampleRc6, 0o755},
+		} {
+			if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+				t.Fatalf("mkdir %s: %v", f.path, err)
+			}
+			if err := os.WriteFile(f.path, []byte(f.data), f.mode); err != nil {
+				t.Fatalf("write %s: %v", f.path, err)
+			}
+		}
+		runner := &apiFakeRcRunner{running: true}
+		s.SetUPSConfigController(controllers.NewUPSConfigController(controllers.UPSConfigOptions{
+			ConfPath:      confPath,
+			PluginCfgPath: cfgPath,
+			RcScriptPath:  rcScriptPath,
+			Rc6Path:       rc6Path,
+			ExecOutput:    runner.exec,
+			Now:           func() time.Time { return contractTime },
+			OnUpdated:     func() {},
+		}))
+	}
+
 	return []contractCapture{
 		restMethodContract("settings-time", http.MethodGet, "/settings/time", "", "dto.SystemTime",
 			"Current UTC time, configured timezone, NTP status, and 4-slot NTP servers", 200, configureTime, "object", "list"),
@@ -113,6 +149,11 @@ func systemSettingsContracts() []contractCapture {
 		restMethodContract("settings-ssh-update", http.MethodPut, "/settings/ssh",
 			`{"enabled":true,"port":2222}`,
 			"dto.SSHSettings", "Partial persistent SSH port update via emhttpd", 200, configureSSH, "object"),
+		restMethodContract("settings-ups", http.MethodGet, "/settings/ups", "", "dto.UPSConfig",
+			"Merged built-in apcupsd UPS configuration and live daemon status", 200, configureUPS, "object"),
+		restMethodContract("settings-ups-update", http.MethodPut, "/settings/ups",
+			`{"battery_level":20,"minutes":15,"kill_ups":true,"override_ups_capacity":null}`,
+			"dto.UPSConfig", "Partial persistent apcupsd UPS configuration update clearing capacity override", 200, configureUPS, "object", "null"),
 	}
 }
 

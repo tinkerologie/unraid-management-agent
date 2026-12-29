@@ -5881,6 +5881,105 @@
                 }
             }
         },
+        "/settings/ups": {
+            "get": {
+                "description": "Read Unraid's built-in apcupsd UPS configuration by merging dynamix.apcupsd.cfg, apcupsd.conf, Unraid defaults, and live daemon status",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Get built-in apcupsd UPS configuration",
+                "responses": {
+                    "200": {
+                        "description": "Built-in apcupsd UPS configuration and live status",
+                        "schema": {
+                            "$ref": "#/definitions/dto.UPSConfig"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error reading UPS configuration",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "apcupsd configuration unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Apply a partial persistent update to Unraid's built-in apcupsd configuration (apcupsd.conf, dynamix.apcupsd.cfg, rc.6 killpower hook, and rc.apcupsd service) with automatic transactional rollback on failure",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Update built-in apcupsd UPS configuration",
+                "parameters": [
+                    {
+                        "description": "Partial apcupsd UPS configuration update payload",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.UPSConfigUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Updated apcupsd UPS configuration and live status",
+                        "schema": {
+                            "$ref": "#/definitions/dto.UPSConfig"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload or validation failure",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network writes locked",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to apply configuration (includes rollback outcome)",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "apcupsd configuration or init script unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/settings/vm": {
             "get": {
                 "description": "Read virtual machine manager settings",
@@ -15614,6 +15713,180 @@
                 "enabled": {
                     "type": "boolean",
                     "example": true
+                }
+            }
+        },
+        "dto.UPSConfig": {
+            "description": "Built-in Unraid apcupsd UPS configuration and daemon status",
+            "type": "object",
+            "properties": {
+                "battery_level": {
+                    "description": "Battery charge percentage threshold to initiate shutdown (BATTERYLEVEL, 0-100)",
+                    "type": "integer",
+                    "example": 10
+                },
+                "custom_ups_cable": {
+                    "description": "Custom cable identifier when ups_cable is \"custom\" (CUSTOMUPSCABLE)",
+                    "type": "string",
+                    "example": ""
+                },
+                "device": {
+                    "description": "UPS device path or network target (DEVICE); empty when ups_type is \"usb\"",
+                    "type": "string",
+                    "example": ""
+                },
+                "enabled": {
+                    "description": "Whether apcupsd is persistently enabled (SERVICE=\"enable\")",
+                    "type": "boolean",
+                    "example": true
+                },
+                "kill_ups": {
+                    "description": "Whether to turn off UPS after server shutdown (KILLUPS=\"yes\" and rc.6 killpower hook)",
+                    "type": "boolean",
+                    "example": false
+                },
+                "minutes": {
+                    "description": "Remaining runtime minutes threshold to initiate shutdown (MINUTES, \u003e= 0)",
+                    "type": "integer",
+                    "example": 10
+                },
+                "model_name": {
+                    "description": "Read-only UPS model name from apcupsd.conf or dynamix.apcupsd.cfg (MODELNAME)",
+                    "type": "string",
+                    "example": ""
+                },
+                "net_server": {
+                    "description": "Read-only NIS network server setting from apcupsd.conf (NETSERVER)",
+                    "type": "string",
+                    "example": "on"
+                },
+                "nis_ip": {
+                    "description": "Read-only NIS listen IP from apcupsd.conf (NISIP)",
+                    "type": "string",
+                    "example": "0.0.0.0"
+                },
+                "override_ups_capacity": {
+                    "description": "Manual nominal UPS capacity override in watts (OVERRIDE_UPS_CAPACITY); null when not overridden",
+                    "type": "integer",
+                    "x-nullable": true,
+                    "example": 1000
+                },
+                "running": {
+                    "description": "Whether apcupsd daemon is currently running",
+                    "type": "boolean",
+                    "example": true
+                },
+                "timeout": {
+                    "description": "Seconds on battery before initiating shutdown (TIMEOUT, 0 = disabled)",
+                    "type": "integer",
+                    "example": 0
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "ups_cable": {
+                    "description": "UPS cable type (UPSCABLE)",
+                    "type": "string",
+                    "enum": [
+                        "usb",
+                        "simple",
+                        "smart",
+                        "ether",
+                        "custom"
+                    ],
+                    "example": "usb"
+                },
+                "ups_name": {
+                    "description": "Read-only UPS name from apcupsd.conf (UPSNAME)",
+                    "type": "string",
+                    "example": ""
+                },
+                "ups_type": {
+                    "description": "UPS protocol/driver type (UPSTYPE)",
+                    "type": "string",
+                    "enum": [
+                        "usb",
+                        "apcsmart",
+                        "net",
+                        "snmp",
+                        "dumb",
+                        "pcnet",
+                        "modbus"
+                    ],
+                    "example": "usb"
+                }
+            }
+        },
+        "dto.UPSConfigUpdateRequest": {
+            "description": "Partial update payload for Unraid's built-in apcupsd UPS configuration",
+            "type": "object",
+            "properties": {
+                "battery_level": {
+                    "description": "Battery charge percent threshold (0-100)",
+                    "type": "integer",
+                    "example": 10
+                },
+                "custom_ups_cable": {
+                    "description": "Custom cable string (required when ups_cable is \"custom\", max 40 chars)",
+                    "type": "string",
+                    "example": "940-0625A"
+                },
+                "device": {
+                    "description": "UPS device path or network target (required when ups_type != \"usb\", cleared when ups_type == \"usb\")",
+                    "type": "string",
+                    "example": ""
+                },
+                "enabled": {
+                    "description": "Enable or disable apcupsd service",
+                    "type": "boolean",
+                    "example": true
+                },
+                "kill_ups": {
+                    "description": "Turn off UPS after server shutdown",
+                    "type": "boolean",
+                    "example": false
+                },
+                "minutes": {
+                    "description": "Remaining runtime minutes threshold (\u003e= 0)",
+                    "type": "integer",
+                    "example": 10
+                },
+                "override_ups_capacity": {
+                    "description": "Override nominal UPS capacity in watts (\u003e= 0); explicit null clears override; omit to preserve",
+                    "type": "integer",
+                    "x-nullable": true,
+                    "example": 1000
+                },
+                "timeout": {
+                    "description": "Seconds on battery before shutdown (\u003e= 0; 0 disables)",
+                    "type": "integer",
+                    "example": 0
+                },
+                "ups_cable": {
+                    "description": "UPS cable type",
+                    "type": "string",
+                    "enum": [
+                        "usb",
+                        "simple",
+                        "smart",
+                        "ether",
+                        "custom"
+                    ],
+                    "example": "usb"
+                },
+                "ups_type": {
+                    "description": "UPS protocol/driver type",
+                    "type": "string",
+                    "enum": [
+                        "usb",
+                        "apcsmart",
+                        "net",
+                        "snmp",
+                        "dumb",
+                        "pcnet",
+                        "modbus"
+                    ],
+                    "example": "usb"
                 }
             }
         },

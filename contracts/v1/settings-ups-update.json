@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "running": true,
+  "ups_cable": "usb",
+  "custom_ups_cable": "",
+  "ups_type": "usb",
+  "device": "",
+  "override_ups_capacity": null,
+  "battery_level": 20,
+  "minutes": 15,
+  "timeout": 0,
+  "kill_ups": true,
+  "nis_ip": "127.0.0.1",
+  "net_server": "on",
+  "ups_name": "LabUPS",
+  "model_name": "APC Back-UPS 1500",
+  "timestamp": "2026-01-01T00:00:00Z"
+}

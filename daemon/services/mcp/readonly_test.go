@@ -79,6 +79,8 @@ func TestReadOnlyModeBlocksWriteTools(t *testing.T) {
 		{"archive_notifications", map[string]any{"all": true, "confirm": true}},
 		{"unarchive_notifications", map[string]any{"all": true, "confirm": true}},
 		{"delete_archived_notifications", map[string]any{"confirm": true}},
+		// registerUPSConfigTools
+		{"update_ups_config", map[string]any{"battery_level": 20, "confirm": true}},
 	}
 
 	for _, tc := range writeCalls {

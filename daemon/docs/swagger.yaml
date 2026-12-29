@@ -6077,6 +6077,155 @@ definitions:
     required:
     - enabled
     type: object
+  dto.UPSConfig:
+    description: Built-in Unraid apcupsd UPS configuration and daemon status
+    properties:
+      battery_level:
+        description: Battery charge percentage threshold to initiate shutdown (BATTERYLEVEL,
+          0-100)
+        example: 10
+        type: integer
+      custom_ups_cable:
+        description: Custom cable identifier when ups_cable is "custom" (CUSTOMUPSCABLE)
+        example: ""
+        type: string
+      device:
+        description: UPS device path or network target (DEVICE); empty when ups_type
+          is "usb"
+        example: ""
+        type: string
+      enabled:
+        description: Whether apcupsd is persistently enabled (SERVICE="enable")
+        example: true
+        type: boolean
+      kill_ups:
+        description: Whether to turn off UPS after server shutdown (KILLUPS="yes"
+          and rc.6 killpower hook)
+        example: false
+        type: boolean
+      minutes:
+        description: Remaining runtime minutes threshold to initiate shutdown (MINUTES,
+          >= 0)
+        example: 10
+        type: integer
+      model_name:
+        description: Read-only UPS model name from apcupsd.conf or dynamix.apcupsd.cfg
+          (MODELNAME)
+        example: ""
+        type: string
+      net_server:
+        description: Read-only NIS network server setting from apcupsd.conf (NETSERVER)
+        example: "on"
+        type: string
+      nis_ip:
+        description: Read-only NIS listen IP from apcupsd.conf (NISIP)
+        example: 0.0.0.0
+        type: string
+      override_ups_capacity:
+        description: Manual nominal UPS capacity override in watts (OVERRIDE_UPS_CAPACITY);
+          null when not overridden
+        example: 1000
+        type: integer
+        x-nullable: true
+      running:
+        description: Whether apcupsd daemon is currently running
+        example: true
+        type: boolean
+      timeout:
+        description: Seconds on battery before initiating shutdown (TIMEOUT, 0 = disabled)
+        example: 0
+        type: integer
+      timestamp:
+        type: string
+      ups_cable:
+        description: UPS cable type (UPSCABLE)
+        enum:
+        - usb
+        - simple
+        - smart
+        - ether
+        - custom
+        example: usb
+        type: string
+      ups_name:
+        description: Read-only UPS name from apcupsd.conf (UPSNAME)
+        example: ""
+        type: string
+      ups_type:
+        description: UPS protocol/driver type (UPSTYPE)
+        enum:
+        - usb
+        - apcsmart
+        - net
+        - snmp
+        - dumb
+        - pcnet
+        - modbus
+        example: usb
+        type: string
+    type: object
+  dto.UPSConfigUpdateRequest:
+    description: Partial update payload for Unraid's built-in apcupsd UPS configuration
+    properties:
+      battery_level:
+        description: Battery charge percent threshold (0-100)
+        example: 10
+        type: integer
+      custom_ups_cable:
+        description: Custom cable string (required when ups_cable is "custom", max
+          40 chars)
+        example: 940-0625A
+        type: string
+      device:
+        description: UPS device path or network target (required when ups_type !=
+          "usb", cleared when ups_type == "usb")
+        example: ""
+        type: string
+      enabled:
+        description: Enable or disable apcupsd service
+        example: true
+        type: boolean
+      kill_ups:
+        description: Turn off UPS after server shutdown
+        example: false
+        type: boolean
+      minutes:
+        description: Remaining runtime minutes threshold (>= 0)
+        example: 10
+        type: integer
+      override_ups_capacity:
+        description: Override nominal UPS capacity in watts (>= 0); explicit null
+          clears override; omit to preserve
+        example: 1000
+        type: integer
+        x-nullable: true
+      timeout:
+        description: Seconds on battery before shutdown (>= 0; 0 disables)
+        example: 0
+        type: integer
+      ups_cable:
+        description: UPS cable type
+        enum:
+        - usb
+        - simple
+        - smart
+        - ether
+        - custom
+        example: usb
+        type: string
+      ups_type:
+        description: UPS protocol/driver type
+        enum:
+        - usb
+        - apcsmart
+        - net
+        - snmp
+        - dumb
+        - pcnet
+        - modbus
+        example: usb
+        type: string
+    type: object
   dto.UPSStatus:
     properties:
       battery_charge_percent:
@@ -11036,6 +11185,73 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: List selectable Unraid timezones
+      tags:
+      - Configuration
+  /settings/ups:
+    get:
+      description: Read Unraid's built-in apcupsd UPS configuration by merging dynamix.apcupsd.cfg,
+        apcupsd.conf, Unraid defaults, and live daemon status
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Built-in apcupsd UPS configuration and live status
+          schema:
+            $ref: '#/definitions/dto.UPSConfig'
+        "500":
+          description: Internal error reading UPS configuration
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: apcupsd configuration unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get built-in apcupsd UPS configuration
+      tags:
+      - Configuration
+    put:
+      consumes:
+      - application/json
+      description: Apply a partial persistent update to Unraid's built-in apcupsd
+        configuration (apcupsd.conf, dynamix.apcupsd.cfg, rc.6 killpower hook, and
+        rc.apcupsd service) with automatic transactional rollback on failure
+      parameters:
+      - description: Partial apcupsd UPS configuration update payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.UPSConfigUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Updated apcupsd UPS configuration and live status
+          schema:
+            $ref: '#/definitions/dto.UPSConfig'
+        "400":
+          description: Invalid request payload or validation failure
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network writes locked
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to apply configuration (includes rollback outcome)
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: apcupsd configuration or init script unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Update built-in apcupsd UPS configuration
       tags:
       - Configuration
   /settings/vm:
