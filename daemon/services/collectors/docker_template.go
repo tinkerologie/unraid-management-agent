@@ -100,6 +100,9 @@ func (c *DockerCollector) listNetworkDrivers(ctx context.Context) map[string]str
 
 	res, err := c.dockerClient.NetworkList(netCtx, client.NetworkListOptions{})
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		logger.Debug("Docker SDK: NetworkList failed during template enrichment (falling back to network names): %v", err)
 		return nil
 	}

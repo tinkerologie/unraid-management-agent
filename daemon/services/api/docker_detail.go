@@ -23,6 +23,10 @@ import (
 // expansion during live container detail fallback; tests may swap it.
 var dockerDetailLANIPFn = collectors.GetPrimaryLANIP
 
+// dockerDetailNetworkInspectTimeout bounds optional NetworkInspect lookups on a
+// cache miss so they cannot starve the parent GetDockerContainer template budget.
+var dockerDetailNetworkInspectTimeout = 1 * time.Second
+
 // GetDockerContainer resolves the live identity before using collected data.
 // Docker can replace a container under the same name between collections.
 func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.ContainerDetail, error) {
@@ -47,8 +51,14 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	if live.local && needTemplateEnrich && info.ComposeProject == "" && info.Name != "" {
 		if templatesDir := s.dockerUserTemplatesDir(); templatesDir != "" {
 			tplEntry, hasTemplate = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			tplLookedUp = true
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if needTemplateEnrich {
 		collectors.EnrichContainerFromTemplateEntryWithNetworks(&info, inspected.Config.Labels, tplEntry, hasTemplate, dockerDetailLANIPFn, live.networkDrivers, live.local)
@@ -176,20 +186,27 @@ func (s *Server) resolveDockerNetworkDrivers(ctx context.Context, engine *client
 		}
 	}
 
-	for _, ref := range targets {
-		if _, ok := drivers[ref]; ok {
-			continue
-		}
-		res, err := engine.NetworkInspect(ctx, ref, client.NetworkInspectOptions{})
-		if err != nil || res.Network.Driver == "" {
-			continue
-		}
-		drivers[ref] = res.Network.Driver
-		if res.Network.Name != "" {
-			drivers[res.Network.Name] = res.Network.Driver
-		}
-		if res.Network.ID != "" {
-			drivers[res.Network.ID] = res.Network.Driver
+	if len(targets) > 0 {
+		netCtx, cancel := context.WithTimeout(ctx, dockerDetailNetworkInspectTimeout)
+		defer cancel()
+		for _, ref := range targets {
+			if netCtx.Err() != nil {
+				break
+			}
+			if _, ok := drivers[ref]; ok {
+				continue
+			}
+			res, err := engine.NetworkInspect(netCtx, ref, client.NetworkInspectOptions{})
+			if err != nil || res.Network.Driver == "" {
+				continue
+			}
+			drivers[ref] = res.Network.Driver
+			if res.Network.Name != "" {
+				drivers[res.Network.Name] = res.Network.Driver
+			}
+			if res.Network.ID != "" {
+				drivers[res.Network.ID] = res.Network.Driver
+			}
 		}
 	}
 	if len(drivers) == 0 {

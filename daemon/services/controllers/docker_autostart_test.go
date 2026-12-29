@@ -547,8 +547,12 @@ func TestDockerAutostartErrorBranches(t *testing.T) {
 		if _, err := writeAutostartFileLocked(filepath.Join(regularFile, "autostart"), nil); err == nil {
 			t.Fatal("expected Lstat ENOTDIR error, got nil")
 		}
+	})
 
-		// Remove failure when clearing autostart file inside a read-only directory.
+	t.Run("remove failure in read-only directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
 		roDir := filepath.Join(t.TempDir(), "ro-dir")
 		if err := os.Mkdir(roDir, 0o700); err != nil {
 			t.Fatal(err)

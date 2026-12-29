@@ -553,3 +553,74 @@ func TestDockerDetailResolvesDirectLANWebUIViaNetworkInspect(t *testing.T) {
 		t.Fatalf("NetworkInspect calls = %d, want 1 (should reuse cached network driver)", netInspectCalls.Load())
 	}
 }
+
+func TestDockerDetailSlowNetworkInspectPreservesTemplateBudget(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	origTimeout := dockerDetailNetworkInspectTimeout
+	dockerDetailNetworkInspectTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { dockerDetailNetworkInspectTimeout = origTimeout })
+
+	socketDir, err := os.MkdirTemp("/tmp", "uma-dn-slow-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "docker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.56")
+			case strings.Contains(r.URL.Path, "/containers/slownet/json"):
+				_, _ = w.Write([]byte(`{
+					"Id":"7777777777771111111111111111111111111111111111111111111111111111",
+					"Name":"/slownet",
+					"State":{"Status":"running","Running":true},
+					"Config":{"Image":"app:latest","Labels":{"net.unraid.docker.managed":"dockerman"}},
+					"HostConfig":{"NetworkMode":"slowcustom"},
+					"NetworkSettings":{"Networks":{"slowcustom":{"NetworkID":"net-slow","IPAddress":"172.30.0.5"}},"Ports":{"8080/tcp":[{"HostPort":"18080"}]}}
+				}`))
+			case strings.Contains(r.URL.Path, "/networks/slowcustom"):
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	t.Setenv("DOCKER_HOST", "unix://"+socket)
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-slownet.xml", `<Container version="2">
+		<Name>slownet</Name>
+		<TemplateURL>https://example.com/templates/slownet.xml</TemplateURL>
+		<WebUI>http://[IP]:[PORT:8080]/</WebUI>
+		<Support>https://forums.unraid.net/topic/slownet/</Support>
+	</Container>`)
+
+	detail, err := server.GetDockerContainer(t.Context(), "slownet")
+	if err != nil {
+		t.Fatalf("GetDockerContainer() error = %v", err)
+	}
+	if detail == nil || detail.ManagedBy != dto.ContainerManagedByDockerMan || detail.IsOrphaned {
+		t.Fatalf("slow NetworkInspect must not drop template metadata: got %+v", detail)
+	}
+	if detail.CatalogLink != "https://example.com/templates/slownet.xml" {
+		t.Fatalf("CatalogLink = %q, want template URL", detail.CatalogLink)
+	}
+}

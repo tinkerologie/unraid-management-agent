@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -927,5 +928,60 @@ func TestTemplateEnrichmentEdgeCasesAndCoverage(t *testing.T) {
 	}
 	if len(cache.entries) != 1 {
 		t.Errorf("cache len after eviction = %d, want 1", len(cache.entries))
+	}
+}
+
+func TestDockerCollectorCanceledDuringNetworkListDoesNotPublish(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	socketDir, err := os.MkdirTemp("/tmp", "uma-dt-cancel-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "docker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.51")
+			case strings.HasSuffix(r.URL.Path, "/containers/json"):
+				_, _ = w.Write([]byte(`[{"Id":"aaaaaaaaaaaa0001","Names":["/plex"],"Image":"plex:latest","State":"running","HostConfig":{"NetworkMode":"br0"}}]`))
+			case strings.Contains(r.URL.Path, "/containers/aaaaaaaaaaaa0001/json"):
+				_, _ = w.Write([]byte(`{"Id":"aaaaaaaaaaaa0001","Name":"/plex","State":{"Status":"running"},"Config":{"Image":"plex:latest"},"HostConfig":{"NetworkMode":"br0"}}`))
+			case strings.HasSuffix(r.URL.Path, "/networks"):
+				cancel()
+				<-r.Context().Done()
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	t.Setenv("DOCKER_HOST", "unix://"+socket)
+
+	hub := domain.NewEventBus(10)
+	updates := hub.Sub(constants.TopicContainerListUpdate.Name)
+	defer hub.Unsub(updates)
+
+	c := NewDockerCollector(&domain.Context{Hub: hub}, nil)
+	c.templatesDir = t.TempDir()
+	defer c.Close()
+
+	if err := c.Refresh(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Refresh() error = %v, want context.Canceled", err)
+	}
+	select {
+	case msg := <-updates:
+		t.Fatalf("expected no published snapshot on canceled Refresh, got %#v", msg)
+	default:
 	}
 }

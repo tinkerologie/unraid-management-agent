@@ -247,6 +247,9 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 		c.applyAutostartMetadata(containers)
 	}
 	c.enrichDockerTemplates(ctx, containers, apiContainers, isLocal)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Source healthy (zero containers is normal, not degraded). Attach the
 	// inline status flag only when not healthy.
