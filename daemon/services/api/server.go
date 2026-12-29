@@ -76,13 +76,14 @@ type Server struct {
 	alertStore       *alerting.Store
 	watchdogRunner   *watchdog.Runner
 	// capabilityRefresher serves GET /capabilities?refresh=true; nil until set.
-	capabilityRefresher CapabilityRefresher
-	watchdogStore       *watchdog.Store
-	fanController       *controllers.FanController
-	cpuController       *controllers.CPUController
-	tuningController    *controllers.TuningController
-	agentSvc            *agent.Service
-	toolPolicyStore     *domain.ToolPolicyStore
+	capabilityRefresher      CapabilityRefresher
+	watchdogStore            *watchdog.Store
+	fanController            *controllers.FanController
+	cpuController            *controllers.CPUController
+	tuningController         *controllers.TuningController
+	systemSettingsController *controllers.SystemSettingsController
+	agentSvc                 *agent.Service
+	toolPolicyStore          *domain.ToolPolicyStore
 
 	communityAppsCatalog   *communityapps.Catalog
 	communityAppsService   *communityapps.Service
@@ -137,6 +138,11 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 			Hub: ctx.Hub,
 		}),
 	}
+
+	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+		AgentPort:         ctx.Port,
+		OnSettingsUpdated: s.refreshNetworkServicesCache,
+	})
 
 	if !ctx.WebSocketDisabled {
 		s.wsHub = NewWSHub()
@@ -305,6 +311,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/mover", s.handleMoverSettings).Methods("GET")                  // Issue #48
 	api.HandleFunc("/settings/services", s.handleServiceStatus).Methods("GET")               // Issue #49
 	api.HandleFunc("/settings/network-services", s.handleNetworkServices).Methods("GET")     // Network services status
+	api.HandleFunc("/settings/time", s.handleGetSystemTime).Methods("GET")                   // Issue #421
+	api.HandleFunc("/settings/timezones", s.handleListTimezones).Methods("GET")              // Issue #421
 
 	// Plugin endpoints (Issue #52, #410)
 	// Static sub-paths MUST stay before any parameterized /plugins/{name}/... routes.
@@ -334,6 +342,7 @@ func (s *Server) setupRoutes() {
 	// Configuration endpoints (write)
 	api.HandleFunc("/shares/{name}/config", s.handleUpdateShareConfig).Methods("POST")
 	api.HandleFunc("/settings/system", s.handleUpdateSystemSettings).Methods("POST")
+	api.HandleFunc("/settings/time", s.handleUpdateSystemTime).Methods("PUT")
 
 	// User Scripts endpoints
 	api.HandleFunc("/user-scripts", s.handleUserScripts).Methods("GET")
@@ -959,6 +968,36 @@ func (s *Server) SetCPUController(cc *controllers.CPUController) {
 // SetTuningController injects the tuning controller after initialization.
 func (s *Server) SetTuningController(tc *controllers.TuningController) {
 	s.tuningController = tc
+}
+
+// SetSystemSettingsController injects the controller used by persistent system
+// time and SSH configuration endpoints and MCP tools.
+func (s *Server) SetSystemSettingsController(ctrl *controllers.SystemSettingsController) {
+	if ctrl != nil {
+		ctrl.SetOnSettingsUpdatedIfNil(s.refreshNetworkServicesCache)
+	}
+	s.systemSettingsController = ctrl
+}
+
+// GetSystemSettingsController returns the system settings controller.
+func (s *Server) GetSystemSettingsController() *controllers.SystemSettingsController {
+	return s.systemSettingsController
+}
+
+func (s *Server) refreshNetworkServicesCache() {
+	s.InvalidateNetworkServicesCache()
+	provider := s.networkServicesStatus
+	if provider == nil {
+		provider = collectors.NewSettingsCollector().GetNetworkServicesStatus
+	}
+	status, err := provider()
+	if err != nil {
+		logger.Warning("API: Failed to refresh network services cache after settings update: %v", err)
+		return
+	}
+	if status != nil {
+		s.SetNetworkServicesCache(status)
+	}
 }
 
 // SetAgent wires the agent service into the API server.

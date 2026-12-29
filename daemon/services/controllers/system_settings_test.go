@@ -1,0 +1,644 @@
+package controllers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+)
+
+type fakeEmhttpdHarness struct {
+	sockPath         string
+	varIniPath       string
+	identCfgPath     string
+	timezonesKeyPath string
+
+	mu            sync.Mutex
+	receivedForms []url.Values
+	applyDelay    time.Duration
+	responseCode  int
+	responseBody  string
+	dropConn      bool
+	skipVarWrite  bool
+}
+
+func newFakeEmhttpdHarness(t *testing.T, varIni, identCfg, timezonesKey string) *fakeEmhttpdHarness {
+	t.Helper()
+	dir := t.TempDir()
+	h := &fakeEmhttpdHarness{
+		varIniPath:       filepath.Join(dir, "var.ini"),
+		identCfgPath:     filepath.Join(dir, "ident.cfg"),
+		timezonesKeyPath: filepath.Join(dir, "timezones.key"),
+		responseCode:     http.StatusOK,
+	}
+
+	if varIni != "" {
+		if err := os.WriteFile(h.varIniPath, []byte(varIni), 0o600); err != nil {
+			t.Fatalf("write var.ini: %v", err)
+		}
+	}
+	if identCfg != "" {
+		if err := os.WriteFile(h.identCfgPath, []byte(identCfg), 0o600); err != nil {
+			t.Fatalf("write ident.cfg: %v", err)
+		}
+	}
+	if timezonesKey != "" {
+		if err := os.WriteFile(h.timezonesKeyPath, []byte(timezonesKey), 0o600); err != nil {
+			t.Fatalf("write timezones.key: %v", err)
+		}
+	}
+
+	sockDir, err := os.MkdirTemp("/tmp", "uma-ctrl-*")
+	if err != nil {
+		t.Fatalf("create sock dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	h.sockPath = filepath.Join(sockDir, "emhttpd.socket")
+
+	ln, err := net.Listen("unix", h.sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(h.handleHTTP),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		_ = ln.Close()
+	})
+	return h
+}
+
+func (h *fakeEmhttpdHarness) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("bad form"))
+		return
+	}
+	cloned := make(url.Values, len(r.PostForm))
+	for k, v := range r.PostForm {
+		cloned[k] = append([]string(nil), v...)
+	}
+
+	h.mu.Lock()
+	h.receivedForms = append(h.receivedForms, cloned)
+	drop := h.dropConn
+	delay := h.applyDelay
+	code := h.responseCode
+	body := h.responseBody
+	skipWrite := h.skipVarWrite
+	h.mu.Unlock()
+
+	if drop {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+	}
+
+	if code == http.StatusOK && body == "" && !skipWrite && cloned.Get("setDateTime") == "apply" {
+		apply := func() {
+			content := fmt.Sprintf(
+				"csrf_token=\"%s\"\ntimeZone=\"%s\"\nUSE_NTP=\"%s\"\nNTP_SERVER1=\"%s\"\nNTP_SERVER2=\"%s\"\nNTP_SERVER3=\"%s\"\nNTP_SERVER4=\"%s\"\n",
+				cloned.Get("csrf_token"),
+				cloned.Get("timeZone"),
+				cloned.Get("USE_NTP"),
+				cloned.Get("NTP_SERVER1"),
+				cloned.Get("NTP_SERVER2"),
+				cloned.Get("NTP_SERVER3"),
+				cloned.Get("NTP_SERVER4"),
+			)
+			_ = os.WriteFile(h.varIniPath, []byte(content), 0o600)
+		}
+		if delay > 0 {
+			go func() {
+				time.Sleep(delay)
+				apply()
+			}()
+		} else {
+			apply()
+		}
+	}
+
+	w.WriteHeader(code)
+	if body != "" {
+		_, _ = w.Write([]byte(body))
+	}
+}
+
+func (h *fakeEmhttpdHarness) lastForm() url.Values {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.receivedForms) == 0 {
+		return nil
+	}
+	return h.receivedForms[len(h.receivedForms)-1]
+}
+
+func (h *fakeEmhttpdHarness) callCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.receivedForms)
+}
+
+func TestSystemSettingsController_ListTimezones(t *testing.T) {
+	t.Run("parses Unraid timezone table and preserves order", func(t *testing.T) {
+		tzTable := "# comment line\r\n" +
+			"\r\n" +
+			"Pacific/Midway|(UTC-11:00) Midway\r\n" +
+			"UTC|(UTC+00:00) UTC\n" +
+			"America/New_York|(UTC-05:00) Eastern Time\n" +
+			"malformed-line-without-pipe\n" +
+			"|missing-value\n"
+
+		h := newFakeEmhttpdHarness(t, "", "", tzTable)
+		fixedNow := time.Date(2026, 4, 12, 10, 30, 0, 0, time.UTC)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			TimezonesKeyPath: h.timezonesKeyPath,
+			Now:              func() time.Time { return fixedNow },
+		})
+
+		got, err := ctrl.ListTimezones(context.Background())
+		if err != nil {
+			t.Fatalf("ListTimezones failed: %v", err)
+		}
+		want := []dto.TimezoneOption{
+			{Value: "Pacific/Midway", Label: "(UTC-11:00) Midway"},
+			{Value: "UTC", Label: "(UTC+00:00) UTC"},
+			{Value: "America/New_York", Label: "(UTC-05:00) Eastern Time"},
+		}
+		if got.Count != len(want) || !reflect.DeepEqual(got.Timezones, want) {
+			t.Errorf("ListTimezones = %+v, want %+v", got, want)
+		}
+		if !got.Timestamp.Equal(fixedNow) {
+			t.Errorf("Timestamp = %v, want %v", got.Timestamp, fixedNow)
+		}
+	})
+
+	t.Run("unreadable timezone table returns ErrUnavailable", func(t *testing.T) {
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			TimezonesKeyPath: filepath.Join(t.TempDir(), "missing.key"),
+		})
+		_, err := ctrl.ListTimezones(context.Background())
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestSystemSettingsController_GetSystemTime(t *testing.T) {
+	t.Run("reads camelCase timeZone, 4-slot ntp_servers, UTC current_time, and ntpd/chronyd detection", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK\"\ntimeZone=\"Australia/Brisbane\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"time.cloudflare.com\"\nNTP_SERVER3=\"pool.ntp.org\"\n"
+		// Stale ident.cfg slot 2 must not leak through when var.ini is authoritative.
+		identCfg := "timeZone=\"UTC\"\r\nUSE_NTP=\"no\"\r\nNTP_SERVER2=\"stale.example.com\"\r\n"
+		h := newFakeEmhttpdHarness(t, varIni, identCfg, "")
+
+		loc := time.FixedZone("AEST", 10*3600)
+		fixedNow := time.Date(2026, 4, 12, 20, 30, 0, 0, loc)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:   h.varIniPath,
+			IdentCfgPath: h.identCfgPath,
+			Now:          func() time.Time { return fixedNow },
+			ListProcessNames: func() map[string]struct{} {
+				return map[string]struct{}{"chronyd": {}}
+			},
+		})
+
+		got, err := ctrl.GetSystemTime(context.Background())
+		if err != nil {
+			t.Fatalf("GetSystemTime failed: %v", err)
+		}
+		if got.CurrentTime != "2026-04-12T10:30:00Z" {
+			t.Errorf("CurrentTime = %q, want 2026-04-12T10:30:00Z", got.CurrentTime)
+		}
+		if got.TimeZone != "Australia/Brisbane" {
+			t.Errorf("TimeZone = %q, want Australia/Brisbane", got.TimeZone)
+		}
+		if !got.UseNTP || !got.NTPRunning {
+			t.Errorf("UseNTP=%v NTPRunning=%v, want true/true", got.UseNTP, got.NTPRunning)
+		}
+		wantServers := []string{"time.cloudflare.com", "", "pool.ntp.org", ""}
+		if !reflect.DeepEqual(got.NTPServers, wantServers) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, wantServers)
+		}
+	})
+
+	t.Run("falls back to ident.cfg when var.ini is absent", func(t *testing.T) {
+		identCfg := "timeZone=\"Europe/London\"\r\nUSE_NTP=\"yes\"\r\nNTP_SERVER1=\"0.pool.ntp.org\"\r\n"
+		h := newFakeEmhttpdHarness(t, "", identCfg, "")
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:   h.varIniPath, // does not exist
+			IdentCfgPath: h.identCfgPath,
+			ListProcessNames: func() map[string]struct{} {
+				return map[string]struct{}{"ntpd": {}}
+			},
+		})
+
+		got, err := ctrl.GetSystemTime(context.Background())
+		if err != nil {
+			t.Fatalf("GetSystemTime failed: %v", err)
+		}
+		if got.TimeZone != "Europe/London" || !got.UseNTP || !got.NTPRunning {
+			t.Errorf("unexpected SystemTime: %+v", got)
+		}
+		wantServers := []string{"0.pool.ntp.org", "", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, wantServers) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, wantServers)
+		}
+	})
+
+	t.Run("returns ErrUnavailable when both var.ini and ident.cfg are missing", func(t *testing.T) {
+		dir := t.TempDir()
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:   filepath.Join(dir, "missing-var.ini"),
+			IdentCfgPath: filepath.Join(dir, "missing-ident.cfg"),
+		})
+		_, err := ctrl.GetSystemTime(context.Background())
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("err = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
+	defaultTZTable := "UTC|(UTC+00:00) UTC\nAmerica/New_York|(UTC-05:00) Eastern\nEurope/London|(UTC+00:00) London\n"
+
+	t.Run("partial timezone update preserves NTP servers, runs ResetTZ best-effort, polls delayed var.ini, and triggers cache refresh", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK1\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"time.cloudflare.com\"\nNTP_SERVER2=\"time.google.com\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		h.applyDelay = 40 * time.Millisecond
+
+		var resetCalls atomic.Int32
+		var refreshCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			IdentCfgPath:      h.identCfgPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      10 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"ntpd": {}} },
+			ResetTZ: func(_ context.Context) error {
+				resetCalls.Add(1)
+				return errors.New("simulated ResetTZ failure")
+			},
+			OnSettingsUpdated: func() {
+				refreshCalls.Add(1)
+			},
+		})
+
+		tz := "America/New_York"
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if err != nil {
+			t.Fatalf("UpdateSystemTime failed: %v", err)
+		}
+		if got.TimeZone != "America/New_York" {
+			t.Errorf("TimeZone = %q, want America/New_York", got.TimeZone)
+		}
+		wantServers := []string{"time.cloudflare.com", "time.google.com", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, wantServers) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, wantServers)
+		}
+		if resetCalls.Load() != 1 {
+			t.Errorf("ResetTZ calls = %d, want 1", resetCalls.Load())
+		}
+		if refreshCalls.Load() != 1 {
+			t.Errorf("OnSettingsUpdated calls = %d, want 1", refreshCalls.Load())
+		}
+		form := h.lastForm()
+		if form.Get("setDateTime") != "apply" || form.Get("newDateTime") != "" || form.Get("USE_NTP") != "yes" {
+			t.Errorf("unexpected form: %v", form)
+		}
+	})
+
+	t.Run("omitting time_zone preserves custom timezone and skips ResetTZ", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK2\"\ntimeZone=\"custom\"\nUSE_NTP=\"no\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+
+		var resetCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ: func(_ context.Context) error {
+				resetCalls.Add(1)
+				return nil
+			},
+		})
+
+		useNTP := true
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{UseNTP: &useNTP})
+		if err != nil {
+			t.Fatalf("UpdateSystemTime failed: %v", err)
+		}
+		if got.TimeZone != "custom" {
+			t.Errorf("TimeZone = %q, want custom", got.TimeZone)
+		}
+		// Enabling NTP with all empty slots falls back to pool.ntp.org in slot 1.
+		wantServers := []string{"pool.ntp.org", "", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, wantServers) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, wantServers)
+		}
+		if resetCalls.Load() != 0 {
+			t.Errorf("ResetTZ should not be called when timezone unchanged, got %d", resetCalls.Load())
+		}
+	})
+
+	t.Run("manual mode transitions and defaults", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK3\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+
+		fixedNow := time.Date(2026, 5, 1, 14, 22, 33, 0, time.UTC)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			Now:               func() time.Time { return fixedNow },
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ:           func(_ context.Context) error { return nil },
+		})
+
+		// Transition true -> false without manual_date_time -> ErrInvalidRequest
+		useNTPFalse := false
+		_, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{UseNTP: &useNTPFalse})
+		if !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("transition without manual_date_time err = %v, want ErrInvalidRequest", err)
+		}
+		if h.callCount() != 0 {
+			t.Errorf("emhttpd should not be called on validation error")
+		}
+
+		// Transition true -> false with valid manual_date_time succeeds
+		manualDT := "2026-05-01 12:00:00"
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{
+			UseNTP:         &useNTPFalse,
+			ManualDateTime: &manualDT,
+		})
+		if err != nil {
+			t.Fatalf("transition with valid manual_date_time failed: %v", err)
+		}
+		if got.UseNTP {
+			t.Errorf("UseNTP = true, want false")
+		}
+		if form := h.lastForm(); form.Get("newDateTime") != manualDT {
+			t.Errorf("newDateTime = %q, want %q", form.Get("newDateTime"), manualDT)
+		}
+
+		// Already in manual mode: timezone-only update omits manual_date_time and defaults to server local time
+		tz := "Europe/London"
+		got, err = ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if err != nil {
+			t.Fatalf("timezone update in manual mode failed: %v", err)
+		}
+		if got.TimeZone != "Europe/London" {
+			t.Errorf("TimeZone = %q, want Europe/London", got.TimeZone)
+		}
+		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 14:22:33" {
+			t.Errorf("newDateTime = %q, want 2026-05-01 14:22:33", form.Get("newDateTime"))
+		}
+	})
+
+	t.Run("validation rejects invalid inputs before calling emhttpd", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK4\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+		})
+
+		strPtr := func(s string) *string { return &s }
+		boolPtr := func(b bool) *bool { return &b }
+		slicePtr := func(ss []string) *[]string { return &ss }
+
+		cases := []struct {
+			name string
+			req  *dto.SystemTimeUpdateRequest
+		}{
+			{name: "empty request", req: &dto.SystemTimeUpdateRequest{}},
+			{name: "timezone not in allowlist", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("Mars/Olympus")}},
+			{name: "timezone Local rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("Local")}},
+			{name: "timezone traversal rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("../etc/passwd")}},
+			{name: "timezone whitespace rejected", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("America/New_York ")}},
+			{name: "timezone custom rejected when explicitly supplied", req: &dto.SystemTimeUpdateRequest{TimeZone: strPtr("custom")}},
+			{name: "more than 4 ntp servers", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{"a.com", "b.com", "c.com", "d.com", "e.com"})}},
+			{name: "ntp server > 40 chars", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{strings.Repeat("a", 37) + ".com"})}},
+			{name: "ntp server invalid hostname", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{"bad host.com"})}},
+			{name: "ntp server injection newline", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{"pool.ntp.org\nUSE_SSH=no"})}},
+			{name: "ntp server invalid IP 999.999.999.999", req: &dto.SystemTimeUpdateRequest{NTPServers: slicePtr([]string{"999.999.999.999"})}},
+			{name: "manual_date_time rejected while use_ntp is true", req: &dto.SystemTimeUpdateRequest{ManualDateTime: strPtr("2026-04-12 10:00:00")}},
+			{name: "manual_date_time invalid calendar date", req: &dto.SystemTimeUpdateRequest{UseNTP: boolPtr(false), ManualDateTime: strPtr("2026-02-30 10:00:00")}},
+			{name: "manual_date_time wrong format", req: &dto.SystemTimeUpdateRequest{UseNTP: boolPtr(false), ManualDateTime: strPtr("2026-04-12T10:00:00Z")}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ctrl.UpdateSystemTime(context.Background(), tc.req)
+				if !errors.Is(err, ErrInvalidRequest) {
+					t.Errorf("err = %v, want ErrInvalidRequest", err)
+				}
+			})
+		}
+		if h.callCount() != 0 {
+			t.Errorf("emhttpd received %d calls on invalid inputs, want 0", h.callCount())
+		}
+	})
+
+	t.Run("absent timezones.key falls back to safe IANA validation", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK5\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", "")
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  filepath.Join(t.TempDir(), "absent-timezones.key"),
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ:           func(_ context.Context) error { return nil },
+		})
+
+		// Still rejects Local and traversal
+		for _, bad := range []string{"Local", "local", "../UTC", "America/New York", "Invalid/Zone"} {
+			tz := bad
+			if _, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz}); !errors.Is(err, ErrInvalidRequest) {
+				t.Errorf("bad tz %q: err = %v, want ErrInvalidRequest", bad, err)
+			}
+		}
+
+		// Accepts valid IANA timezone
+		good := "America/Chicago"
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &good})
+		if err != nil {
+			t.Fatalf("valid IANA fallback failed: %v", err)
+		}
+		if got.TimeZone != "America/Chicago" {
+			t.Errorf("TimeZone = %q, want America/Chicago", got.TimeZone)
+		}
+	})
+
+	t.Run("accepts IPv4, IPv6, and pads shorter ntp_servers slice to clear trailing slots", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK6\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"old1.ntp.org\"\nNTP_SERVER2=\"old2.ntp.org\"\nNTP_SERVER3=\"old3.ntp.org\"\nNTP_SERVER4=\"old4.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+		})
+
+		servers := []string{"192.168.1.1", "2001:4860:4860::8888"}
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{NTPServers: &servers})
+		if err != nil {
+			t.Fatalf("UpdateSystemTime failed: %v", err)
+		}
+		want := []string{"192.168.1.1", "2001:4860:4860::8888", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, want) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, want)
+		}
+	})
+
+	t.Run("empty ntp_servers slice while use_ntp true falls back to pool.ntp.org and trims spaces", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK7\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"old.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+		})
+
+		empty := []string{}
+		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{NTPServers: &empty})
+		if err != nil {
+			t.Fatalf("empty ntp_servers fallback failed: %v", err)
+		}
+		want := []string{"pool.ntp.org", "", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, want) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, want)
+		}
+
+		spaced := []string{"  time.google.com  "}
+		got, err = ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{NTPServers: &spaced})
+		if err != nil {
+			t.Fatalf("trimmed ntp_servers failed: %v", err)
+		}
+		want = []string{"time.google.com", "", "", ""}
+		if !reflect.DeepEqual(got.NTPServers, want) {
+			t.Errorf("NTPServers = %#v, want %#v", got.NTPServers, want)
+		}
+	})
+
+	t.Run("emhttpd error body maps to ErrUpstream and missing socket maps to ErrUnavailable", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK8\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		h.responseBody = "emhttpd apply rejected"
+
+		var resetCalls, refreshCalls atomic.Int32
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			ResetTZ:           func(_ context.Context) error { resetCalls.Add(1); return nil },
+			OnSettingsUpdated: func() { refreshCalls.Add(1) },
+		})
+
+		tz := "America/New_York"
+		_, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if !errors.Is(err, ErrUpstream) {
+			t.Fatalf("err = %v, want ErrUpstream", err)
+		}
+		if resetCalls.Load() != 0 || refreshCalls.Load() != 0 {
+			t.Errorf("failed apply must not invoke ResetTZ (%d) or OnSettingsUpdated (%d)", resetCalls.Load(), refreshCalls.Load())
+		}
+
+		ctrlUnavailable := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: filepath.Join(t.TempDir(), "missing.socket"),
+		})
+		_, err = ctrlUnavailable.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("missing socket err = %v, want ErrUnavailable", err)
+		}
+	})
+
+	t.Run("concurrent partial updates are serialized without losing fields", func(t *testing.T) {
+		varIni := "csrf_token=\"TOK9\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
+		h.applyDelay = 20 * time.Millisecond
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			ListProcessNames:  func() map[string]struct{} { return nil },
+			ResetTZ:           func(_ context.Context) error { return nil },
+		})
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tz := "America/New_York"
+			_, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{TimeZone: &tz})
+			errCh <- err
+		}()
+		go func() {
+			defer wg.Done()
+			servers := []string{"time.cloudflare.com"}
+			_, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{NTPServers: &servers})
+			errCh <- err
+		}()
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			if err != nil {
+				t.Fatalf("concurrent update failed: %v", err)
+			}
+		}
+
+		finalState, err := ctrl.GetSystemTime(context.Background())
+		if err != nil {
+			t.Fatalf("GetSystemTime after concurrent updates failed: %v", err)
+		}
+		if finalState.TimeZone != "America/New_York" {
+			t.Errorf("lost timezone update: got %q, want America/New_York", finalState.TimeZone)
+		}
+		wantServers := []string{"time.cloudflare.com", "", "", ""}
+		if !reflect.DeepEqual(finalState.NTPServers, wantServers) {
+			t.Errorf("lost NTP server update: got %#v, want %#v", finalState.NTPServers, wantServers)
+		}
+	})
+}
