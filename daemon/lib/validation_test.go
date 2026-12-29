@@ -926,6 +926,30 @@ func TestValidateNotificationImportance(t *testing.T) {
 	}
 }
 
+func TestNormalizeNotificationImportance(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{name: "normal maps to info", input: "normal", want: "info"},
+		{name: "info stays info", input: "info", want: "info"},
+		{name: "warning stays warning", input: "warning", want: "warning"},
+		{name: "alert stays alert", input: "alert", want: "alert"},
+		{name: "trimmed and lowercased normal", input: "  Normal  ", want: "info"},
+		{name: "empty stays empty", input: "", want: ""},
+		{name: "unknown lowercased", input: "DEBUG", want: "debug"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NormalizeNotificationImportance(tt.input); got != tt.want {
+				t.Errorf("NormalizeNotificationImportance(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateMCPConnectSecret(t *testing.T) {
 	tests := []struct {
 		name    string

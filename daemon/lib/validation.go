@@ -741,6 +741,17 @@ func ValidateNotificationImportance(importance string) error {
 	}
 }
 
+// NormalizeNotificationImportance maps Unraid Dynamix's "normal" importance
+// level to "info" so filtering, deduplication, and bulk importance selection
+// treat "normal" and "info" consistently.
+func NormalizeNotificationImportance(importance string) string {
+	normalized := strings.ToLower(strings.TrimSpace(importance))
+	if normalized == "normal" {
+		return "info"
+	}
+	return normalized
+}
+
 // ValidateToolPolicyValue validates that a policy string is one of the supported values:
 // "default", "hidden", "read_only", "allow", "ask".
 // Delegates to domain.ValidateToolPolicyValue as the canonical source of truth.
