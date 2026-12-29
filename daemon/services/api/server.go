@@ -313,6 +313,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/settings/network-services", s.handleNetworkServices).Methods("GET")     // Network services status
 	api.HandleFunc("/settings/time", s.handleGetSystemTime).Methods("GET")                   // Issue #421
 	api.HandleFunc("/settings/timezones", s.handleListTimezones).Methods("GET")              // Issue #421
+	api.HandleFunc("/settings/ssh", s.handleGetSSHSettings).Methods("GET")                   // Issue #422
 
 	// Plugin endpoints (Issue #52, #410)
 	// Static sub-paths MUST stay before any parameterized /plugins/{name}/... routes.
@@ -343,6 +344,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/shares/{name}/config", s.handleUpdateShareConfig).Methods("POST")
 	api.HandleFunc("/settings/system", s.handleUpdateSystemSettings).Methods("POST")
 	api.HandleFunc("/settings/time", s.handleUpdateSystemTime).Methods("PUT")
+	api.HandleFunc("/settings/ssh", s.handleUpdateSSHSettings).Methods("PUT")
 
 	// User Scripts endpoints
 	api.HandleFunc("/user-scripts", s.handleUserScripts).Methods("GET")

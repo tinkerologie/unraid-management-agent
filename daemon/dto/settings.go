@@ -246,3 +246,19 @@ type TimezoneList struct {
 	Count     int              `json:"count" example:"418"`
 	Timestamp time.Time        `json:"timestamp"`
 }
+
+// SSHSettings represents persistent SSH configuration and runtime daemon status.
+// @Description Persistent SSH configuration and runtime sshd status
+type SSHSettings struct {
+	Enabled   bool      `json:"enabled" example:"true"` // Whether SSH is persistently enabled (USE_SSH="yes")
+	Running   bool      `json:"running" example:"true"` // Whether sshd is currently running
+	Port      int       `json:"port" example:"22"`      // Configured SSH listening port (PORTSSH, defaults to 22)
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// SSHSettingsUpdateRequest represents a partial update to persistent SSH configuration.
+// @Description Partial update payload for persistent SSH configuration
+type SSHSettingsUpdateRequest struct {
+	Enabled *bool `json:"enabled,omitempty" example:"true"` // Persistently enable or disable SSH
+	Port    *int  `json:"port,omitempty" example:"2222"`    // Target SSH port (1..65535)
+}

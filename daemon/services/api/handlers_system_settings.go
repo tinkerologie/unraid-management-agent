@@ -84,6 +84,61 @@ func (s *Server) handleUpdateSystemTime(w http.ResponseWriter, r *http.Request) 
 	respondJSON(w, http.StatusOK, updated)
 }
 
+// handleGetSSHSettings godoc
+//
+//	@Summary		Get persistent SSH configuration
+//	@Description	Read persistent SSH enabled state, configured port, and live sshd daemon status from runtime state with boot config fallback
+//	@Tags			Configuration
+//	@Produce		json
+//	@Success		200	{object}	dto.SSHSettings	"Persistent SSH configuration and sshd status"
+//	@Failure		503	{object}	dto.Response	"SSH configuration unavailable"
+//	@Router			/settings/ssh [get]
+func (s *Server) handleGetSSHSettings(w http.ResponseWriter, r *http.Request) {
+	logger.Debug("API: Getting persistent SSH settings")
+
+	ctrl := s.getOrDefaultSystemSettingsController()
+	status, err := ctrl.GetSSHSettings(r.Context())
+	if err != nil {
+		respondSystemSettingsError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, status)
+}
+
+// handleUpdateSSHSettings godoc
+//
+//	@Summary		Update persistent SSH configuration
+//	@Description	Apply a partial persistent update to SSH enabled state or listening port via emhttpd while preserving Management Access settings
+//	@Tags			Configuration
+//	@Accept			json
+//	@Produce		json
+//	@Param			request	body		dto.SSHSettingsUpdateRequest	true	"Partial SSH configuration update payload"
+//	@Success		200		{object}	dto.SSHSettings					"Updated SSH configuration and sshd status"
+//	@Failure		400		{object}	dto.Response					"Invalid request payload"
+//	@Failure		401		{object}	dto.Response					"Unauthorized"
+//	@Failure		403		{object}	dto.Response					"Network writes locked"
+//	@Failure		409		{object}	dto.Response					"SSH port collides with active Management Access or Management Agent port"
+//	@Failure		502		{object}	dto.Response					"emhttpd rejected or failed to confirm update"
+//	@Failure		503		{object}	dto.Response					"emhttpd or Management Access runtime baseline unavailable"
+//	@Security		BearerAuth
+//	@Router			/settings/ssh [put]
+func (s *Server) handleUpdateSSHSettings(w http.ResponseWriter, r *http.Request) {
+	logger.Info("API: Updating persistent SSH settings")
+
+	var req dto.SSHSettingsUpdateRequest
+	if !decodeStrictJSON(w, r, &req) {
+		return
+	}
+
+	ctrl := s.getOrDefaultSystemSettingsController()
+	updated, err := ctrl.UpdateSSHSettings(r.Context(), &req)
+	if err != nil {
+		respondSystemSettingsError(w, err)
+		return
+	}
+	respondJSON(w, http.StatusOK, updated)
+}
+
 func (s *Server) getOrDefaultSystemSettingsController() *controllers.SystemSettingsController {
 	if s.systemSettingsController != nil {
 		return s.systemSettingsController
