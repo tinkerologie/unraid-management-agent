@@ -16,7 +16,8 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | --- | --- |
 | `/health` | Liveness check |
 | `/health/report` | Aggregated health report |
-| `/system` | System info (CPU, RAM, uptime, temps) |
+| `/system` | System info (CPU + state breakdown & per-package power/temp, RAM, uptime, temps) |
+| `/system/boot` | Current boot device, Unraid 7.3+ internal-boot eligibility flags (`var.ini`), and non-USB candidate drive warnings |
 | `/array` | Array status |
 | `/disks`, `/disks/{id}`, `/disks/assignable` | All disks / one disk (SMART + kernel partitions/hardware metadata) / native `devs.ini` assignable drives |
 | `/shares` | Network shares |
@@ -25,6 +26,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/docker/stats`, `/docker/networks`, `/docker/updates` | Aggregate stats / networks / update status |
 | `/vm`, `/vm/{id}`, `/vm/{id}/icon` | VMs / one VM / local icon image |
 | `/vm/{name}/snapshots` | VM snapshots |
+| `/hardware/pci`, `/hardware/usb` | Host PCI devices (IOMMU groups, VFIO binding/config, `?vfio_only=true`) / privacy-safe host USB devices (no serials) |
 | `/gpu`, `/ups`, `/nut` | GPU / UPS / NUT status |
 | `/network/access-urls` | Access URLs (LAN/WAN/WireGuard/mDNS/IPv6) |
 | `/notifications`, `/notifications/overview`, `/notifications/warnings-and-alerts` | Notifications / counts / deduplicated unread warnings and alerts |

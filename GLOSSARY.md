@@ -34,6 +34,10 @@ _Avoid_: Calling Docker Compose containers orphaned, or conflating orphaned cont
 Unraid 7.x's built-in per-container Tailscale sidecar configuration detected from `net.unraid.docker.tailscale.*` labels or `TAILSCALE_STATE_DIR`, queried locally via Docker exec without outbound Tailscale internet requests and with raw `auth_url` login tokens omitted.
 _Avoid_: Host-level Tailscale telemetry or external Tailscale control-plane API queries.
 
+**VFIO-bound device**:
+A host PCI device whose active kernel driver is `vfio-pci` (`vfio_bound: true`), reserving it from host drivers for direct assignment to a virtual machine. Distinct from a VFIO-configured device (`vfio_configured: true`), which is listed in `/boot/config/vfio-pci.cfg` for boot-time isolation but may still be bound to a host driver until reboot.
+_Avoid_: Host-managed PCI device, USB passthrough device, calling a `vfio-pci.cfg`-only device VFIO-bound.
+
 ### Collection and source health
 
 **Collector**:

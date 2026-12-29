@@ -792,6 +792,25 @@ Get system information including CPU, memory, temperatures, and uptime.
     "cpu0": 0.5,
     "cpu1": 0.3
   },
+  "cpu_breakdown": {
+    "user": 25.4,
+    "nice": 0.2,
+    "system": 8.1,
+    "idle": 62.5,
+    "iowait": 2.3,
+    "irq": 0.1,
+    "softirq": 1.2,
+    "steal": 0.2,
+    "guest": 0
+  },
+  "cpu_packages": [
+    {
+      "id": 0,
+      "name": "package-0",
+      "power_watts": 42.5,
+      "temp_celsius": 48
+    }
+  ],
   "cpu_temp_celsius": 36,
   "ram_usage_percent": 41.82,
   "ram_total_bytes": 33328332800,
@@ -853,6 +872,8 @@ Get system information including CPU, memory, temperatures, and uptime.
 - `cpu_per_core_usage`: Per-core CPU usage map (optional), from the same snapshot as `cpu_usage_percent`.
   New cores and reset counters use the since-boot average. Zero deltas retain the previous reading and baseline.
   Failed CPU reads preserve the baseline, so the next successful reading spans the gap.
+- `cpu_breakdown`: Optional `/proc/stat` CPU state breakdown (`user`, `nice`, `system`, `idle`, `iowait`, `irq`, `softirq`, `steal`, `guest`) computed over the same collection window as `cpu_usage_percent` (omitted when unavailable).
+- `cpu_packages`: Optional per-socket CPU package telemetry array (`id`, `name`, optional `power_watts` from Intel RAPL, optional `temp_celsius` from `hwmon`/`sensors`, omitted when unavailable).
 - `cpu_temp_celsius`: CPU temperature in Celsius
 - `ram_usage_percent`: RAM usage percentage
 - `ram_total_bytes`: Total RAM in bytes
@@ -2988,6 +3009,95 @@ curl http://192.168.20.21:8043/api/v1/network/cards
 
 ---
 
+### GET /hardware/pci
+
+List host PCI devices discovered directly from Linux sysfs (`/sys/bus/pci/devices`), including IOMMU group, active kernel driver, live VFIO binding state (`driver == "vfio-pci"`), and Unraid `/boot/config/vfio-pci.cfg` configuration, optionally enriched with friendly vendor/device/class names from `lspci -Dmm`. Degrades gracefully to hex IDs when `lspci` or `vfio-pci.cfg` is unavailable.
+
+**Query Parameters**:
+
+| Parameter   | Type    | Required | Description                                                                                 | Default |
+| ----------- | ------- | -------- | ------------------------------------------------------------------------------------------- | ------- |
+| `vfio_only` | boolean | No       | When `true`, return only VFIO-bound or VFIO-configured PCI devices (`400` on invalid value) | `false` |
+
+**Response (200 OK)**:
+
+```json
+{
+  "devices": [
+    {
+      "address": "0000:00:00.0",
+      "vendor_id": "8086",
+      "device_id": "191f",
+      "class_code": "060000",
+      "vendor_name": "Intel Corporation",
+      "device_name": "Xeon Host Bridge",
+      "class_name": "Host bridge",
+      "iommu_group": 0,
+      "vfio_bound": false,
+      "vfio_configured": false
+    },
+    {
+      "address": "0000:01:00.0",
+      "vendor_id": "10de",
+      "device_id": "1b80",
+      "class_code": "030000",
+      "vendor_name": "NVIDIA Corporation",
+      "device_name": "GP104 [GeForce GTX 1080]",
+      "class_name": "VGA compatible controller",
+      "iommu_group": 12,
+      "driver": "vfio-pci",
+      "vfio_bound": true,
+      "vfio_configured": true
+    }
+  ],
+  "count": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+**Example**:
+
+```bash
+curl "http://192.168.20.21:8043/api/v1/hardware/pci?vfio_only=true"
+```
+
+---
+
+### GET /hardware/usb
+
+List attached host USB devices discovered directly from Linux sysfs (`/sys/bus/usb/devices`, excluding interface sub-entries containing `:`), optionally enriched with descriptions from `lsusb`. USB serial numbers are intentionally excluded for privacy. Degrades gracefully when `lsusb` is unavailable.
+
+**Response (200 OK)**:
+
+```json
+{
+  "devices": [
+    {
+      "bus": 1,
+      "device": 2,
+      "vendor_id": "0781",
+      "product_id": "5567",
+      "manufacturer": "SanDisk",
+      "product": "Cruzer Blade",
+      "description": "SanDisk Corp. Cruzer Blade",
+      "speed": "480",
+      "class": "00",
+      "max_power": "200mA"
+    }
+  ],
+  "count": 1,
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+**Example**:
+
+```bash
+curl http://192.168.20.21:8043/api/v1/hardware/usb
+```
+
+---
+
 ## Collector Management
 
 The agent runs multiple collectors that gather data at configurable intervals. These endpoints allow runtime management of collectors without restarting the agent.
@@ -4008,6 +4118,51 @@ Get OS and plugin update availability.
 
 ---
 
+### GET /system/boot
+
+Read-only system boot device details, Unraid 7.3+ internal-boot eligibility flags parsed from `var.ini`, detection of booting from USB flash while an internal-boot GPT layout is already present on another non-USB drive, and non-USB assignable candidate drives with human-readable capacity and partition-erasure warnings. Degrades gracefully on older Unraid 6.12/7.2 releases by omitting 7.3+ keys when absent.
+
+**Response (200 OK — Unraid 7.3+)**:
+
+```json
+{
+  "device_type": "usb",
+  "device": "sda1",
+  "filesystem": "vfat",
+  "boot_eligible": true,
+  "enable_boot_transfer": true,
+  "boot_size_default_mib": 16384,
+  "array_stopped": true,
+  "reserved_names": ["flash", "user", "boot", "disk0"],
+  "booted_from_flash_with_internal_boot_setup": true,
+  "candidate_drives": [
+    {
+      "id": "Samsung_SSD_980_PRO_2TB_S5GXNX0R999999",
+      "name": "dev1",
+      "device": "nvme1n1",
+      "model": "Samsung SSD 980 PRO 2TB",
+      "serial_number": "S5GXNX0R999999",
+      "size_bytes": 2000398934016,
+      "interface_type": "nvme",
+      "eligible": true,
+      "warnings": ["Drive has 1 existing partition (nvme1n1p1); existing data will be erased if used for internal boot"]
+    }
+  ],
+  "drive_warnings": [
+    "nvme1n1: Drive has 1 existing partition (nvme1n1p1); existing data will be erased if used for internal boot"
+  ],
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+**Example**:
+
+```bash
+curl http://192.168.20.21:8043/api/v1/system/boot
+```
+
+---
+
 ### GET /system/flash
 
 Get USB flash boot drive health information.
@@ -4736,76 +4891,80 @@ Prometheus exposition format endpoint for native Grafana integration.
 
 #### Available Metrics
 
-| Category     | Metric                                           | Type    | Labels                           | Description                                                                   |
-| ------------ | ------------------------------------------------ | ------- | -------------------------------- | ----------------------------------------------------------------------------- |
-| **System**   | `unraid_system_info`                             | Gauge   | hostname, version, agent_version | Unraid system information (always 1)                                          |
-|              | `unraid_system_uptime_seconds`                   | Gauge   | -                                | System uptime in seconds                                                      |
-|              | `unraid_cpu_usage_percent`                       | Gauge   | -                                | Current CPU usage percentage                                                  |
-|              | `unraid_cpu_temperature_celsius`                 | Gauge   | -                                | CPU temperature                                                               |
-|              | `unraid_cpu_power_watts`                         | Gauge   | -                                | CPU package power (Intel RAPL); 0 when RAPL readings are not available        |
-|              | `unraid_dram_power_watts`                        | Gauge   | -                                | DRAM power (Intel RAPL); 0 when RAPL readings are not available               |
-|              | `unraid_memory_total_bytes`                      | Gauge   | -                                | Total system memory                                                           |
-|              | `unraid_memory_used_bytes`                       | Gauge   | -                                | Used system memory                                                            |
-|              | `unraid_memory_usage_percent`                    | Gauge   | -                                | Memory usage percentage                                                       |
-|              | `unraid_system_safe_mode`                        | Gauge   | -                                | System booted in safe mode (1=safe mode, 0=normal; omitted when unknown)      |
-|              | `unraid_system_config_valid`                     | Gauge   | -                                | Unraid boot configuration validity (1=valid, 0=invalid; omitted when unknown) |
-| **Array**    | `unraid_array_state`                             | Gauge   | -                                | Array state (1=started, 0=stopped)                                            |
-|              | `unraid_array_total_bytes`                       | Gauge   | -                                | Total array capacity                                                          |
-|              | `unraid_array_used_bytes`                        | Gauge   | -                                | Used array space                                                              |
-|              | `unraid_array_free_bytes`                        | Gauge   | -                                | Free array space                                                              |
-|              | `unraid_array_usage_percent`                     | Gauge   | -                                | Array usage percentage                                                        |
-|              | `unraid_array_capacity_sample_timestamp_seconds` | Gauge   | -                                | Unix time of the last capacity measurement; 0 when no sample is available     |
-|              | `unraid_parity_valid`                            | Gauge   | -                                | Parity validity (1=valid, 0=invalid)                                          |
-|              | `unraid_parity_check_running`                    | Gauge   | -                                | 1 for a non-empty check status except `IDLE` or `idle`, else 0                |
-|              | `unraid_parity_check_progress`                   | Gauge   | -                                | Parity check progress (0-100)                                                 |
-|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array                                         |
-|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array                                          |
-|              | `unraid_array_missing_disks`                     | Gauge   | -                                | Number of missing disks in the array                                          |
-|              | `unraid_array_unmountable_disks`                 | Gauge   | -                                | Number of unmountable disks in the array                                      |
-| **Disks**    | `unraid_disk_temperature_celsius`                | Gauge   | disk, device, type               | Disk temperature; `type` is `Flash`, `SSD` (cache or pool) or `HDD`           |
-|              | `unraid_disk_size_bytes`                         | Gauge   | disk, device                     | Disk total size                                                               |
-|              | `unraid_disk_used_bytes`                         | Gauge   | disk, device                     | Disk used space                                                               |
-|              | `unraid_disk_free_bytes`                         | Gauge   | disk, device                     | Disk free space                                                               |
-|              | `unraid_disk_status`                             | Gauge   | disk, device, status             | Disk status: 1 for `DISK_OK`, `OK` or an empty status, else 0                 |
-|              | `unraid_disk_standby`                            | Gauge   | disk, device                     | Disk standby state                                                            |
-|              | `unraid_disk_smart_status`                       | Gauge   | disk, device                     | SMART status: 0 only for `FAILED`, else 1                                     |
-| **Docker**   | `unraid_docker_container_state`                  | Gauge   | name, id, image                  | Container state (1=running)                                                   |
-|              | `unraid_docker_containers_total`                 | Gauge   | -                                | Total number of containers                                                    |
-|              | `unraid_docker_containers_running`               | Gauge   | -                                | Number of running containers                                                  |
-| **VMs**      | `unraid_vm_state`                                | Gauge   | name, uuid                       | VM state: 1 for `running`, 0 for all other states                             |
-|              | `unraid_vms_total`                               | Gauge   | -                                | Total number of VMs                                                           |
-|              | `unraid_vms_running`                             | Gauge   | -                                | Number of running VMs                                                         |
-| **UPS**      | `unraid_ups_status`                              | Gauge   | name, model                      | UPS status (1=online)                                                         |
-|              | `unraid_ups_battery_charge_percent`              | Gauge   | name                             | Battery charge percentage                                                     |
-|              | `unraid_ups_load_percent`                        | Gauge   | name                             | UPS load percentage                                                           |
-|              | `unraid_ups_runtime_seconds`                     | Gauge   | name                             | Remaining runtime                                                             |
-| **Shares**   | `unraid_share_used_bytes`                        | Gauge   | name                             | Measured share content; omitted when unknown                                  |
-|              | `unraid_share_storage_used_bytes`                | Gauge   | name                             | Backing-storage used space                                                    |
-|              | `unraid_share_storage_free_bytes`                | Gauge   | name                             | Backing-storage free space                                                    |
-|              | `unraid_share_storage_total_bytes`               | Gauge   | name                             | Backing-storage capacity                                                      |
-|              | `unraid_shares_total`                            | Gauge   | -                                | Total number of shares                                                        |
-| **Services** | `unraid_service_enabled`                         | Gauge   | service                          | Service enabled state                                                         |
-|              | `unraid_service_running`                         | Gauge   | service                          | Service running state                                                         |
-| **GPU**      | `unraid_gpu_temperature_celsius`                 | Gauge   | gpu, name                        | GPU temperature                                                               |
-|              | `unraid_gpu_memory_temperature_celsius`          | Gauge   | gpu, name                        | GPU memory (VRAM) temperature                                                 |
-|              | `unraid_gpu_utilization_percent`                 | Gauge   | gpu, name                        | GPU utilization                                                               |
-|              | `unraid_gpu_memory_used_bytes`                   | Gauge   | gpu, name                        | GPU memory used                                                               |
-|              | `unraid_gpu_memory_total_bytes`                  | Gauge   | gpu, name                        | GPU memory total                                                              |
-|              | `unraid_gpu_power_watts`                         | Gauge   | gpu, name                        | GPU power draw                                                                |
-| **Fans**     | `unraid_fan_rpm`                                 | Gauge   | fan_id, name                     | Fan speed in revolutions per minute                                           |
-|              | `unraid_fan_pwm_percent`                         | Gauge   | fan_id, name                     | Fan PWM duty cycle percentage (0-100)                                         |
-| **Health**   | `unraid_subsystem_status`                        | Gauge   | subsystem                        | Data-source health (0=healthy or disabled, 1=degraded, 2=unavailable)         |
-|              | `unraid_degraded_subsystem_count`                | Gauge   | -                                | Number of subsystems whose data source is degraded or unavailable             |
-| **MCP**      | `mcp_connection_events_total`                    | Counter | event                            | MCP connection and handshake events by bounded category                       |
-| **PSU**      | `unraid_psu_state`                               | Gauge   | state                            | PSU snapshot state (always 1); `state` carries the state                      |
-|              | `unraid_psu_device_state`                        | Gauge   | device, state                    | PSU device state (always 1); `state` carries the state                        |
-|              | `unraid_psu_voltage_volts`                       | Gauge   | device, sensor                   | PSU measured voltage in volts                                                 |
-|              | `unraid_psu_current_amperes`                     | Gauge   | device, sensor                   | PSU measured current in amperes                                               |
-|              | `unraid_psu_power_watts`                         | Gauge   | device, sensor                   | PSU power in watts; output channels are DC, not wall power                    |
-|              | `unraid_psu_temperature_celsius`                 | Gauge   | device, sensor                   | PSU temperature in Celsius                                                    |
-|              | `unraid_psu_fan_rpm`                             | Gauge   | device, sensor                   | PSU fan revolutions per minute                                                |
-|              | `unraid_psu_load_percent`                        | Gauge   | device, sensor                   | PSU DC output load derived from rated capacity                                |
-|              | `unraid_psu_efficiency_percent`                  | Gauge   | device, sensor                   | PSU efficiency when a backend supplies it                                     |
+| Category     | Metric                                           | Type    | Labels                           | Description                                                                          |
+| ------------ | ------------------------------------------------ | ------- | -------------------------------- | ------------------------------------------------------------------------------------ |
+| **System**   | `unraid_system_info`                             | Gauge   | hostname, version, agent_version | Unraid system information (always 1)                                                 |
+|              | `unraid_system_uptime_seconds`                   | Gauge   | -                                | System uptime in seconds                                                             |
+|              | `unraid_cpu_usage_percent`                       | Gauge   | -                                | Current CPU usage percentage                                                         |
+|              | `unraid_cpu_user_percent`                        | Gauge   | -                                | CPU user-space utilization percentage from `/proc/stat` (omitted when unknown)       |
+|              | `unraid_cpu_system_percent`                      | Gauge   | -                                | CPU kernel/system utilization percentage from `/proc/stat` (omitted when unknown)    |
+|              | `unraid_cpu_iowait_percent`                      | Gauge   | -                                | CPU I/O wait utilization percentage from `/proc/stat` (omitted when unknown)         |
+|              | `unraid_cpu_steal_percent`                       | Gauge   | -                                | CPU hypervisor steal utilization percentage from `/proc/stat` (omitted when unknown) |
+|              | `unraid_cpu_temperature_celsius`                 | Gauge   | -                                | CPU temperature                                                                      |
+|              | `unraid_cpu_power_watts`                         | Gauge   | -                                | CPU package power (Intel RAPL); 0 when RAPL readings are not available               |
+|              | `unraid_dram_power_watts`                        | Gauge   | -                                | DRAM power (Intel RAPL); 0 when RAPL readings are not available                      |
+|              | `unraid_memory_total_bytes`                      | Gauge   | -                                | Total system memory                                                                  |
+|              | `unraid_memory_used_bytes`                       | Gauge   | -                                | Used system memory                                                                   |
+|              | `unraid_memory_usage_percent`                    | Gauge   | -                                | Memory usage percentage                                                              |
+|              | `unraid_system_safe_mode`                        | Gauge   | -                                | System booted in safe mode (1=safe mode, 0=normal; omitted when unknown)             |
+|              | `unraid_system_config_valid`                     | Gauge   | -                                | Unraid boot configuration validity (1=valid, 0=invalid; omitted when unknown)        |
+| **Array**    | `unraid_array_state`                             | Gauge   | -                                | Array state (1=started, 0=stopped)                                                   |
+|              | `unraid_array_total_bytes`                       | Gauge   | -                                | Total array capacity                                                                 |
+|              | `unraid_array_used_bytes`                        | Gauge   | -                                | Used array space                                                                     |
+|              | `unraid_array_free_bytes`                        | Gauge   | -                                | Free array space                                                                     |
+|              | `unraid_array_usage_percent`                     | Gauge   | -                                | Array usage percentage                                                               |
+|              | `unraid_array_capacity_sample_timestamp_seconds` | Gauge   | -                                | Unix time of the last capacity measurement; 0 when no sample is available            |
+|              | `unraid_parity_valid`                            | Gauge   | -                                | Parity validity (1=valid, 0=invalid)                                                 |
+|              | `unraid_parity_check_running`                    | Gauge   | -                                | 1 for a non-empty check status except `IDLE` or `idle`, else 0                       |
+|              | `unraid_parity_check_progress`                   | Gauge   | -                                | Parity check progress (0-100)                                                        |
+|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array                                                |
+|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array                                                 |
+|              | `unraid_array_missing_disks`                     | Gauge   | -                                | Number of missing disks in the array                                                 |
+|              | `unraid_array_unmountable_disks`                 | Gauge   | -                                | Number of unmountable disks in the array                                             |
+| **Disks**    | `unraid_disk_temperature_celsius`                | Gauge   | disk, device, type               | Disk temperature; `type` is `Flash`, `SSD` (cache or pool) or `HDD`                  |
+|              | `unraid_disk_size_bytes`                         | Gauge   | disk, device                     | Disk total size                                                                      |
+|              | `unraid_disk_used_bytes`                         | Gauge   | disk, device                     | Disk used space                                                                      |
+|              | `unraid_disk_free_bytes`                         | Gauge   | disk, device                     | Disk free space                                                                      |
+|              | `unraid_disk_status`                             | Gauge   | disk, device, status             | Disk status: 1 for `DISK_OK`, `OK` or an empty status, else 0                        |
+|              | `unraid_disk_standby`                            | Gauge   | disk, device                     | Disk standby state                                                                   |
+|              | `unraid_disk_smart_status`                       | Gauge   | disk, device                     | SMART status: 0 only for `FAILED`, else 1                                            |
+| **Docker**   | `unraid_docker_container_state`                  | Gauge   | name, id, image                  | Container state (1=running)                                                          |
+|              | `unraid_docker_containers_total`                 | Gauge   | -                                | Total number of containers                                                           |
+|              | `unraid_docker_containers_running`               | Gauge   | -                                | Number of running containers                                                         |
+| **VMs**      | `unraid_vm_state`                                | Gauge   | name, uuid                       | VM state: 1 for `running`, 0 for all other states                                    |
+|              | `unraid_vms_total`                               | Gauge   | -                                | Total number of VMs                                                                  |
+|              | `unraid_vms_running`                             | Gauge   | -                                | Number of running VMs                                                                |
+| **UPS**      | `unraid_ups_status`                              | Gauge   | name, model                      | UPS status (1=online)                                                                |
+|              | `unraid_ups_battery_charge_percent`              | Gauge   | name                             | Battery charge percentage                                                            |
+|              | `unraid_ups_load_percent`                        | Gauge   | name                             | UPS load percentage                                                                  |
+|              | `unraid_ups_runtime_seconds`                     | Gauge   | name                             | Remaining runtime                                                                    |
+| **Shares**   | `unraid_share_used_bytes`                        | Gauge   | name                             | Measured share content; omitted when unknown                                         |
+|              | `unraid_share_storage_used_bytes`                | Gauge   | name                             | Backing-storage used space                                                           |
+|              | `unraid_share_storage_free_bytes`                | Gauge   | name                             | Backing-storage free space                                                           |
+|              | `unraid_share_storage_total_bytes`               | Gauge   | name                             | Backing-storage capacity                                                             |
+|              | `unraid_shares_total`                            | Gauge   | -                                | Total number of shares                                                               |
+| **Services** | `unraid_service_enabled`                         | Gauge   | service                          | Service enabled state                                                                |
+|              | `unraid_service_running`                         | Gauge   | service                          | Service running state                                                                |
+| **GPU**      | `unraid_gpu_temperature_celsius`                 | Gauge   | gpu, name                        | GPU temperature                                                                      |
+|              | `unraid_gpu_memory_temperature_celsius`          | Gauge   | gpu, name                        | GPU memory (VRAM) temperature                                                        |
+|              | `unraid_gpu_utilization_percent`                 | Gauge   | gpu, name                        | GPU utilization                                                                      |
+|              | `unraid_gpu_memory_used_bytes`                   | Gauge   | gpu, name                        | GPU memory used                                                                      |
+|              | `unraid_gpu_memory_total_bytes`                  | Gauge   | gpu, name                        | GPU memory total                                                                     |
+|              | `unraid_gpu_power_watts`                         | Gauge   | gpu, name                        | GPU power draw                                                                       |
+| **Fans**     | `unraid_fan_rpm`                                 | Gauge   | fan_id, name                     | Fan speed in revolutions per minute                                                  |
+|              | `unraid_fan_pwm_percent`                         | Gauge   | fan_id, name                     | Fan PWM duty cycle percentage (0-100)                                                |
+| **Health**   | `unraid_subsystem_status`                        | Gauge   | subsystem                        | Data-source health (0=healthy or disabled, 1=degraded, 2=unavailable)                |
+|              | `unraid_degraded_subsystem_count`                | Gauge   | -                                | Number of subsystems whose data source is degraded or unavailable                    |
+| **MCP**      | `mcp_connection_events_total`                    | Counter | event                            | MCP connection and handshake events by bounded category                              |
+| **PSU**      | `unraid_psu_state`                               | Gauge   | state                            | PSU snapshot state (always 1); `state` carries the state                             |
+|              | `unraid_psu_device_state`                        | Gauge   | device, state                    | PSU device state (always 1); `state` carries the state                               |
+|              | `unraid_psu_voltage_volts`                       | Gauge   | device, sensor                   | PSU measured voltage in volts                                                        |
+|              | `unraid_psu_current_amperes`                     | Gauge   | device, sensor                   | PSU measured current in amperes                                                      |
+|              | `unraid_psu_power_watts`                         | Gauge   | device, sensor                   | PSU power in watts; output channels are DC, not wall power                           |
+|              | `unraid_psu_temperature_celsius`                 | Gauge   | device, sensor                   | PSU temperature in Celsius                                                           |
+|              | `unraid_psu_fan_rpm`                             | Gauge   | device, sensor                   | PSU fan revolutions per minute                                                       |
+|              | `unraid_psu_load_percent`                        | Gauge   | device, sensor                   | PSU DC output load derived from rated capacity                                       |
+|              | `unraid_psu_efficiency_percent`                  | Gauge   | device, sensor                   | PSU efficiency when a backend supplies it                                            |
 
 The `event` label of `mcp_connection_events_total` is `initialize_ok`, `initialize_error`, `auth_rejected`,
 `origin_rejected`, `not_found` or `tools_list_ok`.

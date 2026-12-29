@@ -1,0 +1,60 @@
+{
+  "hostname": "tower",
+  "version": "7.3.1",
+  "agent_version": "2026.12.01",
+  "uptime_seconds": 86400,
+  "cpu_usage_percent": 35.2,
+  "cpu_model": "Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz",
+  "cpu_cores": 40,
+  "cpu_threads": 80,
+  "cpu_mhz": 2500,
+  "cpu_breakdown": {
+    "user": 25.4,
+    "nice": 0.2,
+    "system": 8.1,
+    "idle": 62.5,
+    "iowait": 2.3,
+    "irq": 0.1,
+    "softirq": 1.2,
+    "steal": 0.2,
+    "guest": 0
+  },
+  "cpu_packages": [
+    {
+      "id": 0,
+      "name": "package-0",
+      "power_watts": 42.5,
+      "temp_celsius": 48
+    },
+    {
+      "id": 1,
+      "name": "package-1",
+      "power_watts": 38.2,
+      "temp_celsius": 46.5
+    }
+  ],
+  "cpu_temp_celsius": 48,
+  "cpu_power_watts": 80.7,
+  "dram_power_watts": 6.4,
+  "ram_usage_percent": 50,
+  "ram_total_bytes": 68719476736,
+  "ram_used_bytes": 34359738368,
+  "ram_free_bytes": 34359738368,
+  "ram_buffers_bytes": 0,
+  "ram_cached_bytes": 0,
+  "swap_usage_percent": 0,
+  "swap_total_bytes": 0,
+  "swap_used_bytes": 0,
+  "swap_free_bytes": 0,
+  "swappiness": 60,
+  "server_model": "",
+  "bios_version": "",
+  "bios_date": "",
+  "motherboard_temp_celsius": 34,
+  "hvm_enabled": false,
+  "iommu_enabled": false,
+  "ram_used_mb": 32768,
+  "ram_total_mb": 65536,
+  "fans": [],
+  "timestamp": "2026-01-01T00:00:00Z"
+}

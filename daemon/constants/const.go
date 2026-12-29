@@ -38,6 +38,8 @@ const (
 	ShareCfg = "/boot/config/share.cfg"
 	// IdentCfg is the path to the server identity configuration file.
 	IdentCfg = "/boot/config/ident.cfg"
+	// VFIOPciCfg is the path to Unraid's VFIO PCI passthrough binding configuration file.
+	VFIOPciCfg = "/boot/config/vfio-pci.cfg"
 	// SharesConfigDir is the directory containing per-share configuration files.
 	SharesConfigDir = "/boot/config/shares"
 	// PluginsConfigDir is the directory containing plugin files.

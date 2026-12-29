@@ -786,6 +786,37 @@ definitions:
         example: "1.02"
         type: string
     type: object
+  dto.BootCandidateDrive:
+    properties:
+      device:
+        example: nvme1n1
+        type: string
+      eligible:
+        example: true
+        type: boolean
+      id:
+        example: Samsung_SSD_980_PRO_2TB_S5GXNX0R999999
+        type: string
+      interface_type:
+        example: nvme
+        type: string
+      model:
+        example: Samsung SSD 980 PRO 2TB
+        type: string
+      name:
+        example: dev1
+        type: string
+      serial_number:
+        example: S5GXNX0R999999
+        type: string
+      size_bytes:
+        example: 2000398934016
+        type: integer
+      warnings:
+        items:
+          type: string
+        type: array
+    type: object
   dto.BootInfo:
     properties:
       boot_pool:
@@ -808,6 +839,36 @@ definitions:
         description: Boot partition filesystem
         example: vfat
         type: string
+    type: object
+  dto.CPUBreakdown:
+    properties:
+      guest:
+        example: 0
+        type: number
+      idle:
+        example: 62.5
+        type: number
+      iowait:
+        example: 2.3
+        type: number
+      irq:
+        example: 0.1
+        type: number
+      nice:
+        example: 0.2
+        type: number
+      softirq:
+        example: 1.2
+        type: number
+      steal:
+        example: 0.2
+        type: number
+      system:
+        example: 8.1
+        type: number
+      user:
+        example: 25.4
+        type: number
     type: object
   dto.CPUCacheInfo:
     properties:
@@ -901,6 +962,21 @@ definitions:
       voltage:
         example: 1.0 V
         type: string
+    type: object
+  dto.CPUPackageInfo:
+    properties:
+      id:
+        example: 0
+        type: integer
+      name:
+        example: package-0
+        type: string
+      power_watts:
+        example: 32.5
+        type: number
+      temp_celsius:
+        example: 48
+        type: number
     type: object
   dto.CPUPowerState:
     properties:
@@ -4393,6 +4469,54 @@ definitions:
         example: false
         type: boolean
     type: object
+  dto.PCIDevice:
+    properties:
+      address:
+        example: "0000:01:00.0"
+        type: string
+      class_code:
+        example: "030000"
+        type: string
+      class_name:
+        example: VGA compatible controller
+        type: string
+      device_id:
+        example: 1b80
+        type: string
+      device_name:
+        example: GP104 [GeForce GTX 1080]
+        type: string
+      driver:
+        example: vfio-pci
+        type: string
+      iommu_group:
+        example: 12
+        type: integer
+      vendor_id:
+        example: 10de
+        type: string
+      vendor_name:
+        example: NVIDIA Corporation
+        type: string
+      vfio_bound:
+        example: true
+        type: boolean
+      vfio_configured:
+        example: true
+        type: boolean
+    type: object
+  dto.PCIDeviceList:
+    properties:
+      count:
+        example: 2
+        type: integer
+      devices:
+        items:
+          $ref: '#/definitions/dto.PCIDevice'
+        type: array
+      timestamp:
+        type: string
+    type: object
   dto.PSUDevice:
     properties:
       backend:
@@ -5874,6 +5998,65 @@ definitions:
         example: 0
         type: integer
     type: object
+  dto.SystemBootInfo:
+    properties:
+      array_stopped:
+        example: false
+        type: boolean
+      boot_eligible:
+        description: Unraid 7.3+ var.ini internal-boot eligibility flags (omitted
+          on older releases).
+        example: true
+        type: boolean
+      boot_pool:
+        description: ZFS boot pool name when present
+        example: boot
+        type: string
+      boot_pool_type:
+        description: '"single", "mirror" when on a ZFS boot pool'
+        example: mirror
+        type: string
+      boot_size_default_mib:
+        example: 16384
+        type: integer
+      booted_from_flash_with_internal_boot_setup:
+        description: |-
+          True when booted from USB flash while another non-USB disk already carries
+          an internal-boot GPT partition layout.
+        example: false
+        type: boolean
+      candidate_drives:
+        description: Non-USB assignable candidate drives and aggregated human-readable
+          warnings.
+        items:
+          $ref: '#/definitions/dto.BootCandidateDrive'
+        type: array
+      device:
+        description: Backing device of the boot partition
+        example: sda1
+        type: string
+      device_type:
+        description: Current boot device fields (matching BootInfo).
+        example: usb
+        type: string
+      drive_warnings:
+        items:
+          type: string
+        type: array
+      enable_boot_transfer:
+        example: true
+        type: boolean
+      filesystem:
+        description: Boot partition filesystem
+        example: vfat
+        type: string
+      reserved_names:
+        items:
+          type: string
+        type: array
+      timestamp:
+        type: string
+    type: object
   dto.SystemInfo:
     properties:
       agent_version:
@@ -5891,6 +6074,12 @@ definitions:
       config_valid:
         example: true
         type: boolean
+      cpu_breakdown:
+        allOf:
+        - $ref: '#/definitions/dto.CPUBreakdown'
+        description: |-
+          CPUBreakdown is the /proc/stat CPU time state breakdown over the same
+          collection window as CPUUsage (omitted when unavailable).
       cpu_cores:
         example: 8
         type: integer
@@ -5900,6 +6089,13 @@ definitions:
       cpu_model:
         example: Intel(R) Core(TM) i7-9700K CPU @ 3.60GHz
         type: string
+      cpu_packages:
+        description: |-
+          CPUPackages holds per-socket CPU package power and temperature readings
+          merged from Intel RAPL and hwmon/sensors (omitted when unavailable).
+        items:
+          $ref: '#/definitions/dto.CPUPackageInfo'
+        type: array
       cpu_per_core_usage:
         additionalProperties:
           format: float64
@@ -6470,6 +6666,51 @@ definitions:
         example: 0
         type: integer
         x-nullable: true
+    type: object
+  dto.USBDevice:
+    properties:
+      bus:
+        example: 1
+        type: integer
+      class:
+        example: "00"
+        type: string
+      description:
+        example: SanDisk Corp. Cruzer Blade
+        type: string
+      device:
+        example: 2
+        type: integer
+      manufacturer:
+        example: SanDisk
+        type: string
+      max_power:
+        example: 200mA
+        type: string
+      product:
+        example: Cruzer Blade
+        type: string
+      product_id:
+        example: "5567"
+        type: string
+      speed:
+        example: "480"
+        type: string
+      vendor_id:
+        example: "0781"
+        type: string
+    type: object
+  dto.USBDeviceList:
+    properties:
+      count:
+        example: 2
+        type: integer
+      devices:
+        items:
+          $ref: '#/definitions/dto.USBDevice'
+        type: array
+      timestamp:
+        type: string
     type: object
   dto.UnassignedDevice:
     properties:
@@ -9751,6 +9992,85 @@ paths:
       summary: Get memory device information
       tags:
       - Hardware
+  /hardware/pci:
+    get:
+      description: Read host PCI devices directly from sysfs including IOMMU group,
+        active kernel driver, live VFIO binding state, and Unraid vfio-pci.cfg configuration,
+        optionally enriched with lspci friendly names
+      parameters:
+      - description: When true, return only VFIO-bound or VFIO-configured PCI devices
+        in: query
+        name: vfio_only
+        type: boolean
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of host PCI devices
+          schema:
+            $ref: '#/definitions/dto.PCIDeviceList'
+        "400":
+          description: Invalid vfio_only query parameter
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "408":
+          description: Request canceled
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Internal error reading PCI devices
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: PCI sysfs inventory source unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "504":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: List host PCI devices
+      tags:
+      - Hardware
+  /hardware/usb:
+    get:
+      description: Read attached host USB devices directly from sysfs (excluding interface
+        sub-entries and omitting USB serial numbers for privacy), optionally enriched
+        with lsusb descriptions
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of attached host USB devices
+          schema:
+            $ref: '#/definitions/dto.USBDeviceList'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "408":
+          description: Request canceled
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Internal error reading USB devices
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: USB sysfs inventory source unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "504":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: List host USB devices
+      tags:
+      - Hardware
   /health:
     get:
       description: Check if the API server is running and healthy
@@ -11671,6 +11991,38 @@ paths:
           schema:
             $ref: '#/definitions/dto.SystemInfo'
       summary: Get system information
+      tags:
+      - System
+  /system/boot:
+    get:
+      description: Read current boot device details, Unraid 7.3+ internal-boot eligibility
+        flags from var.ini, flash-with-internal-boot-setup detection, and non-USB
+        assignable candidate drive warnings. Strictly read-only and degrades gracefully
+        on older Unraid releases.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: System boot and internal-boot eligibility information
+          schema:
+            $ref: '#/definitions/dto.SystemBootInfo'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "408":
+          description: Request canceled
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Internal error reading system boot information
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "504":
+          description: Request timed out
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get system boot and internal-boot eligibility info
       tags:
       - System
   /system/flash:
