@@ -23,6 +23,11 @@ const (
 	// NginxIni is the path to the Unraid nginx.ini configuration file.
 	NginxIni = "/var/local/emhttp/nginx.ini"
 
+	// BootDir is the mount point of the Unraid USB flash boot device.
+	BootDir = "/boot"
+	// MntDir is the root mount point for persistent array, pool, and user-share storage.
+	MntDir = "/mnt"
+
 	// DiskCfg is the path to the disk configuration file (boot config).
 	DiskCfg = "/boot/config/disk.cfg"
 	// DockerCfg is the path to the Docker configuration file.
