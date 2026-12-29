@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
 func TestParseCPUSnapshot(t *testing.T) {
@@ -155,7 +157,7 @@ func TestSystemCollectorCPUSampling(t *testing.T) {
 			wantCloses := 0
 			for i, step := range tt.steps {
 				baseline := collector.prevCPU
-				usage, cores, err := collector.sampleCPU()
+				usage, cores, _, err := collector.sampleCPU()
 				if (err != nil) != (step.err != nil) {
 					t.Fatalf("step %d: error = %v, want %v", i, err, step.err)
 				}
@@ -193,7 +195,7 @@ func TestSystemCollectorCPUInstancesAndConcurrency(t *testing.T) {
 	for i, c := range collectors {
 		for range 4 {
 			wg.Go(func() {
-				usage, _, err := c.sampleCPU()
+				usage, _, _, err := c.sampleCPU()
 				if err != nil || usage != float64(25+50*i) {
 					t.Errorf("instance %d: usage/error = %v/%v", i, usage, err)
 				}
@@ -246,4 +248,187 @@ func TestParseCPUSnapshotStopsBeforeLongIntrLine(t *testing.T) {
 	if _, ok := snapshot.cores["cpu0"]; !ok {
 		t.Fatal("cpu0 missing")
 	}
+}
+
+func assertBreakdownNear(t *testing.T, got, want *dto.CPUBreakdown) {
+	t.Helper()
+	if want == nil {
+		if got != nil {
+			t.Fatalf("breakdown = %+v, want nil", got)
+		}
+		return
+	}
+	if got == nil {
+		t.Fatalf("breakdown = nil, want %+v", want)
+	}
+	fields := []struct {
+		name      string
+		got, want float64
+	}{
+		{"user", got.User, want.User},
+		{"nice", got.Nice, want.Nice},
+		{"system", got.System, want.System},
+		{"idle", got.Idle, want.Idle},
+		{"iowait", got.IOWait, want.IOWait},
+		{"irq", got.IRQ, want.IRQ},
+		{"softirq", got.SoftIRQ, want.SoftIRQ},
+		{"steal", got.Steal, want.Steal},
+		{"guest", got.Guest, want.Guest},
+	}
+	for _, f := range fields {
+		if math.IsNaN(f.got) || math.Abs(f.got-f.want) > 1e-9 {
+			t.Errorf("breakdown.%s = %v, want %v", f.name, f.got, f.want)
+		}
+	}
+}
+
+func TestSystemCollectorCPUBreakdownSampling(t *testing.T) {
+	t.Run("all nine states delta with guest excluded from total", func(t *testing.T) {
+		steps := []string{
+			// First snapshot: total = 100 (user=20, nice=5, sys=10, idle=50, iowait=5, irq=2, softirq=3, steal=5; guest=10, guest_nice=1)
+			"cpu 20 5 10 50 5 2 3 5 10 1\ncpu0 20 5 10 50 5 2 3 5 10 1\n",
+			// Second snapshot: delta total = 200 (user+60, nice+10, sys+20, idle+80, iowait+10, irq+4, softirq+6, steal+10; guest+30)
+			// Percentages: user=30, nice=5, sys=10, idle=40, iowait=5, irq=2, softirq=3, steal=5, guest=15; busy=55%
+			"cpu 80 15 30 130 15 6 9 15 40 2\ncpu0 80 15 30 130 15 6 9 15 40 2\n",
+		}
+		collector := NewSystemCollector(nil)
+		idx := 0
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			s := steps[idx]
+			idx++
+			return io.NopCloser(strings.NewReader(s)), nil
+		}
+
+		usage1, _, bd1, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 1 err = %v", err)
+		}
+		if math.Abs(usage1-45) > 1e-9 {
+			t.Errorf("step 1 usage = %v, want 45", usage1)
+		}
+		assertBreakdownNear(t, bd1, &dto.CPUBreakdown{
+			User: 20, Nice: 5, System: 10, Idle: 50, IOWait: 5, IRQ: 2, SoftIRQ: 3, Steal: 5, Guest: 10,
+		})
+
+		usage2, _, bd2, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 2 err = %v", err)
+		}
+		if math.Abs(usage2-55) > 1e-9 {
+			t.Errorf("step 2 usage = %v, want 55", usage2)
+		}
+		assertBreakdownNear(t, bd2, &dto.CPUBreakdown{
+			User: 30, Nice: 5, System: 10, Idle: 40, IOWait: 5, IRQ: 2, SoftIRQ: 3, Steal: 5, Guest: 15,
+		})
+	})
+
+	t.Run("zero delta retains breakdown and isolates mutation", func(t *testing.T) {
+		steps := []string{
+			"cpu 30 0 10 50 10 0 0 0\n",
+			"cpu 30 0 10 50 10 0 0 0\n",
+		}
+		collector := NewSystemCollector(nil)
+		idx := 0
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			s := steps[idx]
+			idx++
+			return io.NopCloser(strings.NewReader(s)), nil
+		}
+
+		_, _, bd1, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 1 err = %v", err)
+		}
+		want := &dto.CPUBreakdown{User: 30, System: 10, Idle: 50, IOWait: 10}
+		assertBreakdownNear(t, bd1, want)
+
+		// Mutate returned struct to ensure retained breakdown is copied.
+		bd1.User = 999
+
+		_, _, bd2, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 2 err = %v", err)
+		}
+		assertBreakdownNear(t, bd2, want)
+	})
+
+	t.Run("initial zero counters return nil breakdown", func(t *testing.T) {
+		collector := NewSystemCollector(nil)
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			return io.NopCloser(strings.NewReader("cpu 0 0 0 0 0 0 0 0 0 0\n")), nil
+		}
+		usage, _, bd, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if usage != 0 {
+			t.Errorf("usage = %v, want 0", usage)
+		}
+		assertBreakdownNear(t, bd, nil)
+	})
+
+	t.Run("counter reset recomputes guest from zero", func(t *testing.T) {
+		steps := []string{
+			"cpu 500 0 100 400 0 0 0 0 200 0\n",
+			"cpu 40 0 10 50 0 0 0 0 20 0\n",
+		}
+		collector := NewSystemCollector(nil)
+		idx := 0
+		collector.openCPUStat = func() (io.ReadCloser, error) {
+			s := steps[idx]
+			idx++
+			return io.NopCloser(strings.NewReader(s)), nil
+		}
+		_, _, _, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 1 err = %v", err)
+		}
+		usage, _, bd, err := collector.sampleCPU()
+		if err != nil {
+			t.Fatalf("step 2 err = %v", err)
+		}
+		if math.Abs(usage-50) > 1e-9 {
+			t.Errorf("usage = %v, want 50", usage)
+		}
+		assertBreakdownNear(t, bd, &dto.CPUBreakdown{
+			User: 40, System: 10, Idle: 50, Guest: 20,
+		})
+	})
+
+	t.Run("collectSystemInfo wires cpu_breakdown and omits when unavailable", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		for _, fail := range []bool{false, true} {
+			collector := NewSystemCollector(&domain.Context{Version: "test-version"})
+			collector.sysfsRoot = t.TempDir()
+			collector.openCPUStat = func() (io.ReadCloser, error) {
+				if fail {
+					return nil, errors.New("proc stat unavailable")
+				}
+				return io.NopCloser(strings.NewReader("cpu 25 5 10 50 5 1 2 2 8 0\ncpu0 25 5 10 50 5 1 2 2 8 0\n")), nil
+			}
+			info, err := collector.collectSystemInfo()
+			if err != nil {
+				t.Fatalf("collectSystemInfo(fail=%v): %v", fail, err)
+			}
+			raw, err := json.Marshal(info)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if fail {
+				if info.CPUBreakdown != nil {
+					t.Fatalf("expected nil breakdown on failure, got %+v", info.CPUBreakdown)
+				}
+				if strings.Contains(string(raw), `"cpu_breakdown"`) {
+					t.Errorf("expected cpu_breakdown omitted in JSON when nil, got %s", raw)
+				}
+			} else {
+				assertBreakdownNear(t, info.CPUBreakdown, &dto.CPUBreakdown{
+					User: 25, Nice: 5, System: 10, Idle: 50, IOWait: 5, IRQ: 1, SoftIRQ: 2, Steal: 2, Guest: 8,
+				})
+				if !strings.Contains(string(raw), `"cpu_breakdown"`) {
+					t.Errorf("expected cpu_breakdown in JSON, got %s", raw)
+				}
+			}
+		}
+	})
 }
