@@ -1,0 +1,14 @@
+{
+  "timezones": [
+    {
+      "value": "UTC",
+      "label": "(UTC+00:00) Coordinated Universal Time"
+    },
+    {
+      "value": "America/New_York",
+      "label": "(UTC-05:00) Eastern Time (US \u0026 Canada)"
+    }
+  ],
+  "count": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}

@@ -1,0 +1,13 @@
+{
+  "current_time": "2026-01-01T00:00:00Z",
+  "time_zone": "UTC",
+  "use_ntp": true,
+  "ntp_running": true,
+  "ntp_servers": [
+    "pool.ntp.org",
+    "",
+    "",
+    ""
+  ],
+  "timestamp": "2026-01-01T00:00:00Z"
+}

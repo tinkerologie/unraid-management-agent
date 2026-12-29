@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (146 total)
+## Available Tools (151 total)
 
 ### System Monitoring Tools
 
@@ -456,13 +456,16 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Settings Tools
 
-| Tool                  | Description                        |
-| --------------------- | ---------------------------------- |
-| `get_system_settings` | System-wide configuration settings |
-| `get_docker_settings` | Docker daemon settings             |
-| `get_vm_settings`     | VM manager settings                |
-| `get_disk_settings`   | Disk configuration settings        |
-| `get_share_config`    | Share-specific configuration       |
+| Tool                  | Description                                                                                    |
+| --------------------- | ---------------------------------------------------------------------------------------------- |
+| `get_system_settings` | System-wide configuration settings                                                             |
+| `get_system_time`     | Current UTC time, configured timezone, NTP enabled/running state, and 4 positional NTP servers |
+| `list_timezones`      | Selectable Unraid timezones parsed from Unraid's timezone table (`value` IANA ID + `label`)    |
+| `get_ssh_settings`    | Persistent SSH configuration (`enabled`, `port`) and live `sshd` daemon `running` status       |
+| `get_docker_settings` | Docker daemon settings                                                                         |
+| `get_vm_settings`     | VM manager settings                                                                            |
+| `get_disk_settings`   | Disk configuration settings                                                                    |
+| `get_share_config`    | Share-specific configuration                                                                   |
 
 ### Control Tools (Require Confirmation)
 
@@ -489,6 +492,8 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 | `disk_spin_down`             | Spin down a specific disk                                                                              | -                                                          |
 | `disk_spin_up`               | Spin up a specific disk                                                                                | -                                                          |
 | `service_action`             | Start, stop, or restart a system service                                                               | start, stop, restart — requires `confirm: true`            |
+| `update_system_time`         | Persist timezone, NTP sync, up to 4 NTP servers, or manual date/time via `emhttpd`                     | Requires `confirm: true`                                   |
+| `update_ssh_settings`        | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision & preflight checks     | Destructive — requires `confirm: true`                     |
 | `execute_user_script`        | Execute a user script with optional ordered positional `args` (**requires confirmation**)              | -                                                          |
 | `collector_action`           | Enable or disable a data collector                                                                     | enable, disable                                            |
 | `update_collector_interval`  | Update a collector's polling interval                                                                  | -                                                          |
@@ -538,7 +543,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (88 tools)
+### Read-Only Tools (91 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -557,11 +562,12 @@ get_service_status, list_services, list_processes,
 get_notifications, get_notifications_overview, list_log_files, get_log_content,
 get_syslog, get_docker_log, get_parity_history, list_user_scripts, get_user_script,
 list_collectors, get_collector_status, get_system_settings,
+get_system_time, list_timezones, get_ssh_settings,
 get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (32 tools) — `destructiveHint: true`
+### Destructive Tools (33 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
@@ -595,10 +601,11 @@ These tools make changes that may be difficult or impossible to reverse:
 | `update_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
 | `update_all_plugins`       | —                      | Yes (`confirm: true`, verified HTTP credential)     |
 | `remove_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_ssh_settings`      | —                      | Yes (`confirm: true`)                               |
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (26 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (27 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
@@ -617,6 +624,7 @@ These tools make changes that are safe and easily reversible:
 | `refresh_plugin_updates`     | `idempotentHint: true` |
 | `cancel_plugin_operation`    | —                      |
 | `enable_alert_template`      | `idempotentHint: true` |
+| `update_system_time`         | —                      |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,
 > it can automatically decide whether to ask for user confirmation before calling

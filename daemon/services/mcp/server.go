@@ -104,25 +104,26 @@ type SystemControllerInterface interface {
 
 // Server represents the MCP server that exposes Unraid capabilities to AI agents.
 type Server struct {
-	ctx                     *domain.Context
-	mcpServer               *mcp.Server
-	httpHandler             *mcp.StreamableHTTPHandler
-	statelessHTTPHandler    *mcp.StreamableHTTPHandler
-	cacheProvider           CacheProvider
-	alertEngine             *alerting.Engine
-	alertStore              *alerting.Store
-	watchdogRunner          *watchdog.Runner
-	watchdogStore           *watchdog.Store
-	systemController        SystemControllerInterface
-	fanController           *controllers.FanController
-	cpuController           *controllers.CPUController
-	tuningController        *controllers.TuningController
-	agentSvc                *agent.Service
-	toolPolicyStore         *ToolPolicyStore
-	communityAppsCatalog    *communityapps.Catalog
-	communityAppsService    *communityapps.Service
-	pluginLifecycleService  *controllers.PluginLifecycleService
-	toolsListLoggedSessions sync.Map
+	ctx                      *domain.Context
+	mcpServer                *mcp.Server
+	httpHandler              *mcp.StreamableHTTPHandler
+	statelessHTTPHandler     *mcp.StreamableHTTPHandler
+	cacheProvider            CacheProvider
+	alertEngine              *alerting.Engine
+	alertStore               *alerting.Store
+	watchdogRunner           *watchdog.Runner
+	watchdogStore            *watchdog.Store
+	systemController         SystemControllerInterface
+	fanController            *controllers.FanController
+	cpuController            *controllers.CPUController
+	tuningController         *controllers.TuningController
+	agentSvc                 *agent.Service
+	toolPolicyStore          *ToolPolicyStore
+	communityAppsCatalog     *communityapps.Catalog
+	communityAppsService     *communityapps.Service
+	pluginLifecycleService   *controllers.PluginLifecycleService
+	systemSettingsController *controllers.SystemSettingsController
+	toolsListLoggedSessions  sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
 	networkWriteLock bool
@@ -142,6 +143,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 	if apiServer, ok := cacheProvider.(*api.Server); ok {
 		s.communityAppsCatalog, s.communityAppsService = apiServer.CommunityApps()
 		s.pluginLifecycleService = apiServer.PluginLifecycle()
+		s.systemSettingsController = apiServer.GetSystemSettingsController()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
@@ -354,6 +356,7 @@ func (s *Server) Initialize() error {
 	s.registerFanControlTools()
 	s.registerCPUControlTools()
 	s.registerTuningTools()
+	s.registerSystemSettingsTools()
 
 	// Both HTTP transports share the same tool registry and policy middleware.
 	serverForRequest := func(_ *http.Request) *mcp.Server { return s.mcpServer }
