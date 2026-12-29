@@ -561,14 +561,35 @@ definitions:
       free_bytes:
         example: 54975581388800
         type: integer
+      fs_state:
+        example: Started
+        type: string
       num_data_disks:
         example: 8
+        type: integer
+      num_disabled_disks:
+        example: 0
         type: integer
       num_disks:
         example: 10
         type: integer
+      num_invalid_disks:
+        example: 0
+        type: integer
+      num_missing_disks:
+        example: 0
+        type: integer
+      num_mounted_disks:
+        example: 8
+        type: integer
+      num_new_disks:
+        example: 0
+        type: integer
       num_parity_disks:
         example: 2
+        type: integer
+      num_unmountable_disks:
+        example: 0
         type: integer
       parity_check_progress:
         example: 0
@@ -4075,6 +4096,68 @@ definitions:
         example: unread
         type: string
     type: object
+  dto.NotificationBatchItemResult:
+    properties:
+      id:
+        example: Array_Started_1751500000.notify
+        type: string
+      message:
+        example: notification not found
+        type: string
+      status:
+        description: '"succeeded", "failed", "skipped"'
+        example: succeeded
+        type: string
+    type: object
+  dto.NotificationBatchRequest:
+    properties:
+      ids:
+        items:
+          type: string
+        type: array
+    type: object
+  dto.NotificationBatchResponse:
+    properties:
+      failed:
+        example: 1
+        type: integer
+      overview:
+        $ref: '#/definitions/dto.NotificationOverview'
+      results:
+        items:
+          $ref: '#/definitions/dto.NotificationBatchItemResult'
+        type: array
+      skipped:
+        example: 0
+        type: integer
+      succeeded:
+        example: 2
+        type: integer
+      timestamp:
+        type: string
+    type: object
+  dto.NotificationBulkFilterRequest:
+    properties:
+      importance:
+        example: info
+        type: string
+    type: object
+  dto.NotificationBulkResponse:
+    properties:
+      affected_count:
+        example: 5
+        type: integer
+      message:
+        example: All notifications archived successfully
+        type: string
+      overview:
+        $ref: '#/definitions/dto.NotificationOverview'
+      skipped_count:
+        example: 0
+        type: integer
+      timestamp:
+        type: string
+    type: object
   dto.NotificationCounts:
     properties:
       alert:
@@ -4089,6 +4172,46 @@ definitions:
       warning:
         example: 2
         type: integer
+    type: object
+  dto.NotificationCreateRequest:
+    properties:
+      description:
+        example: The array has been successfully started
+        type: string
+      if_unique:
+        example: false
+        type: boolean
+      importance:
+        description: '"alert", "warning", "info", "normal"'
+        example: info
+        type: string
+      link:
+        example: /Dashboard
+        type: string
+      subject:
+        example: Array Status
+        type: string
+      title:
+        example: Array Started
+        type: string
+    type: object
+  dto.NotificationCreateResponse:
+    properties:
+      created:
+        example: true
+        type: boolean
+      deduplicated:
+        example: false
+        type: boolean
+      existing_id:
+        example: Array_Started_1751500000.notify
+        type: string
+      id:
+        example: Array_Started_1751500000.notify
+        type: string
+      message:
+        example: Notification created successfully
+        type: string
     type: object
   dto.NotificationList:
     properties:
@@ -5624,6 +5747,12 @@ definitions:
       bios_version:
         example: "1.4"
         type: string
+      config_error:
+        example: ""
+        type: string
+      config_valid:
+        example: true
+        type: boolean
       cpu_cores:
         example: 8
         type: integer
@@ -5721,6 +5850,10 @@ definitions:
         description: Convenience Memory Fields (MB)
         example: 21504
         type: number
+      safe_mode:
+        description: Boot & Configuration Health (from var.ini; omitted when unavailable)
+        example: false
+        type: boolean
       server_model:
         description: System Information
         example: Supermicro X11SCL-F
@@ -5729,6 +5862,9 @@ definitions:
         allOf:
         - $ref: '#/definitions/dto.SourceStatus'
         description: SourceStatus is non-nil when the data source is degraded or unavailable.
+      start_mode:
+        example: Normal
+        type: string
       swap_free_bytes:
         example: 7516192768
         type: integer
@@ -6556,6 +6692,21 @@ definitions:
       mode:
         example: rw
         type: string
+    type: object
+  dto.WarningsAndAlertsResponse:
+    properties:
+      count:
+        example: 3
+        type: integer
+      notifications:
+        items:
+          $ref: '#/definitions/dto.Notification'
+        type: array
+      timestamp:
+        type: string
+      total_unique:
+        example: 3
+        type: integer
     type: object
   dto.ZFSARCStats:
     properties:
@@ -9664,9 +9815,9 @@ paths:
   /notifications:
     get:
       description: Read all notifications with overview counts, optionally filtered
-        by importance
+        by importance ("normal" and "info" are normalized equivalently)
       parameters:
-      - description: Filter by importance level (alert, warning, normal)
+      - description: Filter by importance level (alert, warning, info, normal)
         in: query
         name: importance
         type: string
@@ -9683,46 +9834,44 @@ paths:
     post:
       consumes:
       - application/json
-      description: Create a new system notification
+      description: Create a new system notification, optionally deduplicating against
+        live unread notifications when if_unique is true
       parameters:
       - description: Notification data
         in: body
         name: notification
         required: true
         schema:
-          properties:
-            description:
-              type: string
-            importance:
-              type: string
-            link:
-              type: string
-            subject:
-              type: string
-            title:
-              type: string
-          type: object
+          $ref: '#/definitions/dto.NotificationCreateRequest'
       produces:
       - application/json
       responses:
+        "200":
+          description: Duplicate unread notification suppressed (if_unique=true)
+          schema:
+            $ref: '#/definitions/dto.NotificationCreateResponse'
         "201":
           description: Notification created
           schema:
-            additionalProperties:
-              type: string
-            type: object
+            $ref: '#/definitions/dto.NotificationCreateResponse'
         "400":
           description: Invalid request
           schema:
-            additionalProperties:
-              type: string
-            type: object
-        "500":
-          description: Failed to create notification
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to create notification
+          schema:
+            $ref: '#/definitions/dto.Response'
       summary: Create notification
       tags:
       - Notifications
@@ -9748,12 +9897,16 @@ paths:
             additionalProperties:
               type: string
             type: object
-        "500":
-          description: Failed to delete
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
+        "500":
+          description: Failed to delete
+          schema:
+            $ref: '#/definitions/dto.Response'
       summary: Delete notification
       tags:
       - Notifications
@@ -9775,9 +9928,7 @@ paths:
         "404":
           description: Notification not found
           schema:
-            additionalProperties:
-              type: string
-            type: object
+            $ref: '#/definitions/dto.Response'
       summary: Get notification by ID
       tags:
       - Notifications
@@ -9799,12 +9950,16 @@ paths:
             additionalProperties:
               type: string
             type: object
-        "500":
-          description: Failed to archive
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
+        "500":
+          description: Failed to archive
+          schema:
+            $ref: '#/definitions/dto.Response'
       summary: Archive notification
       tags:
       - Notifications
@@ -9826,16 +9981,43 @@ paths:
             additionalProperties:
               type: string
             type: object
-        "500":
-          description: Failed to unarchive
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
+        "500":
+          description: Failed to unarchive
+          schema:
+            $ref: '#/definitions/dto.Response'
       summary: Unarchive notification
       tags:
       - Notifications
   /notifications/archive:
+    delete:
+      description: Delete all archived .notify files while preserving the archive
+        directory, subdirectories, and non-.notify files
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Archived notifications purged
+          schema:
+            $ref: '#/definitions/dto.NotificationBulkResponse'
+        "403":
+          description: Network write lock active
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Failed to purge archived notifications
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Purge archived notifications
+      tags:
+      - Notifications
     get:
       description: Read only archived notifications
       produces:
@@ -9851,23 +10033,83 @@ paths:
       - Notifications
   /notifications/archive/all:
     post:
-      description: Archive all unread notifications
+      consumes:
+      - application/json
+      description: Archive all unread notifications, optionally filtered by importance
+        ("normal" and "info" are normalized equivalently)
+      parameters:
+      - description: Filter by importance level (alert, warning, info, normal)
+        in: query
+        name: importance
+        type: string
+      - description: Optional importance filter
+        in: body
+        name: filter
+        schema:
+          $ref: '#/definitions/dto.NotificationBulkFilterRequest'
       produces:
       - application/json
       responses:
         "200":
-          description: All notifications archived
+          description: All matching notifications archived
+          schema:
+            $ref: '#/definitions/dto.NotificationBulkResponse'
+        "400":
+          description: Invalid or conflicting importance filter
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
         "500":
-          description: Failed to archive
+          description: Failed to archive notifications
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Archive all notifications
+      tags:
+      - Notifications
+  /notifications/archive/batch:
+    post:
+      consumes:
+      - application/json
+      description: Validate all notification IDs upfront (1-200 items), deduplicate
+        preserving order, and archive each unread notification continue-on-error
+      parameters:
+      - description: Notification IDs to archive
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.NotificationBatchRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Batch archive results
+          schema:
+            $ref: '#/definitions/dto.NotificationBatchResponse'
+        "400":
+          description: Invalid request or invalid notification ID
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network write lock active
           schema:
             additionalProperties:
               type: string
             type: object
-      summary: Archive all notifications
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to archive notification batch
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Archive a batch of notifications
       tags:
       - Notifications
   /notifications/overview:
@@ -9883,6 +10125,88 @@ paths:
       summary: Get notification counts
       tags:
       - Notifications
+  /notifications/unarchive/all:
+    post:
+      consumes:
+      - application/json
+      description: Unarchive all archived notifications, optionally filtered by importance,
+        skipping creation-time archive copies whose ID still exists in unread
+      parameters:
+      - description: Filter by importance level (alert, warning, info, normal)
+        in: query
+        name: importance
+        type: string
+      - description: Optional importance filter
+        in: body
+        name: filter
+        schema:
+          $ref: '#/definitions/dto.NotificationBulkFilterRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: All matching archived notifications processed
+          schema:
+            $ref: '#/definitions/dto.NotificationBulkResponse'
+        "400":
+          description: Invalid or conflicting importance filter
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network write lock active
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "500":
+          description: Failed to unarchive notifications
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Unarchive all notifications
+      tags:
+      - Notifications
+  /notifications/unarchive/batch:
+    post:
+      consumes:
+      - application/json
+      description: Validate all notification IDs upfront (1-200 items), deduplicate
+        preserving order, and unarchive each archived notification continue-on-error
+        without overwriting existing unread files
+      parameters:
+      - description: Notification IDs to unarchive
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.NotificationBatchRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Batch unarchive results
+          schema:
+            $ref: '#/definitions/dto.NotificationBatchResponse'
+        "400":
+          description: Invalid request or invalid notification ID
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network write lock active
+          schema:
+            additionalProperties:
+              type: string
+            type: object
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to unarchive notification batch
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Unarchive a batch of notifications
+      tags:
+      - Notifications
   /notifications/unread:
     get:
       description: Read only unread notifications
@@ -9895,6 +10219,29 @@ paths:
             additionalProperties: true
             type: object
       summary: Get unread notifications
+      tags:
+      - Notifications
+  /notifications/warnings-and-alerts:
+    get:
+      description: Read deduplicated unread warning and alert notifications ordered
+        newest-first
+      parameters:
+      - description: Maximum notifications to return (1-200, default 50)
+        in: query
+        name: limit
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Deduplicated unread warnings and alerts
+          schema:
+            $ref: '#/definitions/dto.WarningsAndAlertsResponse'
+        "400":
+          description: Invalid limit parameter
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get deduplicated unread warnings and alerts
       tags:
       - Notifications
   /nut:

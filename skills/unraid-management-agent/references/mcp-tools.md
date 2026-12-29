@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **151 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **156 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **151 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 151 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 156 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -113,6 +113,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | --- | --- | --- |
 | R | `get_notifications` | Alerts, warnings, info messages |
 | R | `get_notifications_overview` | Counts by type/importance |
+| R | `get_warnings_and_alerts` | Deduplicated unread warnings and alerts newest-first (optional `limit`, 1–200, default 50) |
 
 ## Settings & Collectors (read)
 
@@ -200,6 +201,15 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | W ⚠️ | `execute_user_script` | Run a User Scripts script |
 | W | `collector_action` | Enable/disable a collector at runtime |
 | W | `update_collector_interval` | Change a collector's interval (5–86400s) |
+
+## Control — Notifications (write)
+
+| R/W | Tool | Purpose |
+| --- | --- | --- |
+| W | `create_notification` | Create a system notification (`title`, `importance`, optional `if_unique` deduplication) |
+| W | `archive_notifications` | Archive unread notifications by `ids` (1–200) or `all=true` (optional `importance`; `confirm=true` on `all=true`) |
+| W | `unarchive_notifications` | Unarchive archived notifications by `ids` (1–200) or `all=true` (skips live unread copies; `confirm=true` on `all=true`) |
+| W ⚠️ | `delete_archived_notifications` | Permanently purge all archived `.notify` files (preserves directory/non-`.notify` files; `confirm=true`) |
 
 ## Control — Plugins & Remote Shares (write)
 

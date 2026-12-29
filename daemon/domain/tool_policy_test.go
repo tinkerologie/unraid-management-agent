@@ -282,6 +282,13 @@ func TestCategorizeMCPTool(t *testing.T) {
 		{"get_ssh_settings", "system"},
 		{"update_system_time", "system"},
 		{"update_ssh_settings", "system"},
+		{"get_notifications", "notification"},
+		{"get_notifications_overview", "notification"},
+		{"get_warnings_and_alerts", "notification"},
+		{"create_notification", "notification"},
+		{"archive_notifications", "notification"},
+		{"unarchive_notifications", "notification"},
+		{"delete_archived_notifications", "notification"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

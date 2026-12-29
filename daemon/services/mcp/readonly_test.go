@@ -74,6 +74,11 @@ func TestReadOnlyModeBlocksWriteTools(t *testing.T) {
 		{"set_turbo_boost", map[string]any{"enabled": true, "confirm": true}},
 		// registerAgentTools
 		{"agent_start_session", map[string]any{"goal": "check status"}},
+		// registerNotificationTools
+		{"create_notification", map[string]any{"title": "Test", "importance": "info"}},
+		{"archive_notifications", map[string]any{"all": true, "confirm": true}},
+		{"unarchive_notifications", map[string]any{"all": true, "confirm": true}},
+		{"delete_archived_notifications", map[string]any{"confirm": true}},
 	}
 
 	for _, tc := range writeCalls {

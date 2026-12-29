@@ -1,0 +1,36 @@
+{
+  "succeeded": 1,
+  "failed": 1,
+  "skipped": 1,
+  "results": [
+    {
+      "id": "sample_archived.notify",
+      "status": "succeeded"
+    },
+    {
+      "id": "live_copy.notify",
+      "status": "skipped",
+      "message": "notification already exists in unread"
+    },
+    {
+      "id": "missing.notify",
+      "status": "failed",
+      "message": "archived notification not found"
+    }
+  ],
+  "overview": {
+    "unread": {
+      "info": 1,
+      "warning": 0,
+      "alert": 1,
+      "total": 2
+    },
+    "archive": {
+      "info": 0,
+      "warning": 0,
+      "alert": 1,
+      "total": 1
+    }
+  },
+  "timestamp": "2000-01-01T00:00:00Z"
+}

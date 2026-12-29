@@ -1,0 +1,28 @@
+{
+  "notifications": [
+    {
+      "id": "alert_new.notify",
+      "title": "Disk Temp",
+      "subject": "Disk 1",
+      "description": "High temperature",
+      "importance": "alert",
+      "link": "/Main",
+      "timestamp": "2026-01-01T00:00:00Z",
+      "formatted_timestamp": "",
+      "type": "unread"
+    },
+    {
+      "id": "warn_parity.notify",
+      "title": "Parity",
+      "subject": "Parity Check",
+      "description": "Slow speed",
+      "importance": "warning",
+      "timestamp": "2025-12-31T23:59:00Z",
+      "formatted_timestamp": "",
+      "type": "unread"
+    }
+  ],
+  "count": 2,
+  "total_unique": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}
