@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -38,6 +39,7 @@ type DiskCollector struct {
 	disksIni        string
 	probeSMART      func(*dto.DiskInfo)
 	probeDockerDisk func() *dto.DiskInfo
+	runLSBLK        func(context.Context) (string, error)
 	dockerDisk      *dto.DiskInfo
 	smart           map[diskIdentity]diskSMARTSample
 	capacity        map[diskCapacityIdentity]diskCapacitySample
@@ -60,6 +62,7 @@ func NewDiskCollector(ctx *domain.Context) *DiskCollector {
 	}
 	c.probeSMART = c.enrichWithSMARTData
 	c.probeDockerDisk = c.collectDockerVDisk
+	c.runLSBLK = defaultRunLSBLK
 	return c
 }
 
@@ -254,6 +257,8 @@ func (c *DiskCollector) parseDiskKeyValue(disk *dto.DiskInfo, line string) {
 		}
 	case "fsType":
 		disk.FileSystem = value
+	case "transport":
+		disk.Transport = value
 	case "spundown":
 		switch value {
 		case "0":
@@ -323,10 +328,21 @@ func (c *DiskCollector) enrichDisks(disks []dto.DiskInfo, idle bool) {
 	if idle {
 		zfsPoolUsages = c.getZFSPoolUsages()
 	}
+	var lsblkByDevice map[string]lsblkDiskMeta
+	for i := range disks {
+		if disks[i].Device != "" {
+			lsblkByDevice = loadLSBLKMetadata(context.Background(), c.runLSBLK)
+			break
+		}
+	}
 	smartSamples := make(map[diskIdentity]diskSMARTSample, len(disks))
 	capacitySamples := make(map[diskCapacityIdentity]diskCapacitySample, len(disks))
 
 	for i := range disks {
+		// Apply kernel-only lsblk hardware/partition metadata (zero spin-up)
+		// with disks.ini transport fallback.
+		c.enrichWithLSBLK(&disks[i], lsblkByDevice)
+
 		// Get model and serial number
 		c.enrichWithModelAndSerial(&disks[i])
 
@@ -353,6 +369,29 @@ func (c *DiskCollector) enrichDisks(disks []dto.DiskInfo, idle bool) {
 	}
 	c.smart = smartSamples
 	c.capacity = capacitySamples
+}
+
+// enrichWithLSBLK applies kernel-only metadata from the single per-cycle
+// lsblk snapshot and falls back to disks.ini transport for interface_type.
+func (c *DiskCollector) enrichWithLSBLK(disk *dto.DiskInfo, lsblkByDevice map[string]lsblkDiskMeta) {
+	if disk.Device == "" {
+		return
+	}
+	devName := normalizeBlockDeviceName(disk.Device)
+	if meta, ok := lsblkByDevice[devName]; ok {
+		if meta.FirmwareRevision != "" {
+			disk.FirmwareRevision = meta.FirmwareRevision
+		}
+		if meta.BytesPerSector > 0 {
+			disk.BytesPerSector = meta.BytesPerSector
+		}
+		if len(meta.Partitions) > 0 {
+			disk.Partitions = cloneDiskPartitions(meta.Partitions)
+		}
+		disk.InterfaceType = resolveInterfaceType(meta.Transport, disk.Transport)
+		return
+	}
+	disk.InterfaceType = resolveInterfaceType("", disk.Transport)
 }
 
 // enrichWithModelAndSerial extracts model and serial number from sysfs and disk ID.
