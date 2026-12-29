@@ -45,6 +45,13 @@ type DiskInfo struct {
 	// Collector-internal source metadata; never serialized. Valid zero fsFree must prevent fallback queries.
 	FreeFromSource bool   `json:"-"`
 	FilesystemSize uint64 `json:"-"`
+	Transport      string `json:"-"`
+
+	// Kernel-only hardware and partition metadata (lsblk -J, zero spin-up)
+	FirmwareRevision string          `json:"firmware_revision,omitempty" example:"83.00A83"`
+	InterfaceType    string          `json:"interface_type,omitempty" example:"sata"`
+	BytesPerSector   int             `json:"bytes_per_sector,omitempty" example:"512"`
+	Partitions       []DiskPartition `json:"partitions,omitempty"`
 
 	// Enhanced SMART attributes
 	SMARTAttributes map[string]SMARTAttribute `json:"smart_attributes,omitempty"`
@@ -71,6 +78,17 @@ type DiskInfo struct {
 	SourceStatus *SourceStatus `json:"source_status,omitempty"`
 
 	Timestamp time.Time `json:"timestamp"`
+}
+
+// DiskPartition represents a single partition reported by the kernel (lsblk) for a disk.
+// All partitions are preserved, including raw, swap, BIOS boot, and encrypted LUKS
+// partitions; FileSystem is omitted when unformatted or unknown.
+type DiskPartition struct {
+	Name       string `json:"name" example:"sdb1"`
+	FileSystem string `json:"fs_type,omitempty" example:"xfs"`
+	Size       uint64 `json:"size_bytes" example:"12000137576448"`
+	PartLabel  string `json:"part_label,omitempty" example:"primary"`
+	PartType   string `json:"part_type,omitempty" example:"0fc63daf-8483-4772-8e79-3d69d8477de4"`
 }
 
 // SMARTAttribute represents a SMART attribute

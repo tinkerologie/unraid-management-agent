@@ -87,6 +87,8 @@ type Server struct {
 	upsConfigController      *controllers.UPSConfigController
 	arraySlotMu              sync.RWMutex
 	arraySlotController      *controllers.ArraySlotController
+	assignableDisksMu        sync.RWMutex
+	assignableDisksProvider  *collectors.AssignableDisksProvider
 	agentSvc                 *agent.Service
 	toolPolicyStore          *domain.ToolPolicyStore
 
@@ -242,6 +244,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/system", s.handleSystem).Methods("GET")
 	api.HandleFunc("/array", s.handleArray).Methods("GET")
 	api.HandleFunc("/disks", s.handleDisks).Methods("GET")
+	// Static /disks/assignable MUST stay before parameterized /disks/{id}.
+	api.HandleFunc("/disks/assignable", s.handleAssignableDisks).Methods("GET")
 	api.HandleFunc("/disks/{id}", s.handleDisk).Methods("GET")
 	api.HandleFunc("/shares", s.handleShares).Methods("GET")
 	api.HandleFunc("/docker", s.handleDockerList).Methods("GET")
