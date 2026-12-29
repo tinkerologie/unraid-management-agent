@@ -11,6 +11,7 @@ plugin_bundle: "{{ build_dir }}/{{ plugin_name }}-{{ version }}.tgz"
 plugin_dir: "/usr/local/emhttp/plugins/{{ plugin_name }}"
 config_dir: "/boot/config/plugins/{{ plugin_name }}"
 api_port: "{{ hostvars[inventory_hostname].api_port | default(8043) }}"
+collection_mode: "{{ hostvars[inventory_hostname].collection_mode | default('dynamic') }}"
 
 # Loaded for root-directory invocations as well as from ansible/. SSH and SCP
 # share a policy and a socket namespace separate from former password sessions.
