@@ -32,7 +32,12 @@ type ArrayCollector struct {
 
 // NewArrayCollector creates a new array status collector with the given context.
 func NewArrayCollector(ctx *domain.Context) *ArrayCollector {
-	return &ArrayCollector{ctx: ctx, varIni: constants.VarIni, disksIni: constants.DisksIni, statfs: syscall.Statfs}
+	return NewArrayCollectorWithPaths(ctx, constants.VarIni, constants.DisksIni)
+}
+
+// NewArrayCollectorWithPaths creates an array collector backed by explicit var.ini and disks.ini paths.
+func NewArrayCollectorWithPaths(ctx *domain.Context, varIni, disksIni string) *ArrayCollector {
+	return &ArrayCollector{ctx: ctx, varIni: varIni, disksIni: disksIni, statfs: syscall.Statfs}
 }
 
 // Collect gathers current array status information and publishes it to the event bus.
@@ -121,6 +126,17 @@ func (c *ArrayCollector) collectArrayStatus(section *ini.Section, operation stri
 	status.NumDataDisks = status.NumDisks - status.NumParityDisks
 	logger.Debug("Array: Calculated NumDataDisks=%d (total=%d - parity=%d)",
 		status.NumDataDisks, status.NumDisks, status.NumParityDisks)
+
+	// Array degradation and filesystem mount counters from var.ini
+	status.NumDisabledDisks = parseNonNegativeINIKey(section, "mdNumDisabled")
+	status.NumInvalidDisks = parseNonNegativeINIKey(section, "mdNumInvalid")
+	status.NumMissingDisks = parseNonNegativeINIKey(section, "mdNumMissing")
+	status.NumNewDisks = parseNonNegativeINIKey(section, "mdNumNew")
+	status.NumMountedDisks = parseNonNegativeINIKey(section, "fsNumMounted")
+	status.NumUnmountableDisks = parseNonNegativeINIKey(section, "fsNumUnmountable")
+	if section.HasKey("fsState") {
+		status.FSState = strings.TrimSpace(strings.Trim(section.Key("fsState").String(), `"`))
+	}
 
 	// Parity validity — determine whether the array's parity data is intact.
 	// Primary signal: sbSynced holds a Unix timestamp of the last successful parity sync;
@@ -262,4 +278,24 @@ func (c *ArrayCollector) countParityDisks() int {
 
 	logger.Debug("Array: Counted %d active parity disk(s) from disks.ini", parityCount)
 	return parityCount
+}
+
+func parseNonNegativeINIKey(section *ini.Section, key string) int {
+	if !section.HasKey(key) {
+		return 0
+	}
+	raw := strings.TrimSpace(strings.Trim(section.Key(key).String(), `"`))
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		logger.Debug("Array: Failed to parse %s=%q: %v", key, raw, err)
+		return 0
+	}
+	if n < 0 {
+		logger.Debug("Array: Ignoring negative %s=%d", key, n)
+		return 0
+	}
+	return n
 }

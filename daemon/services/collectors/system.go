@@ -21,6 +21,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
+	"gopkg.in/ini.v1"
 )
 
 // SystemCollector collects overall system information including CPU, memory, uptime, and temperatures.
@@ -37,6 +38,8 @@ type SystemCollector struct {
 
 	// sysfsRoot is the sysfs mount point ("/sys"); replaceable for tests.
 	sysfsRoot string
+	// varIni is the path to Unraid's runtime state file (constants.VarIni); replaceable for tests.
+	varIni string
 
 	// Sensor state belongs to this collector and survives dynamic refreshes.
 	sensorMu      sync.Mutex
@@ -121,10 +124,24 @@ func (c *SystemCollector) acceptTemperature(key, label string, value float64) bo
 
 // NewSystemCollector creates a new system information collector with the given context.
 func NewSystemCollector(ctx *domain.Context) *SystemCollector {
+	return NewSystemCollectorWithVarIni(ctx, constants.VarIni)
+}
+
+// NewSystemCollectorWithVarIni creates a system collector backed by an explicit var.ini path.
+func NewSystemCollectorWithVarIni(ctx *domain.Context, varIni string) *SystemCollector {
 	return &SystemCollector{
-		ctx: ctx, sysfsRoot: defaultSysfsRoot,
+		ctx:         ctx,
+		sysfsRoot:   defaultSysfsRoot,
+		varIni:      varIni,
 		openCPUStat: func() (io.ReadCloser, error) { return os.Open("/proc/stat") },
 	}
+}
+
+func (c *SystemCollector) varIniPath() string {
+	if c.varIni != "" {
+		return c.varIni
+	}
+	return constants.VarIni
 }
 
 // Collect gathers system information and publishes it to the event bus.
@@ -268,6 +285,9 @@ func (c *SystemCollector) collectSystemInfo() (*dto.SystemInfo, error) {
 	info.OpenSSLVersion = c.getOpenSSLVersion()
 	info.KernelVersion = c.getKernelVersion()
 	info.ParityCheckSpeed = c.getParityCheckSpeed()
+
+	// Get boot and configuration health flags from var.ini
+	c.populateBootConfigHealth(info)
 
 	// Get CPU power consumption from Intel RAPL
 	cpuPower, dramPower := c.getCPUPower()
@@ -1142,9 +1162,9 @@ func (c *SystemCollector) getUnraidVersion() string {
 		return content
 	}
 
-	// Fallback: try reading from /var/local/emhttp/var.ini
-	varIniPath := "/var/local/emhttp/var.ini"
-	varIniData, err := os.ReadFile(varIniPath)
+	// Fallback: try reading from var.ini
+	// #nosec G304 -- varIni path is configured from constants.VarIni or test fixtures.
+	varIniData, err := os.ReadFile(c.varIniPath())
 	if err == nil {
 		lines := strings.SplitSeq(string(varIniData), "\n")
 		for line := range lines {
@@ -1163,8 +1183,9 @@ func (c *SystemCollector) getUnraidVersion() string {
 
 // getParityCheckSpeed gets the parity check speed from var.ini
 func (c *SystemCollector) getParityCheckSpeed() string {
-	// Try to read from /var/local/emhttp/var.ini
-	data, err := os.ReadFile("/var/local/emhttp/var.ini")
+	// Try to read from var.ini
+	// #nosec G304 -- varIni path is configured from constants.VarIni or test fixtures.
+	data, err := os.ReadFile(c.varIniPath())
 	if err != nil {
 		return ""
 	}
@@ -1186,6 +1207,46 @@ func (c *SystemCollector) getParityCheckSpeed() string {
 	}
 
 	return ""
+}
+
+// populateBootConfigHealth parses boot and configuration health flags from var.ini.
+// Pointer fields remain nil when var.ini is missing/unreadable or keys are absent/invalid,
+// so absent runtime state never fabricates a false config_valid=false alarm.
+func (c *SystemCollector) populateBootConfigHealth(info *dto.SystemInfo) {
+	cfg, err := ini.Load(c.varIniPath())
+	if err != nil {
+		logger.Debug("System: Failed to load %s for boot/config health: %v", c.varIniPath(), err)
+		return
+	}
+	section := cfg.Section("")
+
+	if section.HasKey("safeMode") {
+		if val, ok := parseVarIniBool(section.Key("safeMode").String()); ok {
+			info.SafeMode = new(val)
+		}
+	}
+	if section.HasKey("startMode") {
+		info.StartMode = strings.TrimSpace(strings.Trim(section.Key("startMode").String(), `"`))
+	}
+	if section.HasKey("configValid") {
+		if val, ok := parseVarIniBool(section.Key("configValid").String()); ok {
+			info.ConfigValid = new(val)
+		}
+	}
+	if section.HasKey("configError") {
+		info.ConfigError = strings.TrimSpace(strings.Trim(section.Key("configError").String(), `"`))
+	}
+}
+
+func parseVarIniBool(raw string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(strings.Trim(raw, `"`))) {
+	case "yes", "true", "1":
+		return true, true
+	case "no", "false", "0":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // getCPUPower reads CPU power consumption from Intel RAPL (Running Average Power Limit).

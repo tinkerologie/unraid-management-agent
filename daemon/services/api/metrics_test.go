@@ -1,14 +1,19 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 )
 
 func TestHandleMetrics(t *testing.T) {
@@ -379,5 +384,409 @@ func TestHealthNullableDiskTemperature(t *testing.T) {
 	}
 	if report.Warning != 1 {
 		t.Errorf("expected one hot-disk warning: %+v", report)
+	}
+}
+
+func TestMetricsArrayDegradationAndConditionalSystemHealthGauges(t *testing.T) {
+	server := newMetricsTestServer()
+
+	// 1. Healthy array & normal boot with valid config
+	server.arrayCache.Store(&dto.ArrayStatus{
+		State:               "STARTED",
+		NumDisks:            8,
+		NumDataDisks:        6,
+		NumParityDisks:      2,
+		NumDisabledDisks:    0,
+		NumInvalidDisks:     0,
+		NumMissingDisks:     0,
+		NumNewDisks:         0,
+		NumMountedDisks:     6,
+		NumUnmountableDisks: 0,
+		FSState:             "Started",
+	})
+	server.systemCache.Store(&dto.SystemInfo{
+		Hostname:    "tower",
+		Version:     "7.3.1",
+		SafeMode:    new(false),
+		StartMode:   "Normal",
+		ConfigValid: new(true),
+	})
+
+	body := getMetricsBody(t, server)
+	for _, want := range []string{
+		"unraid_array_disabled_disks 0\n",
+		"unraid_array_invalid_disks 0\n",
+		"unraid_array_missing_disks 0\n",
+		"unraid_array_unmountable_disks 0\n",
+		"unraid_system_safe_mode 0\n",
+		"unraid_system_config_valid 1\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("healthy scrape missing %q", want)
+		}
+	}
+
+	// 2. Degraded array & safe-mode + invalid config
+	server.arrayCache.Store(&dto.ArrayStatus{
+		State:               "STARTED",
+		NumDisabledDisks:    1,
+		NumInvalidDisks:     2,
+		NumMissingDisks:     1,
+		NumNewDisks:         1,
+		NumMountedDisks:     4,
+		NumUnmountableDisks: 3,
+		FSState:             "Started",
+	})
+	server.systemCache.Store(&dto.SystemInfo{
+		Hostname:    "tower",
+		Version:     "7.3.1",
+		SafeMode:    new(true),
+		StartMode:   "Maintenance",
+		ConfigValid: new(false),
+		ConfigError: "ERROR_KEY_MISSING",
+	})
+
+	body = getMetricsBody(t, server)
+	for _, want := range []string{
+		"unraid_array_disabled_disks 1\n",
+		"unraid_array_invalid_disks 2\n",
+		"unraid_array_missing_disks 1\n",
+		"unraid_array_unmountable_disks 3\n",
+		"unraid_system_safe_mode 1\n",
+		"unraid_system_config_valid 0\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("degraded/invalid scrape missing %q", want)
+		}
+	}
+
+	// 3. Partial nil: only SafeMode set, ConfigValid nil -> only safe_mode emitted
+	server.systemCache.Store(&dto.SystemInfo{
+		Hostname:    "tower",
+		SafeMode:    new(true),
+		ConfigValid: nil,
+	})
+	body = getMetricsBody(t, server)
+	if !strings.Contains(body, "unraid_system_safe_mode 1\n") {
+		t.Error("expected unraid_system_safe_mode when SafeMode is non-nil")
+	}
+	if strings.Contains(body, "unraid_system_config_valid") {
+		t.Error("expected unraid_system_config_valid to be completely withheld when ConfigValid is nil")
+	}
+
+	// 4. Both nil (e.g. var.ini absent/unreadable) -> both gauges completely withheld (no stale values)
+	server.systemCache.Store(&dto.SystemInfo{
+		Hostname:    "tower",
+		SafeMode:    nil,
+		ConfigValid: nil,
+	})
+	body = getMetricsBody(t, server)
+	for _, forbidden := range []string{"unraid_system_safe_mode", "unraid_system_config_valid"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("expected %q to be completely withheld when nil", forbidden)
+		}
+	}
+
+	// 5. Nil systemCache -> both gauges completely withheld
+	server.systemCache.Store(nil)
+	body = getMetricsBody(t, server)
+	for _, forbidden := range []string{"unraid_system_safe_mode", "unraid_system_config_valid"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("expected %q to be completely withheld when systemCache is nil", forbidden)
+		}
+	}
+}
+
+func TestVarIniEndToEndHTTPArraySystemAndMetrics(t *testing.T) {
+	tests := []struct {
+		name               string
+		varIni             string
+		missingVarIni      bool
+		wantArrayFields    map[string]any
+		wantSystemPresent  map[string]any
+		wantSystemAbsent   []string
+		wantMetricsPresent []string
+		wantMetricsAbsent  []string
+	}{
+		{
+			name: "healthy state",
+			varIni: `version="7.3.1"
+safeMode="no"
+startMode="Normal"
+configValid="yes"
+mdState="STARTED"
+mdNumDisks="6"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="5"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantArrayFields: map[string]any{
+				"num_disabled_disks":    float64(0),
+				"num_invalid_disks":     float64(0),
+				"num_missing_disks":     float64(0),
+				"num_new_disks":         float64(0),
+				"num_mounted_disks":     float64(5),
+				"num_unmountable_disks": float64(0),
+				"fs_state":              "Started",
+			},
+			wantSystemPresent: map[string]any{
+				"safe_mode":    false,
+				"start_mode":   "Normal",
+				"config_valid": true,
+			},
+			wantSystemAbsent: []string{"config_error"},
+			wantMetricsPresent: []string{
+				"unraid_array_disabled_disks 0\n",
+				"unraid_array_invalid_disks 0\n",
+				"unraid_array_missing_disks 0\n",
+				"unraid_array_unmountable_disks 0\n",
+				"unraid_system_safe_mode 0\n",
+				"unraid_system_config_valid 1\n",
+			},
+		},
+		{
+			name: "degraded array state",
+			varIni: `version="7.3.1"
+safeMode="no"
+startMode="Normal"
+configValid="yes"
+mdState="STARTED"
+mdNumDisks="6"
+mdNumDisabled="1"
+mdNumInvalid="2"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="3"
+fsNumUnmountable="2"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantArrayFields: map[string]any{
+				"num_disabled_disks":    float64(1),
+				"num_invalid_disks":     float64(2),
+				"num_missing_disks":     float64(1),
+				"num_new_disks":         float64(1),
+				"num_mounted_disks":     float64(3),
+				"num_unmountable_disks": float64(2),
+				"fs_state":              "Started",
+			},
+			wantSystemPresent: map[string]any{
+				"safe_mode":    false,
+				"start_mode":   "Normal",
+				"config_valid": true,
+			},
+			wantSystemAbsent: []string{"config_error"},
+			wantMetricsPresent: []string{
+				"unraid_array_disabled_disks 1\n",
+				"unraid_array_invalid_disks 2\n",
+				"unraid_array_missing_disks 1\n",
+				"unraid_array_unmountable_disks 2\n",
+				"unraid_system_safe_mode 0\n",
+				"unraid_system_config_valid 1\n",
+			},
+		},
+		{
+			name: "safe mode state",
+			varIni: `version="7.3.1"
+safeMode="yes"
+startMode="Maintenance"
+configValid="yes"
+mdState="STOPPED"
+mdNumDisks="6"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="0"
+fsNumUnmountable="0"
+fsState="Stopped"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantArrayFields: map[string]any{
+				"num_disabled_disks":    float64(0),
+				"num_invalid_disks":     float64(0),
+				"num_missing_disks":     float64(0),
+				"num_new_disks":         float64(0),
+				"num_mounted_disks":     float64(0),
+				"num_unmountable_disks": float64(0),
+				"fs_state":              "Stopped",
+			},
+			wantSystemPresent: map[string]any{
+				"safe_mode":    true,
+				"start_mode":   "Maintenance",
+				"config_valid": true,
+			},
+			wantSystemAbsent: []string{"config_error"},
+			wantMetricsPresent: []string{
+				"unraid_system_safe_mode 1\n",
+				"unraid_system_config_valid 1\n",
+			},
+		},
+		{
+			name: "invalid config state",
+			varIni: `version="7.3.1"
+safeMode="no"
+startMode="Normal"
+configValid="no"
+configError="ERROR_KEY_INVALID"
+mdState="STARTED"
+mdNumDisks="6"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="5"
+fsNumUnmountable="0"
+fsState="Started"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantArrayFields: map[string]any{
+				"num_disabled_disks":    float64(0),
+				"num_invalid_disks":     float64(0),
+				"num_missing_disks":     float64(0),
+				"num_new_disks":         float64(0),
+				"num_mounted_disks":     float64(5),
+				"num_unmountable_disks": float64(0),
+				"fs_state":              "Started",
+			},
+			wantSystemPresent: map[string]any{
+				"safe_mode":    false,
+				"start_mode":   "Normal",
+				"config_valid": false,
+				"config_error": "ERROR_KEY_INVALID",
+			},
+			wantMetricsPresent: []string{
+				"unraid_system_safe_mode 0\n",
+				"unraid_system_config_valid 0\n",
+			},
+		},
+		{
+			name:          "missing var.ini omits system health fields and gauges",
+			missingVarIni: true,
+			wantSystemAbsent: []string{
+				"safe_mode",
+				"start_mode",
+				"config_valid",
+				"config_error",
+			},
+			wantMetricsAbsent: []string{
+				"unraid_system_safe_mode",
+				"unraid_system_config_valid",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hub := domain.NewEventBus(8)
+			ctx := &domain.Context{Hub: hub, Port: 8043, Version: "test"}
+			server := NewServer(ctx)
+
+			dir := t.TempDir()
+			varIniPath := filepath.Join(dir, "var.ini")
+			disksIniPath := filepath.Join(dir, "disks.ini")
+			if !tt.missingVarIni {
+				if err := os.WriteFile(varIniPath, []byte(tt.varIni), 0o600); err != nil {
+					t.Fatalf("write var.ini: %v", err)
+				}
+				if err := os.WriteFile(disksIniPath, []byte("[parity]\ntype=\"Parity\"\nstatus=\"DISK_OK\"\n"), 0o600); err != nil {
+					t.Fatalf("write disks.ini: %v", err)
+				}
+			}
+
+			// Collect system via real SystemCollector + EventBus
+			sysSub := hub.Sub(constants.TopicSystemUpdate.Name)
+			t.Cleanup(func() { hub.Unsub(sysSub) })
+			sysCollector := collectors.NewSystemCollectorWithVarIni(ctx, varIniPath)
+			sysCollector.Collect()
+			select {
+			case ev := <-sysSub:
+				server.systemCache.Store(ev.(*dto.SystemInfo))
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for system_update")
+			}
+
+			// Collect array via real ArrayCollector + EventBus when var.ini exists
+			if !tt.missingVarIni {
+				arrSub := hub.Sub(constants.TopicArrayStatusUpdate.Name)
+				t.Cleanup(func() { hub.Unsub(arrSub) })
+				arrCollector := collectors.NewArrayCollectorWithPaths(ctx, varIniPath, disksIniPath)
+				arrCollector.Collect()
+				select {
+				case ev := <-arrSub:
+					server.arrayCache.Store(ev.(*dto.ArrayStatus))
+				case <-time.After(2 * time.Second):
+					t.Fatal("timed out waiting for array_status_update")
+				}
+
+				// Real HTTP GET /api/v1/array
+				arrRec := httptest.NewRecorder()
+				server.router.ServeHTTP(arrRec, httptest.NewRequest(http.MethodGet, "/api/v1/array", nil))
+				if arrRec.Code != http.StatusOK {
+					t.Fatalf("GET /api/v1/array status=%d body=%s", arrRec.Code, arrRec.Body.String())
+				}
+				var arrJSON map[string]any
+				if err := json.Unmarshal(arrRec.Body.Bytes(), &arrJSON); err != nil {
+					t.Fatalf("unmarshal /api/v1/array: %v", err)
+				}
+				for key, want := range tt.wantArrayFields {
+					if got, ok := arrJSON[key]; !ok || got != want {
+						t.Errorf("/api/v1/array[%q] = %v (present=%v), want %v", key, got, ok, want)
+					}
+				}
+			}
+
+			// Real HTTP GET /api/v1/system
+			sysRec := httptest.NewRecorder()
+			server.router.ServeHTTP(sysRec, httptest.NewRequest(http.MethodGet, "/api/v1/system", nil))
+			if sysRec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/system status=%d body=%s", sysRec.Code, sysRec.Body.String())
+			}
+			var sysJSON map[string]any
+			if err := json.Unmarshal(sysRec.Body.Bytes(), &sysJSON); err != nil {
+				t.Fatalf("unmarshal /api/v1/system: %v", err)
+			}
+			for key, want := range tt.wantSystemPresent {
+				if got, ok := sysJSON[key]; !ok || got != want {
+					t.Errorf("/api/v1/system[%q] = %v (present=%v), want %v", key, got, ok, want)
+				}
+			}
+			for _, key := range tt.wantSystemAbsent {
+				if val, exists := sysJSON[key]; exists {
+					t.Errorf("/api/v1/system unexpectedly contains %q=%v", key, val)
+				}
+			}
+
+			// Real HTTP GET /metrics
+			metricsRec := httptest.NewRecorder()
+			server.router.ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if metricsRec.Code != http.StatusOK {
+				t.Fatalf("GET /metrics status=%d", metricsRec.Code)
+			}
+			body := metricsRec.Body.String()
+			for _, want := range tt.wantMetricsPresent {
+				if !strings.Contains(body, want) {
+					t.Errorf("/metrics missing %q", want)
+				}
+			}
+			for _, absent := range tt.wantMetricsAbsent {
+				if strings.Contains(body, absent) {
+					t.Errorf("/metrics unexpectedly contains %q", absent)
+				}
+			}
+		})
 	}
 }

@@ -89,6 +89,22 @@ var (
 		Name: "unraid_parity_check_progress",
 		Help: "Parity check progress percentage",
 	})
+	arrayDisabledDisks = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "unraid_array_disabled_disks",
+		Help: "Number of disabled disks in the array",
+	})
+	arrayInvalidDisks = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "unraid_array_invalid_disks",
+		Help: "Number of invalid disks in the array",
+	})
+	arrayMissingDisks = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "unraid_array_missing_disks",
+		Help: "Number of missing disks in the array",
+	})
+	arrayUnmountableDisks = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "unraid_array_unmountable_disks",
+		Help: "Number of unmountable disks in the array",
+	})
 
 	// Disk metrics
 	diskTemperature = prometheus.NewGaugeVec(
@@ -366,6 +382,10 @@ func init() {
 		parityValid,
 		parityCheckRunning,
 		parityCheckProgress,
+		arrayDisabledDisks,
+		arrayInvalidDisks,
+		arrayMissingDisks,
+		arrayUnmountableDisks,
 		// Disks
 		diskTemperature,
 		diskSizeBytes,
@@ -505,6 +525,10 @@ func (s *Server) updateMetrics() {
 			parityCheckRunning.Set(0)
 		}
 		parityCheckProgress.Set(arrCache.ParityCheckProgress)
+		arrayDisabledDisks.Set(float64(arrCache.NumDisabledDisks))
+		arrayInvalidDisks.Set(float64(arrCache.NumInvalidDisks))
+		arrayMissingDisks.Set(float64(arrCache.NumMissingDisks))
+		arrayUnmountableDisks.Set(float64(arrCache.NumUnmountableDisks))
 	}
 
 	// Update disk metrics
@@ -693,11 +717,59 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	s.updateNetworkServiceMetrics()
 
 	// Serve metrics using Prometheus HTTP handler
-	psuRegistry := prometheus.NewRegistry()
-	psuRegistry.MustRegister(psuMetricsCollector{cache: s.CacheStore})
-	promhttp.HandlerFor(prometheus.Gatherers{metricsRegistry, psuRegistry}, promhttp.HandlerOpts{
+	scrapeRegistry := prometheus.NewRegistry()
+	scrapeRegistry.MustRegister(
+		psuMetricsCollector{cache: s.CacheStore},
+		systemHealthMetricsCollector{cache: s.CacheStore},
+	)
+	promhttp.HandlerFor(prometheus.Gatherers{metricsRegistry, scrapeRegistry}, promhttp.HandlerOpts{
 		EnableOpenMetrics: true,
 	}).ServeHTTP(w, r)
+}
+
+var (
+	systemSafeModeDesc = prometheus.NewDesc(
+		"unraid_system_safe_mode",
+		"System booted in safe mode (1=safe mode, 0=normal)",
+		nil,
+		nil,
+	)
+	systemConfigValidDesc = prometheus.NewDesc(
+		"unraid_system_config_valid",
+		"Unraid boot configuration validity (1=valid, 0=invalid)",
+		nil,
+		nil,
+	)
+)
+
+// systemHealthMetricsCollector exports nullable system boot/config health flags
+// directly from the current cache snapshot so nil values are withheld from /metrics.
+type systemHealthMetricsCollector struct{ cache *CacheStore }
+
+func (c systemHealthMetricsCollector) Describe(out chan<- *prometheus.Desc) {
+	out <- systemSafeModeDesc
+	out <- systemConfigValidDesc
+}
+
+func (c systemHealthMetricsCollector) Collect(out chan<- prometheus.Metric) {
+	sysCache := c.cache.GetSystemCache()
+	if sysCache == nil {
+		return
+	}
+	if sysCache.SafeMode != nil {
+		val := 0.0
+		if *sysCache.SafeMode {
+			val = 1.0
+		}
+		out <- prometheus.MustNewConstMetric(systemSafeModeDesc, prometheus.GaugeValue, val)
+	}
+	if sysCache.ConfigValid != nil {
+		val := 0.0
+		if *sysCache.ConfigValid {
+			val = 1.0
+		}
+		out <- prometheus.MustNewConstMetric(systemConfigValidDesc, prometheus.GaugeValue, val)
+	}
 }
 
 // updateNetworkServiceMetrics reads network service status from the cache

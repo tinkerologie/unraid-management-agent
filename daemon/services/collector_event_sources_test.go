@@ -181,3 +181,211 @@ func TestDynamicArrayEventsIgnoreProgressAndKeepStateTransitions(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicArrayEventsDetectDegradationAndMountTransitions(t *testing.T) {
+	source, ok := defaultEventSources("array")[0].(*contentChanges)
+	if !ok {
+		t.Fatal("expected *contentChanges for array event source")
+	}
+	file := filepath.Join(t.TempDir(), "var.ini")
+	write := func(contents string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	base := `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="6"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+csrf_token="abc"
+`
+	write(base)
+	src := fakeFileSource{fire: make(chan chan struct{})}
+	source.file, source.src = file, src
+	triggered := make(chan struct{}, 8)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		source.Run(ctx, func() { triggered <- struct{}{} })
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+	src.fireAndWait()
+
+	steps := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{
+			name: "unrelated csrf_token change ignored",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="6"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+csrf_token="xyz"
+`,
+			want: false,
+		},
+		{
+			name: "mdNumDisabled change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="6"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "mdNumMissing change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="0"
+fsNumMounted="6"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "mdNumNew change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="6"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "fsNumMounted change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="5"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "fsNumUnmountable change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="5"
+fsNumUnmountable="1"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "fsState change triggers",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="5"
+fsNumUnmountable="1"
+fsState="Stopping"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: true,
+		},
+		{
+			name: "identical state does not retrigger",
+			content: `mdState="STARTED"
+mdNumDisks="8"
+mdNumDisabled="1"
+mdNumInvalid="0"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="5"
+fsNumUnmountable="1"
+fsState="Stopping"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			want: false,
+		},
+	}
+
+	for _, step := range steps {
+		t.Run(step.name, func(t *testing.T) {
+			write(step.content)
+			src.fireAndWait()
+			got := len(triggered) > 0
+			for len(triggered) > 0 {
+				<-triggered
+			}
+			if got != step.want {
+				t.Errorf("%s: triggered=%t, want %t", step.name, got, step.want)
+			}
+		})
+	}
+}

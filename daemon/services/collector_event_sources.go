@@ -166,7 +166,18 @@ func arrayStateProjection(data []byte) []byte {
 	}
 	section := cfg.Section("")
 	var state strings.Builder
-	for _, key := range []string{"mdState", "mdNumDisks", "mdNumInvalid", "sbSynced"} {
+	for _, key := range []string{
+		"mdState",
+		"mdNumDisks",
+		"mdNumDisabled",
+		"mdNumInvalid",
+		"mdNumMissing",
+		"mdNumNew",
+		"fsNumMounted",
+		"fsNumUnmountable",
+		"fsState",
+		"sbSynced",
+	} {
 		state.WriteString(section.Key(key).String())
 		state.WriteByte(0)
 	}
