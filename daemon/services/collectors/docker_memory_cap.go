@@ -21,12 +21,17 @@ const (
 )
 
 type dockerMemoryCap struct {
-	bytes       uint64
-	lastSuccess time.Time
-	lastAttempt time.Time
+	bytes            uint64
+	tailscaleEnabled bool
+	lastSuccess      time.Time
+	lastAttempt      time.Time
 }
 
 func (c *DockerCollector) recordDockerMemoryCap(id string, host *container.HostConfig) {
+	c.recordDockerMemoryCapWithConfig(id, host, nil)
+}
+
+func (c *DockerCollector) recordDockerMemoryCapWithConfig(id string, host *container.HostConfig, cfg *container.Config) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cap := c.memoryCaps[id]
@@ -34,6 +39,9 @@ func (c *DockerCollector) recordDockerMemoryCap(id string, host *container.HostC
 	if host != nil {
 		cap.bytes = uint64(max(host.Memory, 0))
 		cap.lastSuccess = cap.lastAttempt
+	}
+	if cfg != nil {
+		cap.tailscaleEnabled = isTailscaleEnabled(cfg.Labels, cfg.Env)
 	}
 	c.memoryCaps[id] = cap
 }
@@ -74,7 +82,7 @@ func (c *DockerCollector) inspectStoppedMemoryCaps(ctx context.Context, containe
 			logger.Debug("Docker SDK: stopped container memory configuration unavailable: %v", err)
 			continue
 		}
-		c.recordDockerMemoryCap(item.id, result.Container.HostConfig)
+		c.recordDockerMemoryCapWithConfig(item.id, result.Container.HostConfig, result.Container.Config)
 	}
 }
 
@@ -85,9 +93,14 @@ func (c *DockerCollector) publishConfiguredMemoryCaps(containers map[string]*dto
 		cont, listed := containers[id]
 		if !listed {
 			delete(c.memoryCaps, id)
-		} else if !cap.lastSuccess.IsZero() {
-			value := cap.bytes
-			cont.ConfiguredMemoryLimit = &value
+		} else {
+			if !cap.lastSuccess.IsZero() {
+				value := cap.bytes
+				cont.ConfiguredMemoryLimit = &value
+			}
+			if cap.tailscaleEnabled {
+				cont.TailscaleEnabled = true
+			}
 		}
 	}
 }

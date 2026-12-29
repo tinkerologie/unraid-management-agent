@@ -39,26 +39,34 @@ type netSnapshot struct {
 // DockerCollector collects Docker container information using the Docker SDK.
 // This is significantly faster than CLI commands as it avoids process spawning.
 type DockerCollector struct {
-	appCtx       *domain.Context
-	dockerClient *client.Client
-	initialized  bool
-	mu           sync.Mutex             // protects prevCPU, prevNet and memoryCaps
-	prevCPU      map[string]cpuSnapshot // keyed by full container ID
-	prevNet      map[string]netSnapshot // keyed by full container ID
-	memoryCaps   map[string]dockerMemoryCap
-	icons        *resourceicon.Resolver
+	appCtx        *domain.Context
+	dockerClient  *client.Client
+	initialized   bool
+	mu            sync.Mutex             // protects prevCPU, prevNet and memoryCaps
+	prevCPU       map[string]cpuSnapshot // keyed by full container ID
+	prevNet       map[string]netSnapshot // keyed by full container ID
+	memoryCaps    map[string]dockerMemoryCap
+	icons         *resourceicon.Resolver
+	tailscale     *tailscaleProber
+	templatesDir  string
+	lanIPFn       func() string
+	templateCache *dockerTemplateCache
 }
 
 // NewDockerCollector creates a new Docker SDK-based collector that resolves
 // container icons with icons; a nil resolver reports none.
 func NewDockerCollector(ctx *domain.Context, icons *resourceicon.Resolver) *DockerCollector {
 	return &DockerCollector{
-		appCtx:      ctx,
-		initialized: false,
-		prevCPU:     make(map[string]cpuSnapshot),
-		prevNet:     make(map[string]netSnapshot),
-		memoryCaps:  make(map[string]dockerMemoryCap),
-		icons:       icons,
+		appCtx:        ctx,
+		initialized:   false,
+		prevCPU:       make(map[string]cpuSnapshot),
+		prevNet:       make(map[string]netSnapshot),
+		memoryCaps:    make(map[string]dockerMemoryCap),
+		icons:         icons,
+		tailscale:     newTailscaleProber(),
+		templatesDir:  constants.DockerUserTemplatesDir,
+		lanIPFn:       GetPrimaryLANIP,
+		templateCache: newDockerTemplateCache(),
 	}
 }
 
@@ -157,6 +165,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 		cont.Version = dockerImageVersion(apiContainer.Image)
 		lib.ApplyComposeMetadata(cont, apiContainer.Labels)
 		cont.ResourceIcon = c.icons.Docker(name, apiContainer.Labels)
+		cont.TailscaleEnabled = isTailscaleEnabled(apiContainer.Labels, nil)
 
 		containers = append(containers, cont)
 		containerMap[apiContainer.ID] = cont
@@ -167,6 +176,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 	}
 
 	// Batch inspect running containers for detailed info
+	var tailscaleTargets []tailscaleProbeTarget
 	if len(runningContainers) > 0 {
 		startInspect := time.Now()
 		for _, apiContainer := range runningContainers {
@@ -177,14 +187,31 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 					return cancelled
 				}
 				logger.Debug("Docker SDK: Failed to inspect container %s: %v", cont.ID, err)
+				if cont.TailscaleEnabled {
+					tailscaleTargets = append(tailscaleTargets, tailscaleProbeTarget{
+						cont:   cont,
+						labels: apiContainer.Labels,
+					})
+				}
 				continue
 			}
 
 			inspectData := inspectResult.Container
 
-			c.recordDockerMemoryCap(apiContainer.ID, inspectData.HostConfig)
+			c.recordDockerMemoryCapWithConfig(apiContainer.ID, inspectData.HostConfig, inspectData.Config)
 
 			populateDockerConfiguration(cont, inspectData)
+
+			if cont.TailscaleEnabled {
+				labels := apiContainer.Labels
+				if inspectData.Config != nil && len(inspectData.Config.Labels) > 0 {
+					labels = inspectData.Config.Labels
+				}
+				tailscaleTargets = append(tailscaleTargets, tailscaleProbeTarget{
+					cont:   cont,
+					labels: labels,
+				})
+			}
 
 			// Memory stats from cgroups (much faster than ContainerStats API)
 			c.getMemoryFromCgroups(apiContainer.ID, cont)
@@ -200,6 +227,13 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 		logger.Debug("Docker SDK: Inspect + cgroup stats took %v for %d containers", time.Since(startInspect), len(runningContainers))
 	}
 
+	if c.tailscale == nil {
+		c.tailscale = newTailscaleProber()
+	}
+	if err := c.tailscale.probeAll(ctx, c.dockerClient, tailscaleTargets); err != nil {
+		return err
+	}
+
 	c.inspectStoppedMemoryCaps(ctx, apiContainers)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -208,6 +242,14 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 	// Prune stale CPU snapshots for containers that no longer exist
 	c.pruneStaleSnapshots(runningContainers)
 	c.publishConfiguredMemoryCaps(containerMap)
+	isLocal := lib.IsLocalDockerHost(c.dockerClient.DaemonHost())
+	if isLocal {
+		c.applyAutostartMetadata(containers)
+	}
+	c.enrichDockerTemplates(ctx, containers, apiContainers, isLocal)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Source healthy (zero containers is normal, not degraded). Attach the
 	// inline status flag only when not healthy.

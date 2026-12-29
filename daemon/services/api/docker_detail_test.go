@@ -2,14 +2,18 @@ package api
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/communityapps"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/communityappstest"
 )
@@ -202,5 +206,421 @@ func writeSymlinkedTemplate(t *testing.T, root, name, content string) {
 	}
 	if err := os.Symlink(filepath.Join(root, "outside.xml"), filepath.Join(dir, name)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDockerDetailPopulatesTemplateMetadataAndManagementOrigin(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-heimdall.xml", `<Container version="2">
+		<Name>heimdall</Name>
+		<WebUI>http://[IP]:[PORT:80]/</WebUI>
+		<Support>https://forums.unraid.net/topic/heimdall/</Support>
+		<Project>https://heimdall.site/</Project>
+		<Registry>https://ghcr.io/linuxserver/heimdall</Registry>
+		<Shell>bash</Shell>
+	</Container>`)
+
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"heimdall": `{
+			"Id":"2222222222221111111111111111111111111111111111111111111111111111",
+			"Name":"/heimdall",
+			"State":{"Status":"running","Running":true},
+			"Config":{"Image":"lscr.io/linuxserver/heimdall","Labels":{"net.unraid.docker.managed":"dockerman"}},
+			"HostConfig":{"NetworkMode":"bridge","PortBindings":{"80/tcp":[{"HostPort":"18081"}]}},
+			"NetworkSettings":{"Ports":{"80/tcp":[{"HostPort":"18081"}]}}
+		}`,
+		"composeweb": `{
+			"Id":"3333333333331111111111111111111111111111111111111111111111111111",
+			"Name":"/composeweb",
+			"State":{"Status":"running","Running":true},
+			"Config":{"Image":"nginx:latest","Labels":{"com.docker.compose.project":"webstack","com.docker.compose.service":"web"}}
+		}`,
+		"orphan": `{
+			"Id":"4444444444441111111111111111111111111111111111111111111111111111",
+			"Name":"/orphan",
+			"State":{"Status":"exited"},
+			"Config":{"Image":"alpine:latest"}
+		}`,
+	})
+
+	// DockerMan container
+	resp := dockerDetailRequest(server, "heimdall")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("heimdall status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	wantPath := filepath.Join(server.communityAppsService.UserTemplatesDir(), "my-heimdall.xml")
+	if detail.ManagedBy != dto.ContainerManagedByDockerMan || detail.IsOrphaned ||
+		detail.TemplatePath != wantPath ||
+		detail.WebUIURL != "http://192.168.1.50:18081/" ||
+		detail.SupportURL != "https://forums.unraid.net/topic/heimdall/" ||
+		detail.ProjectURL != "https://heimdall.site/" ||
+		detail.RegistryURL != "https://ghcr.io/linuxserver/heimdall" ||
+		detail.Shell != "bash" {
+		t.Fatalf("unexpected heimdall detail: %+v", detail.ContainerInfo)
+	}
+
+	// Compose container without template
+	resp = dockerDetailRequest(server, "composeweb")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("composeweb status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var composeDetail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &composeDetail); err != nil {
+		t.Fatal(err)
+	}
+	if composeDetail.ManagedBy != dto.ContainerManagedByCompose || composeDetail.IsOrphaned {
+		t.Fatalf("composeweb origin = (%q, orphaned=%v), want (compose, false)", composeDetail.ManagedBy, composeDetail.IsOrphaned)
+	}
+	if !strings.Contains(resp.Body.String(), `"is_orphaned":false`) {
+		t.Errorf("composeweb JSON missing explicit is_orphaned:false: %s", resp.Body.String())
+	}
+
+	// Truly unmanaged container
+	resp = dockerDetailRequest(server, "orphan")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("orphan status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var orphanDetail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &orphanDetail); err != nil {
+		t.Fatal(err)
+	}
+	if orphanDetail.ManagedBy != dto.ContainerManagedByOther || !orphanDetail.IsOrphaned {
+		t.Fatalf("orphan origin = (%q, orphaned=%v), want (other, true)", orphanDetail.ManagedBy, orphanDetail.IsOrphaned)
+	}
+}
+
+func TestDockerSizeEndpointReportsLogBytes(t *testing.T) {
+	dir := t.TempDir()
+	primary := filepath.Join(dir, "abc-json.log")
+	if err := os.WriteFile(primary, make([]byte, 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(primary+".1", make([]byte, 150), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(dir, "empty-json.log")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	withLogs, _ := json.Marshal(map[string]any{
+		"Id": "abcdef1234567890", "Name": "/plex", "Image": "sha256:img", // pragma: allowlist secret
+		"LogPath": primary, "SizeRw": 100, "SizeRootFs": 5000,
+	})
+	withEmpty, _ := json.Marshal(map[string]any{
+		"Id": "123456abcdef7890", "Name": "/empty", "Image": "sha256:img", // pragma: allowlist secret
+		"LogPath": empty, "SizeRw": 10, "SizeRootFs": 500,
+	})
+	withoutLogs, _ := json.Marshal(map[string]any{
+		"Id": "999999abcdef7890", "Name": "/nolog", "Image": "sha256:img",
+		"LogPath": "", "SizeRw": 10, "SizeRootFs": 500,
+	})
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"plex":  string(withLogs),
+		"empty": string(withEmpty),
+		"nolog": string(withoutLogs),
+	})
+
+	server, _ := setupTestServer()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex/size", nil)
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /docker/plex/size status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var plexSize dto.ContainerSizeInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &plexSize); err != nil {
+		t.Fatal(err)
+	}
+	if plexSize.SizeLog == nil || *plexSize.SizeLog != 450 {
+		t.Fatalf("plex size_log_bytes = %v, want 450 (body: %s)", plexSize.SizeLog, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/docker/empty/size", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"size_log_bytes":0`) {
+		t.Fatalf("empty log size response = %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	server.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/docker/nolog/size", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "size_log_bytes") {
+		t.Fatalf("missing log size response unexpectedly included size_log_bytes: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestDockerDetailSkipsAutostartOnRemoteDaemon(t *testing.T) {
+	autostartPath := filepath.Join(t.TempDir(), "unraid-autostart")
+	if err := os.WriteFile(autostartPath, []byte("remoteapp 45\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restore := collectors.SetDockerAutostartFile(autostartPath)
+	t.Cleanup(restore)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			w.Header().Set("API-Version", "1.56")
+		case strings.Contains(r.URL.Path, "/containers/remoteapp/json"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Id":"5555555555551111111111111111111111111111111111111111111111111111","Name":"/remoteapp","State":{"Status":"running"},"Config":{"Image":"alpine:latest"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	server, _ := setupTestServer()
+	resp := dockerDetailRequest(server, "remoteapp")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("remote detail status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.AutoStart || detail.AutoStartOrder != 0 || detail.AutoStartWait != 0 {
+		t.Fatalf("remote Docker host must not read local unraid-autostart, got auto_start=%v order=%d wait=%d",
+			detail.AutoStart, detail.AutoStartOrder, detail.AutoStartWait)
+	}
+}
+
+func TestDockerDetailCacheMissPopulatesTemplateAndCatalogLinkTogether(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-managed.xml", `<Container version="2">
+		<Name>managed</Name>
+		<TemplateURL>https://example.com/templates/managed.xml</TemplateURL>
+		<WebUI>http://[IP]:[PORT:8080]/</WebUI>
+		<Support>https://forums.unraid.net/topic/managed/</Support>
+		<Shell>bash</Shell>
+	</Container>`)
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-unlabeled.xml", `<Container version="2">
+		<Name>unlabeled</Name>
+		<TemplateURL>https://example.com/templates/unlabeled.xml</TemplateURL>
+		<Support>https://forums.unraid.net/topic/unlabeled/</Support>
+	</Container>`)
+
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"managed": `{
+			"Id":"6666666666661111111111111111111111111111111111111111111111111111",
+			"Name":"/managed",
+			"State":{"Status":"running","Running":true},
+			"Config":{"Image":"example/managed:latest","Labels":{"net.unraid.docker.managed":"dockerman"}},
+			"HostConfig":{"NetworkMode":"bridge","PortBindings":{"8080/tcp":[{"HostPort":"18080"}]}},
+			"NetworkSettings":{"Ports":{"8080/tcp":[{"HostPort":"18080"}]}}
+		}`,
+		"unlabeled": `{
+			"Id":"7777777777771111111111111111111111111111111111111111111111111111",
+			"Name":"/unlabeled",
+			"State":{"Status":"exited"},
+			"Config":{"Image":"example/unlabeled:latest"}
+		}`,
+	})
+
+	// Managed dockerman container gets BOTH template metadata AND CatalogLink from one lookup.
+	resp := dockerDetailRequest(server, "managed")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("managed status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var managed dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &managed); err != nil {
+		t.Fatal(err)
+	}
+	if managed.ManagedBy != dto.ContainerManagedByDockerMan || managed.WebUIURL != "http://192.168.1.50:18080/" ||
+		managed.SupportURL != "https://forums.unraid.net/topic/managed/" || managed.Shell != "bash" ||
+		managed.CatalogLink != "https://example.com/templates/managed.xml" {
+		t.Fatalf("unexpected managed detail: %+v", managed)
+	}
+
+	// Container without net.unraid.docker.managed=dockerman still preserves CatalogLink="" semantics.
+	resp = dockerDetailRequest(server, "unlabeled")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("unlabeled status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var unlabeled dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &unlabeled); err != nil {
+		t.Fatal(err)
+	}
+	if unlabeled.CatalogLink != "" {
+		t.Fatalf("unlabeled container must not expose CatalogLink, got %q", unlabeled.CatalogLink)
+	}
+	if unlabeled.ManagedBy != dto.ContainerManagedByDockerMan || unlabeled.SupportURL != "https://forums.unraid.net/topic/unlabeled/" {
+		t.Fatalf("unexpected unlabeled template enrichment: %+v", unlabeled.ContainerInfo)
+	}
+}
+
+func TestDockerDetailResolvesDirectLANWebUIViaNetworkInspect(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	var netInspectCalls atomic.Int32
+	socketDir, err := os.MkdirTemp("", "uma-detail-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "docker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.56")
+			case strings.Contains(r.URL.Path, "/containers/pihole/json"):
+				_, _ = w.Write([]byte(`{
+					"Id":"8888888888881111111111111111111111111111111111111111111111111111",
+					"Name":"/pihole",
+					"State":{"Status":"running","Running":true},
+					"Config":{"Image":"pihole/pihole:latest","Labels":{"net.unraid.docker.managed":"dockerman"}},
+					"HostConfig":{"NetworkMode":"vlan20"},
+					"NetworkSettings":{"Networks":{"vlan20":{"NetworkID":"net-vlan20","IPAddress":"10.0.20.99"}}}
+				}`))
+			case strings.Contains(r.URL.Path, "/networks/vlan20"):
+				netInspectCalls.Add(1)
+				_, _ = w.Write([]byte(`{"Id":"net-vlan20","Name":"vlan20","Driver":"macvlan"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	t.Setenv("DOCKER_HOST", "unix://"+socket)
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-pihole.xml", `<Container version="2">
+		<Name>pihole</Name>
+		<WebUI>http://[IP]:[PORT:80]/admin</WebUI>
+	</Container>`)
+
+	// 1. Cache-miss resolves macvlan driver via NetworkInspect -> uses container IP 10.0.20.99 and port 80.
+	resp := dockerDetailRequest(server, "pihole")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("pihole detail status = %d: %s", resp.Code, resp.Body.String())
+	}
+	var detail dto.ContainerDetail
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.WebUIURL != "http://10.0.20.99:80/admin" {
+		t.Fatalf("pihole WebUIURL = %q, want http://10.0.20.99:80/admin", detail.WebUIURL)
+	}
+	if netInspectCalls.Load() != 1 {
+		t.Fatalf("NetworkInspect calls = %d, want 1 on network cache miss", netInspectCalls.Load())
+	}
+
+	// 2. When dockerNetworksCache already contains vlan20, NetworkInspect is skipped.
+	server.dockerNetworksCache.Store(&dto.DockerNetworkList{
+		Networks: []dto.DockerNetworkInfo{{ID: "net-vlan20", Name: "vlan20", Driver: "macvlan"}},
+	})
+	resp = dockerDetailRequest(server, "pihole")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("pihole cached-net status = %d: %s", resp.Code, resp.Body.String())
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.WebUIURL != "http://10.0.20.99:80/admin" {
+		t.Fatalf("pihole cached-net WebUIURL = %q, want http://10.0.20.99:80/admin", detail.WebUIURL)
+	}
+	if netInspectCalls.Load() != 1 {
+		t.Fatalf("NetworkInspect calls = %d, want 1 (should reuse cached network driver)", netInspectCalls.Load())
+	}
+}
+
+func TestDockerDetailSlowNetworkInspectPreservesTemplateBudget(t *testing.T) {
+	origLANIP := dockerDetailLANIPFn
+	dockerDetailLANIPFn = func() string { return "192.168.1.50" }
+	t.Cleanup(func() { dockerDetailLANIPFn = origLANIP })
+
+	origTimeout := dockerDetailNetworkInspectTimeout
+	dockerDetailNetworkInspectTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { dockerDetailNetworkInspectTimeout = origTimeout })
+
+	socketDir, err := os.MkdirTemp("/tmp", "uma-dn-slow-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(socketDir) })
+	socket := filepath.Join(socketDir, "docker.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/_ping"):
+				w.Header().Set("API-Version", "1.56")
+			case strings.Contains(r.URL.Path, "/containers/slownet/json"):
+				_, _ = w.Write([]byte(`{
+					"Id":"7777777777771111111111111111111111111111111111111111111111111111",
+					"Name":"/slownet",
+					"State":{"Status":"running","Running":true},
+					"Config":{"Image":"app:latest","Labels":{"net.unraid.docker.managed":"dockerman"}},
+					"HostConfig":{"NetworkMode":"slowcustom"},
+					"NetworkSettings":{"Networks":{"slowcustom":{"NetworkID":"net-slow","IPAddress":"172.30.0.5"}},"Ports":{"8080/tcp":[{"HostPort":"18080"}]}}
+				}`))
+			case strings.Contains(r.URL.Path, "/networks/slowcustom"):
+				select {
+				case <-r.Context().Done():
+				case <-time.After(2 * time.Second):
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	t.Setenv("DOCKER_HOST", "unix://"+socket)
+
+	root := t.TempDir()
+	server, _ := setupTestServer()
+	server.SetCommunityAppsService(communityapps.NewService(nil, communityapps.ServiceOptions{HostRoot: root}))
+	communityappstest.WriteFile(t, root, dockerDetailTemplateDir+"my-slownet.xml", `<Container version="2">
+		<Name>slownet</Name>
+		<TemplateURL>https://example.com/templates/slownet.xml</TemplateURL>
+		<WebUI>http://[IP]:[PORT:8080]/</WebUI>
+		<Support>https://forums.unraid.net/topic/slownet/</Support>
+	</Container>`)
+
+	detail, err := server.GetDockerContainer(t.Context(), "slownet")
+	if err != nil {
+		t.Fatalf("GetDockerContainer() error = %v", err)
+	}
+	if detail == nil || detail.ManagedBy != dto.ContainerManagedByDockerMan || detail.IsOrphaned {
+		t.Fatalf("slow NetworkInspect must not drop template metadata: got %+v", detail)
+	}
+	if detail.CatalogLink != "https://example.com/templates/slownet.xml" {
+		t.Fatalf("CatalogLink = %q, want template URL", detail.CatalogLink)
 	}
 }

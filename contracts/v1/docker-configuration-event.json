@@ -28,7 +28,12 @@
       "restart_policy": "",
       "uptime": "",
       "restart_count": 0,
+      "compose_project": "media",
       "update_status": "",
+      "tailscale_enabled": false,
+      "auto_start": false,
+      "managed_by": "compose",
+      "is_orphaned": false,
       "timestamp": "2026-01-01T00:00:00Z"
     },
     {
@@ -74,6 +79,35 @@
       "has_local_icon": true,
       "icon_hash": "0123456789abcdef",
       "update_status": "",
+      "tailscale_enabled": true,
+      "tailscale": {
+        "online": true,
+        "version": "1.80.3",
+        "hostname": "unlimited",
+        "dns_name": "unlimited.tail12345.ts.net",
+        "relay": "nyc",
+        "tailscale_ips": [
+          "100.64.0.10"
+        ],
+        "is_exit_node": false,
+        "web_ui_url": "https://unlimited.tail12345.ts.net",
+        "key_expiry": "2026-05-01T00:00:00Z",
+        "key_expiry_days": 120,
+        "key_expired": false,
+        "backend_state": "Running",
+        "needs_auth": false
+      },
+      "auto_start": true,
+      "auto_start_order": 1,
+      "auto_start_wait": 15,
+      "managed_by": "dockerman",
+      "is_orphaned": false,
+      "template_path": "/boot/config/plugins/dockerMan/templates-user/my-unlimited.xml",
+      "web_ui_url": "http://198.51.100.2:8080",
+      "support_url": "https://example.com/support",
+      "project_url": "https://example.com/project",
+      "registry_url": "https://example.com/registry",
+      "shell": "bash",
       "timestamp": "2026-01-01T00:00:00Z"
     },
     {
@@ -102,6 +136,10 @@
       "uptime": "",
       "restart_count": 0,
       "update_status": "",
+      "tailscale_enabled": false,
+      "auto_start": false,
+      "managed_by": "other",
+      "is_orphaned": true,
       "timestamp": "2026-01-01T00:00:00Z"
     }
   ]

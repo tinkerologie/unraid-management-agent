@@ -594,22 +594,23 @@ func (s *Server) handleDockerRemove(w http.ResponseWriter, r *http.Request) {
 // handleDockerAutostart godoc
 //
 //	@Summary		Set container autostart
-//	@Description	Enable or disable autostart for a Docker container. Uses the Unraid autostart file (/var/lib/docker/unraid-autostart). The change persists across reboots.
+//	@Description	Enable or disable autostart for a Docker container with an optional post-start wait delay (0..3600s). Uses the Unraid autostart file (/var/lib/docker/unraid-autostart). When enabled=true and wait_seconds is omitted, preserves any existing wait delay; passing wait_seconds=0 clears it.
 //	@Tags			Docker
 //	@Accept			json
 //	@Produce		json
-//	@Param			id		path		string								true	"Container ID or name"
-//	@Param			request	body		dto.ContainerAutostartRequest		true	"Enabled flag"
-//	@Success		200		{object}	dto.Response						"Autostart updated"
-//	@Failure		400		{object}	dto.Response						"Invalid container ID or request body"
-//	@Failure		500		{object}	dto.Response						"Failed to update autostart"
+//	@Param			id		path		string							true	"Container ID or name"
+//	@Param			request	body		dto.ContainerAutostartRequest	true	"Enabled flag and optional wait_seconds (0..3600)"
+//	@Success		200		{object}	dto.Response					"Autostart updated"
+//	@Failure		400		{object}	dto.Response					"Invalid container reference, request body, or wait_seconds out of range"
+//	@Failure		404		{object}	dto.Response					"Container not found"
+//	@Failure		500		{object}	dto.Response					"Failed to update autostart"
 //	@Router			/docker/{id}/autostart [post]
 func (s *Server) handleDockerAutostart(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	containerID := vars["id"]
 
-	if err := lib.ValidateContainerID(containerID); err != nil {
-		logger.Warning("Invalid container ID for autostart operation: %s - %v", containerID, err)
+	if err := lib.ValidateContainerRef(containerID); err != nil {
+		logger.Warning("Invalid container reference for autostart operation: %s - %v", containerID, err)
 		respondJSON(w, http.StatusBadRequest, dto.Response{
 			Success:   false,
 			Message:   err.Error(),
@@ -619,29 +620,37 @@ func (s *Server) handleDockerAutostart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.ContainerAutostartRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
+	if !decodeStrictJSON(w, r, &req) {
+		return
+	}
+
+	if err := controllers.ValidateAutostartWaitSeconds(req.WaitSeconds); err != nil {
+		respondJSON(w, controllers.HTTPStatusCode(err), dto.Response{
 			Success:   false,
-			Message:   fmt.Sprintf("Invalid request body: %v", err),
+			Message:   controllers.PublicUpdateErrorMessage(err, err.Error()),
 			Timestamp: time.Now(),
 		})
 		return
 	}
 
-	logger.Info("Setting autostart=%v for container %s", req.Enabled, containerID)
+	logger.Info("Setting autostart=%v (wait_set=%v) for container %s", req.Enabled, req.WaitSeconds != nil, containerID)
 
 	controller := controllers.NewDockerController()
 	defer controller.Close() //nolint:errcheck
 
-	if err := controller.SetAutostart(containerID, req.Enabled); err != nil {
-		logger.Error("Failed to set autostart for container %s: %v", containerID, err)
-		respondJSON(w, http.StatusInternalServerError, dto.Response{
+	if err := controller.SetAutostartWithWait(r.Context(), containerID, req.Enabled, req.WaitSeconds); err != nil {
+		status := controllers.HTTPStatusCode(err)
+		msg := controllers.PublicUpdateErrorMessage(err, "Failed to update autostart")
+		logger.Error("Failed to set autostart for container %s (status=%d): %v", containerID, status, err)
+		respondJSON(w, status, dto.Response{
 			Success:   false,
-			Message:   "Failed to update autostart",
+			Message:   msg,
 			Timestamp: time.Now(),
 		})
 		return
 	}
+
+	s.TriggerDockerRefresh()
 
 	action := "disabled"
 	if req.Enabled {

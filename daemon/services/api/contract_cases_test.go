@@ -48,8 +48,10 @@ func producerContractCases() []contractCapture {
 }
 
 func unraidCompatibilityContracts() []contractCapture {
+	tsKeyExpiry := contractTime.Add(120 * 24 * time.Hour)
 	containers := []dto.ContainerInfo{
-		{ID: "samplecapped", Name: "capped", State: "exited", ConfiguredMemoryLimit: new(uint64(268435456)), Timestamp: contractTime},
+		{ID: "samplecapped", Name: "capped", State: "exited", ConfiguredMemoryLimit: new(uint64(268435456)),
+			ComposeProject: "media", ManagedBy: dto.ContainerManagedByCompose, IsOrphaned: false, Timestamp: contractTime},
 		{ID: "samplenocap", Name: "unlimited", State: "running", ConfiguredMemoryLimit: new(uint64(0)), Timestamp: contractTime,
 			NetworkMode: "zulu", IPAddress: "198.51.100.2",
 			ResourceIcon: dto.ResourceIcon{IconURL: "https://example.com/icons/unlimited.png", HasLocalIcon: true,
@@ -57,8 +59,36 @@ func unraidCompatibilityContracts() []contractCapture {
 			Networks: []dto.ContainerNetworkAttachment{
 				{Network: "alpha", NetworkID: "net-a", IPAddress: "192.0.2.2"},
 				{Network: "zulu", NetworkID: "net-z", IPAddress: "198.51.100.2", IPv6Address: "2001:db8::2"},
-			}},
-		{ID: "sampleunknown", Name: "unavailable", State: "exited", Timestamp: contractTime},
+			},
+			TailscaleEnabled: true,
+			Tailscale: &dto.ContainerTailscaleStatus{
+				Online:        true,
+				Version:       "1.80.3",
+				Hostname:      "unlimited",
+				DNSName:       "unlimited.tail12345.ts.net",
+				Relay:         "nyc",
+				TailscaleIPs:  []string{"100.64.0.10"},
+				IsExitNode:    false,
+				WebUIURL:      "https://unlimited.tail12345.ts.net",
+				KeyExpiry:     &tsKeyExpiry,
+				KeyExpiryDays: new(120),
+				KeyExpired:    false,
+				BackendState:  "Running",
+				NeedsAuth:     false,
+			},
+			AutoStart:      true,
+			AutoStartOrder: 1,
+			AutoStartWait:  15,
+			ManagedBy:      dto.ContainerManagedByDockerMan,
+			IsOrphaned:     false,
+			TemplatePath:   "/boot/config/plugins/dockerMan/templates-user/my-unlimited.xml",
+			WebUIURL:       "http://198.51.100.2:8080",
+			SupportURL:     "https://example.com/support",
+			ProjectURL:     "https://example.com/project",
+			RegistryURL:    "https://example.com/registry",
+			Shell:          "bash"},
+		{ID: "sampleunknown", Name: "unavailable", State: "exited",
+			ManagedBy: dto.ContainerManagedByOther, IsOrphaned: true, Timestamp: contractTime},
 	}
 	containerEvent := make([]*dto.ContainerInfo, 0, len(containers))
 	for i := range containers {

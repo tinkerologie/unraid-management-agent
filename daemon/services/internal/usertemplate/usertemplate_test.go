@@ -1,6 +1,7 @@
 package usertemplate_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,165 @@ func TestReadRejectsUnsafeTemplateFiles(t *testing.T) {
 	} {
 		if _, err := usertemplate.Read(path); err == nil {
 			t.Errorf("Read(%s) succeeded", name)
+		}
+	}
+}
+
+func TestReadDecodesDockerManMetadataFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "my-plex.xml")
+	content := `<Container version="2">
+		<Name>plex</Name>
+		<WebUI>http://[IP]:[PORT:32400]/web</WebUI>
+		<Support>https://forums.unraid.net/topic/12345-plex/</Support>
+		<Project>https://www.plex.tv/</Project>
+		<Registry>https://hub.docker.com/r/plexinc/pms-docker</Registry>
+		<Shell>bash</Shell>
+		<Icon>https://example.com/plex.png</Icon>
+		<TemplateURL>https://example.com/plex.xml</TemplateURL>
+	</Container>`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tpl, err := usertemplate.Read(path)
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	name, ok := tpl.SingleName()
+	if !ok || name != "plex" {
+		t.Fatalf("SingleName() = (%q, %v), want (%q, true)", name, ok, "plex")
+	}
+	if len(tpl.WebUIs) != 1 || tpl.WebUIs[0] != "http://[IP]:[PORT:32400]/web" {
+		t.Errorf("WebUIs = %#v", tpl.WebUIs)
+	}
+	if len(tpl.Supports) != 1 || tpl.Supports[0] != "https://forums.unraid.net/topic/12345-plex/" {
+		t.Errorf("Supports = %#v", tpl.Supports)
+	}
+	if len(tpl.Projects) != 1 || tpl.Projects[0] != "https://www.plex.tv/" {
+		t.Errorf("Projects = %#v", tpl.Projects)
+	}
+	if len(tpl.Registries) != 1 || tpl.Registries[0] != "https://hub.docker.com/r/plexinc/pms-docker" {
+		t.Errorf("Registries = %#v", tpl.Registries)
+	}
+	if len(tpl.Shells) != 1 || tpl.Shells[0] != "bash" {
+		t.Errorf("Shells = %#v", tpl.Shells)
+	}
+}
+
+func TestIndexAndFindWithPathRespectSecurityAndAmbiguity(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string, mode os.FileMode) string {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(full, mode); err != nil {
+			t.Fatal(err)
+		}
+		return full
+	}
+
+	plexPath := write("my-plex.xml", `<Container><Name>plex</Name><WebUI>http://[IP]:[PORT:32400]/web</WebUI></Container>`, 0o600)
+	nestedPath := write("nested/my-radarr.xml", `<Container><Name>radarr</Name><Shell>sh</Shell></Container>`, 0o600)
+	// Ambiguous duplicate container name must be omitted without hiding other templates.
+	write("dup-a.xml", `<Container><Name>sonarr</Name></Container>`, 0o600)
+	write("dup-b.xml", `<Container><Name>sonarr</Name></Container>`, 0o600)
+	// Hidden directory, hidden file, group-writable file, directive XML, and symlink must be skipped.
+	write(".hidden/my-secret.xml", `<Container><Name>secret</Name></Container>`, 0o600)
+	write(".dotfile.xml", `<Container><Name>dot</Name></Container>`, 0o600)
+	write("writable.xml", `<Container><Name>writable</Name></Container>`, 0o620)
+	write("doctype.xml", `<!DOCTYPE Container SYSTEM "file:///etc/passwd"><Container><Name>doctype</Name></Container>`, 0o600)
+	outside := filepath.Join(t.TempDir(), "outside.xml")
+	if err := os.WriteFile(outside, []byte(`<Container><Name>linked</Name></Container>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "my-linked.xml")); err != nil {
+		t.Fatal(err)
+	}
+
+	index := usertemplate.Index(context.Background(), dir, nil)
+	if len(index) != 2 {
+		t.Fatalf("Index() returned %d entries (%+v), want 2", len(index), index)
+	}
+	if got, ok := index["plex"]; !ok || got.Path != plexPath {
+		t.Errorf("index[plex] = (%+v, %v), want path %q", got, ok, plexPath)
+	}
+	if got, ok := index["radarr"]; !ok || got.Path != nestedPath {
+		t.Errorf("index[radarr] = (%+v, %v), want path %q", got, ok, nestedPath)
+	}
+	for _, excluded := range []string{"sonarr", "secret", "dot", "writable", "doctype", "linked"} {
+		if _, ok := index[excluded]; ok {
+			t.Errorf("index unexpectedly included %q", excluded)
+		}
+	}
+
+	entry, ok := usertemplate.FindWithPath(context.Background(), dir, "plex", nil)
+	if !ok || entry.Path != plexPath {
+		t.Fatalf("FindWithPath(plex) = (%+v, %v), want path %q", entry, ok, plexPath)
+	}
+	if _, ok := usertemplate.FindWithPath(context.Background(), dir, "sonarr", nil); ok {
+		t.Errorf("FindWithPath(sonarr) unexpectedly matched ambiguous duplicate")
+	}
+
+	// Missing directory and cancelled context return empty/nil cleanly.
+	if got := usertemplate.Index(context.Background(), filepath.Join(dir, "missing"), nil); len(got) != 0 {
+		t.Errorf("Index(missing) = %+v, want empty", got)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := usertemplate.Index(cancelled, dir, nil); len(got) != 0 {
+		t.Errorf("Index(cancelled) = %+v, want empty", got)
+	}
+
+	// Empty dir returns nil cleanly.
+	if got := usertemplate.Index(context.Background(), "", nil); got != nil {
+		t.Errorf("Index(empty) = %+v, want nil", got)
+	}
+
+	// Find returns template on exact match and false on miss or ambiguous duplicate.
+	if tpl, ok := usertemplate.Find(context.Background(), dir, "plex", nil); !ok || !tpl.Named("plex") {
+		t.Errorf("Find(plex) = (%+v, %v), want match", tpl, ok)
+	}
+	if _, ok := usertemplate.Find(context.Background(), dir, "does-not-exist", nil); ok {
+		t.Errorf("Find(does-not-exist) unexpectedly matched")
+	}
+	if _, ok := usertemplate.Find(context.Background(), dir, "sonarr", nil); ok {
+		t.Errorf("Find(sonarr) unexpectedly matched duplicate")
+	}
+}
+
+func TestDecodeAndSingleNameEdgeCases(t *testing.T) {
+	// SingleName returns false on missing, empty, multiple, or namespaced Name elements.
+	for name, raw := range map[string]string{
+		"no name":         `<Container></Container>`,
+		"empty name":      `<Container><Name></Name></Container>`,
+		"duplicate names": `<Container><Name>a</Name><Name>b</Name></Container>`,
+		"namespaced name": `<Container xmlns:x="urn:x"><x:Name>a</x:Name></Container>`,
+	} {
+		tpl, err := usertemplate.Decode(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("Decode(%s) unexpected error: %v", name, err)
+		}
+		if got, ok := tpl.SingleName(); ok || got != "" {
+			t.Errorf("SingleName(%s) = (%q, %v), want empty, false", name, got, ok)
+		}
+	}
+
+	// Decode rejects malformed XML, directives, namespaced roots, multiple roots, and stray text.
+	for name, raw := range map[string]string{
+		"syntax error":    `<Container><Name>x`,
+		"directive":       `<!DOCTYPE Container><Container><Name>x</Name></Container>`,
+		"namespaced root": `<x:Container xmlns:x="urn:x"><Name>x</Name></x:Container>`,
+		"multiple roots":  `<Container><Name>a</Name></Container><Container><Name>b</Name></Container>`,
+		"text outside":    `junk<Container><Name>a</Name></Container>`,
+	} {
+		if _, err := usertemplate.Decode(strings.NewReader(raw)); err == nil {
+			t.Errorf("Decode(%s) succeeded, want error", name)
 		}
 	}
 }
