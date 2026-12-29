@@ -711,6 +711,8 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/system/flash":                true,
 	"/api/v1/system/flash/backup":         true,
 	"/api/v1/network/access-urls":         true,
+	"/api/v1/hardware/pci":                true,
+	"/api/v1/hardware/usb":                true,
 	"/api/v1/vm/{name}/snapshots":         true,
 	"/api/v1/array/parity-check/history":  true,
 	"/api/v1/array/parity-check/schedule": true,

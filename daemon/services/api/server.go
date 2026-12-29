@@ -82,25 +82,27 @@ type Server struct {
 	alertStore       *alerting.Store
 	watchdogRunner   *watchdog.Runner
 	// capabilityRefresher serves GET /capabilities?refresh=true; nil until set.
-	capabilityRefresher      CapabilityRefresher
-	watchdogStore            *watchdog.Store
-	fanController            *controllers.FanController
-	cpuController            *controllers.CPUController
-	tuningController         *controllers.TuningController
-	systemSettingsMu         sync.RWMutex
-	systemSettingsController *controllers.SystemSettingsController
-	upsConfigMu              sync.RWMutex
-	upsConfigController      *controllers.UPSConfigController
-	arraySlotMu              sync.RWMutex
-	arraySlotController      *controllers.ArraySlotController
-	flashBackupMu            sync.RWMutex
-	flashBackupController    *controllers.FlashBackupController
-	assignableDisksMu        sync.RWMutex
-	assignableDisksProvider  *collectors.AssignableDisksProvider
-	bootInfoMu               sync.RWMutex
-	bootInfoProvider         *collectors.BootInfoProvider
-	agentSvc                 *agent.Service
-	toolPolicyStore          *domain.ToolPolicyStore
+	capabilityRefresher       CapabilityRefresher
+	watchdogStore             *watchdog.Store
+	fanController             *controllers.FanController
+	cpuController             *controllers.CPUController
+	tuningController          *controllers.TuningController
+	systemSettingsMu          sync.RWMutex
+	systemSettingsController  *controllers.SystemSettingsController
+	upsConfigMu               sync.RWMutex
+	upsConfigController       *controllers.UPSConfigController
+	arraySlotMu               sync.RWMutex
+	arraySlotController       *controllers.ArraySlotController
+	flashBackupMu             sync.RWMutex
+	flashBackupController     *controllers.FlashBackupController
+	assignableDisksMu         sync.RWMutex
+	assignableDisksProvider   *collectors.AssignableDisksProvider
+	bootInfoMu                sync.RWMutex
+	bootInfoProvider          *collectors.BootInfoProvider
+	hardwareInventoryMu       sync.RWMutex
+	hardwareInventoryProvider *collectors.HardwareInventoryProvider
+	agentSvc                  *agent.Service
+	toolPolicyStore           *domain.ToolPolicyStore
 
 	communityAppsCatalog   *communityapps.Catalog
 	communityAppsService   *communityapps.Service
@@ -315,6 +317,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/hardware/cache", s.handleHardwareCache).Methods("GET")
 	api.HandleFunc("/hardware/memory-array", s.handleHardwareMemoryArray).Methods("GET")
 	api.HandleFunc("/hardware/memory-devices", s.handleHardwareMemoryDevices).Methods("GET")
+	api.HandleFunc("/hardware/pci", s.handleHardwarePCI).Methods("GET")
+	api.HandleFunc("/hardware/usb", s.handleHardwareUSB).Methods("GET")
 
 	// Control endpoints
 	api.HandleFunc("/docker/{id}/start", s.handleDockerStart).Methods("POST")
