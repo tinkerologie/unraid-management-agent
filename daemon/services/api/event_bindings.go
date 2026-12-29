@@ -14,7 +14,7 @@ import (
 type eventBinding struct {
 	topicName string
 	msgType   reflect.Type
-	update    func(*CacheStore, any)
+	update    func(*CacheStore, any) bool
 }
 
 // bind creates a type-safe eventBinding using generics. The Topic[T] parameter
@@ -23,7 +23,20 @@ func bind[T any](topic domain.Topic[T], fn func(*CacheStore, T)) eventBinding {
 	return eventBinding{
 		topicName: topic.Name,
 		msgType:   reflect.TypeFor[T](),
-		update:    func(c *CacheStore, v any) { fn(c, v.(T)) },
+		update: func(c *CacheStore, v any) bool {
+			fn(c, v.(T))
+			return true
+		},
+	}
+}
+
+// bindChecked creates an eventBinding whose update function reports whether the
+// cache actually accepted the incoming snapshot.
+func bindChecked[T any](topic domain.Topic[T], fn func(*CacheStore, T) bool) eventBinding {
+	return eventBinding{
+		topicName: topic.Name,
+		msgType:   reflect.TypeFor[T](),
+		update:    func(c *CacheStore, v any) bool { return fn(c, v.(T)) },
 	}
 }
 
@@ -79,8 +92,8 @@ func cacheBindings() []eventBinding {
 		bind(constants.TopicRegistrationUpdate, func(c *CacheStore, v *dto.Registration) {
 			c.registrationCache.Store(v)
 		}),
-		bind(constants.TopicNotificationsUpdate, func(c *CacheStore, v *dto.NotificationList) {
-			c.notificationsCache.Store(v)
+		bindChecked(constants.TopicNotificationsUpdate, func(c *CacheStore, v *dto.NotificationList) bool {
+			return c.StoreNotificationsCache(v)
 		}),
 		bind(constants.TopicUnassignedDevicesUpdate, func(c *CacheStore, v *dto.UnassignedDeviceList) {
 			c.unassignedCache.Store(v)
@@ -128,8 +141,8 @@ func cacheBindings() []eventBinding {
 }
 
 // buildCacheDispatch creates a type-to-handler map for O(1) event dispatch.
-func buildCacheDispatch(bindings []eventBinding) map[reflect.Type]func(*CacheStore, any) {
-	m := make(map[reflect.Type]func(*CacheStore, any), len(bindings))
+func buildCacheDispatch(bindings []eventBinding) map[reflect.Type]func(*CacheStore, any) bool {
+	m := make(map[reflect.Type]func(*CacheStore, any) bool, len(bindings))
 	for _, b := range bindings {
 		m[b.msgType] = b.update
 	}

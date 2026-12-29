@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -224,10 +225,6 @@ func TestParseNotificationFile(t *testing.T) {
 		},
 	}
 
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	collector := NewNotificationCollector(ctx)
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filePath := filepath.Join(tmpDir, "test.notification")
@@ -235,7 +232,7 @@ func TestParseNotificationFile(t *testing.T) {
 				t.Fatalf("Failed to write test file: %v", err)
 			}
 
-			notif := collector.parseNotificationFile(filePath, "unread")
+			notif := ParseNotificationFile(filePath, "unread")
 
 			if !tt.checkFunc(notif) {
 				t.Errorf("Notification check failed: %+v", notif)
@@ -247,10 +244,6 @@ func TestParseNotificationFile(t *testing.T) {
 }
 
 func TestCalculateOverview(t *testing.T) {
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	collector := NewNotificationCollector(ctx)
-
 	tests := []struct {
 		name     string
 		unread   []dto.Notification
@@ -290,7 +283,7 @@ func TestCalculateOverview(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			overview := collector.calculateOverview(tt.unread, tt.archived)
+			overview := CalculateNotificationOverview(tt.unread, tt.archived)
 			if !tt.check(&overview) {
 				t.Errorf("Overview check failed: %+v", overview)
 			}
@@ -299,10 +292,6 @@ func TestCalculateOverview(t *testing.T) {
 }
 
 func TestCountByImportance(t *testing.T) {
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	collector := NewNotificationCollector(ctx)
-
 	notifications := []dto.Notification{
 		{Title: "System", Importance: "info"},
 		{Title: "Array", Importance: "warning"},
@@ -310,7 +299,7 @@ func TestCountByImportance(t *testing.T) {
 		{Title: "Share", Importance: "info"},
 	}
 
-	counts := collector.countByImportance(notifications)
+	counts := countNotificationsByImportance(notifications)
 
 	expectedInfo := 2 // normal = info
 	expectedWarning := 1
@@ -328,17 +317,13 @@ func TestCountByImportance(t *testing.T) {
 }
 
 func TestCountByImportanceNormal(t *testing.T) {
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	c := NewNotificationCollector(ctx)
-
 	notifications := []dto.Notification{
 		{Importance: "normal"},
 		{Importance: "normal"},
 		{Importance: "warning"},
 		{Importance: "alert"},
 	}
-	counts := c.countByImportance(notifications)
+	counts := countNotificationsByImportance(notifications)
 
 	if counts.Info != 2 {
 		t.Errorf("Info = %d, want 2 (normal maps to info)", counts.Info)
@@ -469,10 +454,6 @@ func TestParseNotificationFile_StockFormat(t *testing.T) {
 		},
 	}
 
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	collector := NewNotificationCollector(ctx)
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			filePath := filepath.Join(tmpDir, "stock-format-test.notify")
@@ -481,11 +462,148 @@ func TestParseNotificationFile_StockFormat(t *testing.T) {
 			}
 			defer os.Remove(filePath) //nolint:errcheck
 
-			notif := collector.parseNotificationFile(filePath, "unread")
+			notif := ParseNotificationFile(filePath, "unread")
 
 			if !tt.checkFunc(notif) {
 				t.Errorf("Notification check failed: %+v", notif)
 			}
 		})
+	}
+}
+
+func TestCollectNotificationList_ReadsUnreadAndArchiveWithOverview(t *testing.T) {
+	tmpDir := t.TempDir()
+	unreadDir := filepath.Join(tmpDir, "unread")
+	archiveDir := filepath.Join(tmpDir, "archive")
+	if err := os.MkdirAll(unreadDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archiveDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Subdirectory named *.notify should be ignored.
+	if err := os.MkdirAll(filepath.Join(unreadDir, "sub.notify"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Non-.notify file should be ignored.
+	if err := os.WriteFile(filepath.Join(unreadDir, "notes.txt"), []byte("ignored"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(unreadDir, "u_normal.notify", "timestamp=1751500010\nevent=\"Normal\"\nsubject=\"S1\"\ndescription=\"D1\"\nimportance=\"normal\"\nlink=\"/a\"\n")
+	write(unreadDir, "u_warn.notify", "timestamp=1751500020\nevent=\"Warn\"\nsubject=\"S2\"\ndescription=\"D2\"\nimportance=\"warning\"\nlink=\"/b\"\n")
+	write(archiveDir, "a_alert.notify", "timestamp=1751500030\nevent=\"Alert\"\nsubject=\"S3\"\ndescription=\"D3\"\nimportance=\"alert\"\n")
+
+	list := CollectNotificationList(unreadDir, archiveDir)
+	if list == nil {
+		t.Fatal("CollectNotificationList returned nil")
+	}
+	if list.Overview.Unread.Info != 1 || list.Overview.Unread.Warning != 1 || list.Overview.Unread.Alert != 0 || list.Overview.Unread.Total != 2 {
+		t.Errorf("unexpected unread overview: %+v", list.Overview.Unread)
+	}
+	if list.Overview.Archive.Info != 0 || list.Overview.Archive.Warning != 0 || list.Overview.Archive.Alert != 1 || list.Overview.Archive.Total != 1 {
+		t.Errorf("unexpected archive overview: %+v", list.Overview.Archive)
+	}
+	if len(list.Notifications) != 3 {
+		t.Fatalf("len(Notifications) = %d, want 3", len(list.Notifications))
+	}
+	// Unread should be sorted newest-first before archived.
+	if list.Notifications[0].ID != "u_warn.notify" || list.Notifications[1].ID != "u_normal.notify" || list.Notifications[2].ID != "a_alert.notify" {
+		t.Errorf("unexpected order: %q, %q, %q", list.Notifications[0].ID, list.Notifications[1].ID, list.Notifications[2].ID)
+	}
+}
+
+func TestParseNotificationFile_RejectsSymlinkDirectoryAndBoundsSize(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Target file outside the notification directory.
+	targetDir := t.TempDir()
+	targetFile := filepath.Join(targetDir, "target.notify")
+	if err := os.WriteFile(targetFile, []byte("timestamp=1751500000\nevent=\"Secret\"\nimportance=\"alert\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlink named *.notify must be rejected by ParseNotificationFile and CollectNotificationsFromDir.
+	symlinkPath := filepath.Join(tmpDir, "evil_link.notify")
+	if err := os.Symlink(targetFile, symlinkPath); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseNotificationFile(symlinkPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(symlink) = %+v, want nil", got)
+	}
+
+	// Directory named *.notify must be rejected.
+	dirPath := filepath.Join(tmpDir, "evil_dir.notify")
+	if err := os.MkdirAll(dirPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseNotificationFile(dirPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(dir) = %+v, want nil", got)
+	}
+
+	// CollectNotificationsFromDir skips both symlink and directory.
+	if list := CollectNotificationsFromDir(tmpDir, "unread"); len(list) != 0 {
+		t.Errorf("CollectNotificationsFromDir returned %d items, want 0", len(list))
+	}
+
+	// Nonexistent file returns nil.
+	if got := ParseNotificationFile(filepath.Join(tmpDir, "does_not_exist.notify"), "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(missing) = %+v, want nil", got)
+	}
+
+	// Unreadable regular file returns nil (when running non-root).
+	if os.Geteuid() != 0 {
+		unreadablePath := filepath.Join(tmpDir, "unreadable.notify")
+		if err := os.WriteFile(unreadablePath, []byte("timestamp=1751500000\nevent=\"NoRead\"\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadablePath, 0o644) })
+		if got := ParseNotificationFile(unreadablePath, "unread"); got != nil {
+			t.Errorf("ParseNotificationFile(unreadable) = %+v, want nil", got)
+		}
+		_ = os.Remove(unreadablePath)
+	}
+
+	// Oversized file (>MaxNotificationFileSize) MUST return nil rather than a
+	// truncated partial notification.
+	bigPath := filepath.Join(tmpDir, "big.notify")
+	bigContent := "timestamp=1751500000\nevent=\"Big\"\nimportance=\"warning\"\ndescription=\"" +
+		strings.Repeat("x", MaxNotificationFileSize+4096) + "\"\nlink=\"/AfterLimit\"\n"
+	if err := os.WriteFile(bigPath, []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseNotificationFile(bigPath, "unread"); got != nil {
+		t.Errorf("ParseNotificationFile(oversized) = %+v, want nil", got)
+	}
+	if list := CollectNotificationsFromDir(tmpDir, "unread"); len(list) != 0 {
+		t.Errorf("CollectNotificationsFromDir included oversized file: got %d items, want 0", len(list))
+	}
+
+	// Exact boundary (len == MaxNotificationFileSize) MUST parse completely.
+	exactPath := filepath.Join(tmpDir, "exact.notify")
+	prefix := "timestamp=1751500000\nevent=\"Exact\"\nimportance=\"alert\"\ndescription=\""
+	suffix := "\"\nlink=\"/Boundary\"\n"
+	padLen := MaxNotificationFileSize - len(prefix) - len(suffix)
+	exactContent := prefix + strings.Repeat("a", padLen) + suffix
+	if len(exactContent) != MaxNotificationFileSize {
+		t.Fatalf("exactContent len = %d, want %d", len(exactContent), MaxNotificationFileSize)
+	}
+	if err := os.WriteFile(exactPath, []byte(exactContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := ParseNotificationFile(exactPath, "unread")
+	if got == nil {
+		t.Fatal("ParseNotificationFile(exact boundary) returned nil, want parsed notification")
+	}
+	if got.Title != "Exact" || got.Importance != "alert" || got.Link != "/Boundary" || len(got.Description) != padLen {
+		t.Errorf("unexpected exact-boundary parsed notification: title=%q imp=%q link=%q descLen=%d",
+			got.Title, got.Importance, got.Link, len(got.Description))
 	}
 }

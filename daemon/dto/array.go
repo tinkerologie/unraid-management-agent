@@ -18,6 +18,13 @@ type ArrayStatus struct {
 	NumDisks            int       `json:"num_disks" example:"10"`
 	NumDataDisks        int       `json:"num_data_disks" example:"8"`
 	NumParityDisks      int       `json:"num_parity_disks" example:"2"`
+	NumDisabledDisks    int       `json:"num_disabled_disks" example:"0"`
+	NumInvalidDisks     int       `json:"num_invalid_disks" example:"0"`
+	NumMissingDisks     int       `json:"num_missing_disks" example:"0"`
+	NumNewDisks         int       `json:"num_new_disks" example:"0"`
+	NumMountedDisks     int       `json:"num_mounted_disks" example:"8"`
+	NumUnmountableDisks int       `json:"num_unmountable_disks" example:"0"`
+	FSState             string    `json:"fs_state,omitempty" example:"Started"`
 	Timestamp           time.Time `json:"timestamp"`
 
 	// CapacitySampledAt is the timestamp of the last successful capacity probe.

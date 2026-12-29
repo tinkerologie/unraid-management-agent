@@ -7,6 +7,22 @@
   "timestamp_sentinel": "2000-01-01T00:00:00Z",
   "cases": [
     {
+      "id": "array-degraded",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/array",
+      "status": 200,
+      "model": "dto.ArrayStatus",
+      "case": "Array status with var.ini degradation, mount, and filesystem state fields",
+      "semantics": [
+        "object",
+        "zero"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "array-degraded.json",
+      "sha256": "8f0bde4781604ba45e0c692d9657c5455ffdc67c0caf1bf3a1fcf7becd733c3b"
+    },
+    {
       "id": "capabilities",
       "transport": "rest",
       "method": "GET",
@@ -297,6 +313,64 @@
       "sha256": "41899c90b688b14d000bb26b37bf04f2fa0008980c7875e85828f257a5a2b999"
     },
     {
+      "id": "notifications-archive-all",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications/archive/all?importance=info",
+      "status": 200,
+      "model": "dto.NotificationBulkResponse",
+      "case": "Archive all matching unread notifications normalizing normal and info",
+      "semantics": [
+        "object",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-archive-all.json",
+      "sha256": "07d2f9b4732e6ce4e229c4f53474a68cc5db6d3396a5e8b448f836e90398c934",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "notifications-archive-batch",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications/archive/batch",
+      "status": 200,
+      "model": "dto.NotificationBatchResponse",
+      "case": "Batch archive notification IDs continue-on-error",
+      "semantics": [
+        "object",
+        "list",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-archive-batch.json",
+      "sha256": "e1a68a942345da4c96472852c789981fd3790f8aa797b89d7c6b979b5be6ee84",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "notifications-archive-purge",
+      "transport": "rest",
+      "method": "DELETE",
+      "path": "/api/v1/notifications/archive",
+      "status": 200,
+      "model": "dto.NotificationBulkResponse",
+      "case": "Purge all archived .notify files while preserving unread notifications",
+      "semantics": [
+        "object",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-archive-purge.json",
+      "sha256": "55e9cc005f8b5ff64db6ec419ba9c4f297ca53ac4a14d0b7840814ae73c6a018",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
       "id": "notifications-collected-empty",
       "transport": "rest",
       "method": "GET",
@@ -310,6 +384,38 @@
       "origin": "producer-reachable",
       "fixture": "notifications-collected-empty.json",
       "sha256": "6b8c2acf0528b6542a4b681694bcf8a59efffcc2f9c85f303cb7fbd5cb36ef9f"
+    },
+    {
+      "id": "notifications-create-created",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications",
+      "status": 201,
+      "model": "dto.NotificationCreateResponse",
+      "case": "Create notification with if_unique when no equivalent unread exists",
+      "semantics": [
+        "object",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-create-created.json",
+      "sha256": "ed770ee2cd3c3887fe76b3a5d1ad9f31c851cfc68f2ef9ea28d6c997e4c7de2a"
+    },
+    {
+      "id": "notifications-create-deduplicated",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications",
+      "status": 200,
+      "model": "dto.NotificationCreateResponse",
+      "case": "Suppress duplicate unread notification when if_unique is true",
+      "semantics": [
+        "object",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-create-deduplicated.json",
+      "sha256": "746620d1fe21e9cafa129e44621fe016b369e2ac7841483451d15f17f300deb9"
     },
     {
       "id": "notifications-event",
@@ -360,6 +466,45 @@
       "sha256": "ad1a3d69652587d62ed49f236426e754c7fdb6740a1e5932646eab36bc9055a1"
     },
     {
+      "id": "notifications-unarchive-all",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications/unarchive/all?importance=warning",
+      "status": 200,
+      "model": "dto.NotificationBulkResponse",
+      "case": "Unarchive matching archived notifications while skipping live unread creation copies",
+      "semantics": [
+        "object",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-unarchive-all.json",
+      "sha256": "9cb4f2c29f7cfc8736b3f3ae90f54c84efcbd8e756d92b72861ca203dcc88988",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "notifications-unarchive-batch",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/notifications/unarchive/batch",
+      "status": 200,
+      "model": "dto.NotificationBatchResponse",
+      "case": "Batch unarchive notification IDs with skipped creation copy and missing failure",
+      "semantics": [
+        "object",
+        "list",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-unarchive-batch.json",
+      "sha256": "0bc3218e5a4c6454629ecf60e1b639e0914af678d379b632c411a31c090fa7c6",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
       "id": "notifications-unread",
       "transport": "rest",
       "method": "GET",
@@ -373,6 +518,22 @@
       "origin": "producer-reachable",
       "fixture": "notifications-unread.json",
       "sha256": "8e4636e9502b0fd65cfa60964df30fe3d338d058594bcf5140fb32cab00e2a92"
+    },
+    {
+      "id": "notifications-warnings-and-alerts",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/notifications/warnings-and-alerts?limit=10",
+      "status": 200,
+      "model": "dto.WarningsAndAlertsResponse",
+      "case": "Deduplicated unread warnings and alerts newest-first",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "notifications-warnings-and-alerts.json",
+      "sha256": "2eb8f76302d0bb7895b1f32bf167edd70e45e281a76cc9a811aafc501b39fc4e"
     },
     {
       "id": "nut-event",
@@ -692,6 +853,38 @@
       "origin": "dto-constructed",
       "fixture": "source-health-event.json",
       "sha256": "c6c6e010a2b07b9275e64161130a5418e123f8d953db7a31d9a456e043dd4e0e"
+    },
+    {
+      "id": "system-boot-health",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/system",
+      "status": 200,
+      "model": "dto.SystemInfo",
+      "case": "System info with var.ini safe mode and invalid config boot health flags",
+      "semantics": [
+        "object",
+        "omitted"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "system-boot-health.json",
+      "sha256": "33f6046a4fc1d88475ff0970a01d46d5e34b9db83f2b628a3cf1043273a00a47"
+    },
+    {
+      "id": "system-boot-health-omitted",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/system",
+      "status": 200,
+      "model": "dto.SystemInfo",
+      "case": "System info omitting nullable boot/config health fields when var.ini keys are unavailable",
+      "semantics": [
+        "object",
+        "omitted"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "system-boot-health-omitted.json",
+      "sha256": "d2907ffee79b11618c7b102bb3f198197c47b1e37d2998d0d62fc8ec757e56b4"
     },
     {
       "id": "ups-empty",

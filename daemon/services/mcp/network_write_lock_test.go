@@ -38,6 +38,10 @@ func TestNetworkWriteLockBlocksWriteTools(t *testing.T) {
 		{"execute_user_script", map[string]any{"script_name": "test", "confirm": true}},
 		{"set_fan_speed", map[string]any{"fan_id": "hwmon0_fan1", "pwm_percent": 50, "confirm": true}},
 		{"agent_start_session", map[string]any{"goal": "check status"}},
+		{"create_notification", map[string]any{"title": "Test", "importance": "info"}},
+		{"archive_notifications", map[string]any{"all": true, "confirm": true}},
+		{"unarchive_notifications", map[string]any{"all": true, "confirm": true}},
+		{"delete_archived_notifications", map[string]any{"confirm": true}},
 	}
 	for _, tc := range writeCalls {
 		t.Run(tc.tool, func(t *testing.T) {

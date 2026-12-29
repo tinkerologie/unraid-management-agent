@@ -109,6 +109,11 @@ type Server struct {
 	dockerUpdatesRefreshWG      sync.WaitGroup
 	dockerUpdatesRefreshFn      func(ctx context.Context) (*dto.ContainerUpdatesResult, error)
 
+	// notificationsPublishMu serializes cache installation and Hub publication
+	// in RefreshNotificationsCache so concurrent refreshes never publish
+	// notification snapshots out of order.
+	notificationsPublishMu sync.Mutex
+
 	// Embedded cache store for lock-free atomic access to collector data
 	*CacheStore
 }
@@ -359,18 +364,25 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/logs/{filename}", s.handleLogFile).Methods("GET")
 
 	// Notification endpoints (monitoring)
+	// Static sub-paths MUST stay before parameterized /notifications/{id}.
 	api.HandleFunc("/notifications", s.handleNotifications).Methods("GET")
 	api.HandleFunc("/notifications/unread", s.handleNotificationsUnread).Methods("GET")
 	api.HandleFunc("/notifications/archive", s.handleNotificationsArchive).Methods("GET")
 	api.HandleFunc("/notifications/overview", s.handleNotificationsOverview).Methods("GET")
+	api.HandleFunc("/notifications/warnings-and-alerts", s.handleNotificationsWarningsAndAlerts).Methods("GET")
 	api.HandleFunc("/notifications/{id}", s.handleNotificationByID).Methods("GET")
 
 	// Notification endpoints (control)
+	// Static sub-paths MUST stay before parameterized /notifications/{id}.
 	api.HandleFunc("/notifications", s.handleCreateNotification).Methods("POST")
+	api.HandleFunc("/notifications/archive/all", s.handleArchiveAllNotifications).Methods("POST")
+	api.HandleFunc("/notifications/unarchive/all", s.handleUnarchiveAllNotifications).Methods("POST")
+	api.HandleFunc("/notifications/archive/batch", s.handleArchiveNotificationsBatch).Methods("POST")
+	api.HandleFunc("/notifications/unarchive/batch", s.handleUnarchiveNotificationsBatch).Methods("POST")
+	api.HandleFunc("/notifications/archive", s.handlePurgeArchivedNotifications).Methods("DELETE")
 	api.HandleFunc("/notifications/{id}/archive", s.handleArchiveNotification).Methods("POST")
 	api.HandleFunc("/notifications/{id}/unarchive", s.handleUnarchiveNotification).Methods("POST")
 	api.HandleFunc("/notifications/{id}", s.handleDeleteNotification).Methods("DELETE")
-	api.HandleFunc("/notifications/archive/all", s.handleArchiveAllNotifications).Methods("POST")
 
 	// Unassigned Devices endpoints (monitoring)
 	api.HandleFunc("/unassigned", s.handleUnassignedDevices).Methods("GET")
@@ -701,9 +713,10 @@ func (s *Server) subscribeToEvents(ctx context.Context, readyWg *sync.WaitGroup)
 			return
 		case msg := <-ch:
 			if handler, ok := dispatch[reflect.TypeOf(msg)]; ok {
-				handler(s.CacheStore, msg)
-				s.markInstalled(typeToTopic[reflect.TypeOf(msg)], time.Now())
-				logger.Debug("Cache: Updated %T", msg)
+				if handler(s.CacheStore, msg) {
+					s.markInstalled(typeToTopic[reflect.TypeOf(msg)], time.Now())
+					logger.Debug("Cache: Updated %T", msg)
+				}
 			} else {
 				logger.Warning("Cache: Received unknown event type: %T", msg)
 			}
@@ -716,6 +729,7 @@ func (s *Server) broadcastEvents(ctx context.Context, readyWg *sync.WaitGroup) {
 	typeToTopic := buildTypeToTopicMap()
 	readyWg.Done()
 
+	var lastNotificationsTS time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -723,6 +737,11 @@ func (s *Server) broadcastEvents(ctx context.Context, readyWg *sync.WaitGroup) {
 			s.ctx.Hub.Unsub(ch)
 			return
 		case msg := <-ch:
+			if list, ok := msg.(*dto.NotificationList); ok {
+				if !s.acceptNotificationBroadcast(list, &lastNotificationsTS) {
+					continue
+				}
+			}
 			topic := "update"
 			if t, ok := typeToTopic[reflect.TypeOf(msg)]; ok {
 				topic = t
@@ -730,6 +749,26 @@ func (s *Server) broadcastEvents(ctx context.Context, readyWg *sync.WaitGroup) {
 			s.wsHub.Broadcast(topic, msg)
 		}
 	}
+}
+
+// acceptNotificationBroadcast drops nil or out-of-order notification snapshots
+// before they are broadcast to WebSocket clients. A snapshot is rejected if its
+// timestamp is strictly older than either the currently cached snapshot or the
+// most recently broadcast notification snapshot.
+func (s *Server) acceptNotificationBroadcast(list *dto.NotificationList, lastTS *time.Time) bool {
+	if list == nil {
+		return false
+	}
+	if cur := s.GetNotificationsCache(); cur != nil && !cur.Timestamp.IsZero() && !list.Timestamp.IsZero() && list.Timestamp.Before(cur.Timestamp) {
+		return false
+	}
+	if !lastTS.IsZero() && !list.Timestamp.IsZero() && list.Timestamp.Before(*lastTS) {
+		return false
+	}
+	if !list.Timestamp.IsZero() {
+		*lastTS = list.Timestamp
+	}
+	return true
 }
 
 // ListLogFiles returns a list of available log files.

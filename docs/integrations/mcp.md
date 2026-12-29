@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (151 total)
+## Available Tools (156 total)
 
 ### System Monitoring Tools
 
@@ -314,14 +314,19 @@ native Unraid user template. Verify application readiness separately.
 
 ### Notifications & Logs Tools
 
-| Tool                         | Description                                 |
-| ---------------------------- | ------------------------------------------- |
-| `get_notifications`          | System notifications, alerts, and warnings  |
-| `get_notifications_overview` | Summary counts of notifications by type     |
-| `list_log_files`             | List available log files                    |
-| `get_log_content`            | Retrieve content from a specific log file   |
-| `get_syslog`                 | System log entries with optional line limit |
-| `get_docker_log`             | Docker daemon log entries                   |
+| Tool                            | Description                                                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `get_notifications`             | System notifications, alerts, and warnings                                                                                      |
+| `get_notifications_overview`    | Summary counts of notifications by type                                                                                         |
+| `get_warnings_and_alerts`       | Deduplicated unread warning and alert notifications ordered newest-first with optional `limit` (1–200, default 50)              |
+| `create_notification`           | Create a system notification (`title`, `importance`, optional `subject`/`description`/`link`, and `if_unique`)                  |
+| `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (optional `importance`; requires `confirm: true` when `all: true`) |
+| `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (skips live unread copies; `confirm: true` on all)             |
+| `delete_archived_notifications` | Permanently purge all archived `.notify` files while preserving the directory/non-`.notify` files (`confirm: true`)             |
+| `list_log_files`                | List available log files                                                                                                        |
+| `get_log_content`               | Retrieve content from a specific log file                                                                                       |
+| `get_syslog`                    | System log entries with optional line limit                                                                                     |
+| `get_docker_log`                | Docker daemon log entries                                                                                                       |
 
 ### Collector Management Tools
 
@@ -469,36 +474,40 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 
 ### Control Tools (Require Confirmation)
 
-| Tool                         | Description                                                                                            | Actions                                                    |
-| ---------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
-| `container_action`           | Docker container control                                                                               | start, stop, restart, pause, unpause                       |
-| `set_container_autostart`    | Enable/disable container autostart with optional `wait_seconds` (0–3600; omitted preserves existing)   | Non-destructive (`idempotentHint: true`)                   |
-| `set_docker_autostart_order` | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) in `unraid-autostart` | Non-destructive (`idempotentHint: true`)                   |
-| `update_container`           | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)                    | Requires `confirm: true` (unless `dry_run: true`)          |
-| `update_containers`          | Sequentially update a selected subset of 1–100 containers (`containers`, optional `force`)             | Requires `confirm: true`                                   |
-| `docker_compose_recreate`    | Recreate a Compose-managed container from its label-derived Compose definition                         | Requires `confirm: true`                                   |
-| `attach_container_network`   | Attach an existing container to an existing Docker network with optional `gw_priority`                 | Requires `confirm: true`                                   |
-| `update_all_containers`      | Update all containers with available updates                                                           | Requires `confirm: true`                                   |
-| `vm_action`                  | Virtual machine control                                                                                | start, stop, restart, pause, resume, hibernate, force-stop |
-| `create_vm_snapshot`         | Create a snapshot of a VM                                                                              | Requires `confirm: true`                                   |
-| `delete_vm_snapshot`         | Delete a VM snapshot                                                                                   | Requires `confirm: true`                                   |
-| `restore_vm_snapshot`        | Restore a VM snapshot                                                                                  | Requires `confirm: true`                                   |
-| `clone_vm`                   | Clone a VM to a new name                                                                               | Requires `confirm: true`                                   |
-| `array_action`               | Array control (**use with caution**)                                                                   | start, stop                                                |
-| `parity_check_action`        | Start parity check                                                                                     | correcting or non-correcting                               |
-| `parity_check_stop`          | Stop a running parity check                                                                            | -                                                          |
-| `parity_check_pause`         | Pause a running parity check                                                                           | -                                                          |
-| `parity_check_resume`        | Resume a paused parity check                                                                           | -                                                          |
-| `disk_spin_down`             | Spin down a specific disk                                                                              | -                                                          |
-| `disk_spin_up`               | Spin up a specific disk                                                                                | -                                                          |
-| `service_action`             | Start, stop, or restart a system service                                                               | start, stop, restart — requires `confirm: true`            |
-| `update_system_time`         | Persist timezone, NTP sync, up to 4 NTP servers, or manual date/time via `emhttpd`                     | Requires `confirm: true`                                   |
-| `update_ssh_settings`        | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision & preflight checks     | Destructive — requires `confirm: true`                     |
-| `execute_user_script`        | Execute a user script with optional ordered positional `args` (**requires confirmation**)              | -                                                          |
-| `collector_action`           | Enable or disable a data collector                                                                     | enable, disable                                            |
-| `update_collector_interval`  | Update a collector's polling interval                                                                  | -                                                          |
-| `system_reboot`              | Reboot the server (**requires confirmation**)                                                          | -                                                          |
-| `system_shutdown`            | Shutdown the server (**requires confirmation**)                                                        | -                                                          |
+| Tool                            | Description                                                                                            | Actions                                                    |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
+| `container_action`              | Docker container control                                                                               | start, stop, restart, pause, unpause                       |
+| `set_container_autostart`       | Enable/disable container autostart with optional `wait_seconds` (0–3600; omitted preserves existing)   | Non-destructive (`idempotentHint: true`)                   |
+| `set_docker_autostart_order`    | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) in `unraid-autostart` | Non-destructive (`idempotentHint: true`)                   |
+| `update_container`              | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)                    | Requires `confirm: true` (unless `dry_run: true`)          |
+| `update_containers`             | Sequentially update a selected subset of 1–100 containers (`containers`, optional `force`)             | Requires `confirm: true`                                   |
+| `docker_compose_recreate`       | Recreate a Compose-managed container from its label-derived Compose definition                         | Requires `confirm: true`                                   |
+| `attach_container_network`      | Attach an existing container to an existing Docker network with optional `gw_priority`                 | Requires `confirm: true`                                   |
+| `update_all_containers`         | Update all containers with available updates                                                           | Requires `confirm: true`                                   |
+| `vm_action`                     | Virtual machine control                                                                                | start, stop, restart, pause, resume, hibernate, force-stop |
+| `create_vm_snapshot`            | Create a snapshot of a VM                                                                              | Requires `confirm: true`                                   |
+| `delete_vm_snapshot`            | Delete a VM snapshot                                                                                   | Requires `confirm: true`                                   |
+| `restore_vm_snapshot`           | Restore a VM snapshot                                                                                  | Requires `confirm: true`                                   |
+| `clone_vm`                      | Clone a VM to a new name                                                                               | Requires `confirm: true`                                   |
+| `array_action`                  | Array control (**use with caution**)                                                                   | start, stop                                                |
+| `parity_check_action`           | Start parity check                                                                                     | correcting or non-correcting                               |
+| `parity_check_stop`             | Stop a running parity check                                                                            | -                                                          |
+| `parity_check_pause`            | Pause a running parity check                                                                           | -                                                          |
+| `parity_check_resume`           | Resume a paused parity check                                                                           | -                                                          |
+| `disk_spin_down`                | Spin down a specific disk                                                                              | -                                                          |
+| `disk_spin_up`                  | Spin up a specific disk                                                                                | -                                                          |
+| `service_action`                | Start, stop, or restart a system service                                                               | start, stop, restart — requires `confirm: true`            |
+| `update_system_time`            | Persist timezone, NTP sync, up to 4 NTP servers, or manual date/time via `emhttpd`                     | Requires `confirm: true`                                   |
+| `update_ssh_settings`           | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision & preflight checks     | Destructive — requires `confirm: true`                     |
+| `create_notification`           | Create a system notification with optional `if_unique` deduplication against live unread files         | Non-destructive                                            |
+| `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (with optional `importance`)              | Requires `confirm: true` when `all: true`                  |
+| `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (protects live unread copies)         | Requires `confirm: true` when `all: true`                  |
+| `delete_archived_notifications` | Permanently purge all archived `.notify` files (preserves directory and non-`.notify` files)           | Destructive — requires `confirm: true`                     |
+| `execute_user_script`           | Execute a user script with optional ordered positional `args` (**requires confirmation**)              | -                                                          |
+| `collector_action`              | Enable or disable a data collector                                                                     | enable, disable                                            |
+| `update_collector_interval`     | Update a collector's polling interval                                                                  | -                                                          |
+| `system_reboot`                 | Reboot the server (**requires confirmation**)                                                          | -                                                          |
+| `system_shutdown`               | Shutdown the server (**requires confirmation**)                                                        | -                                                          |
 
 > **⚠️ Warning:** Destructive actions (array stop, reboot, shutdown, user scripts) require `confirm: true`.
 
@@ -543,7 +552,7 @@ confirmation even when read-only mode is off.
 
 Tools include MCP safety annotations to help AI agents make safe decisions automatically:
 
-### Read-Only Tools (91 tools)
+### Read-Only Tools (92 tools)
 
 All monitoring and query tools are annotated with `readOnlyHint: true`, signaling to AI agents that these tools are safe to call without side effects:
 
@@ -559,7 +568,7 @@ get_container_logs, get_container_size, list_docker_networks,
 list_vms, get_vm_info, search_vms, get_vm_settings, list_vm_snapshots,
 check_plugin_updates, list_plugin_operations, get_plugin_operation,
 get_service_status, list_services, list_processes,
-get_notifications, get_notifications_overview, list_log_files, get_log_content,
+get_notifications, get_notifications_overview, get_warnings_and_alerts, list_log_files, get_log_content,
 get_syslog, get_docker_log, get_parity_history, list_user_scripts, get_user_script,
 list_collectors, get_collector_status, get_system_settings,
 get_system_time, list_timezones, get_ssh_settings,
@@ -567,45 +576,46 @@ get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (33 tools) — `destructiveHint: true`
+### Destructive Tools (34 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
-| Tool                       | Additional Hints       | Confirmation Required                               |
-| -------------------------- | ---------------------- | --------------------------------------------------- |
-| `container_action`         | `idempotentHint: true` | No                                                  |
-| `update_container`         | `idempotentHint: true` | Yes (`confirm: true`, optional for `dry_run: true`) |
-| `update_containers`        | —                      | Yes (`confirm: true`)                               |
-| `docker_compose_recreate`  | —                      | Yes (`confirm: true`)                               |
-| `attach_container_network` | —                      | Yes (`confirm: true`)                               |
-| `update_all_containers`    | —                      | Yes (`confirm: true`)                               |
-| `vm_action`                | `idempotentHint: true` | No                                                  |
-| `create_vm_snapshot`       | —                      | Yes (`confirm: true`)                               |
-| `delete_vm_snapshot`       | —                      | Yes (`confirm: true`)                               |
-| `restore_vm_snapshot`      | —                      | Yes (`confirm: true`)                               |
-| `clone_vm`                 | —                      | Yes (`confirm: true`)                               |
-| `array_action`             | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `service_action`           | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `execute_user_script`      | —                      | Yes (`confirm: true`)                               |
-| `system_reboot`            | —                      | Yes (`confirm: true`)                               |
-| `system_shutdown`          | —                      | Yes (`confirm: true`)                               |
-| `system_health_report`     | —                      | Yes (`confirm: true` + `actions` list)              |
-| `run_runbook`              | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `set_fan_speed`            | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `set_fan_mode`             | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `set_fan_profile`          | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `create_fan_profile`       | —                      | Yes (`confirm: true`)                               |
-| `restore_fan_defaults`     | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `remote_share_action`      | `idempotentHint: true` | Yes (`confirm: true`)                               |
-| `install_plugin`           | —                      | Yes (`confirm: true`, verified HTTP credential)     |
-| `update_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
-| `update_all_plugins`       | —                      | Yes (`confirm: true`, verified HTTP credential)     |
-| `remove_plugin`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
-| `update_ssh_settings`      | —                      | Yes (`confirm: true`)                               |
+| Tool                            | Additional Hints       | Confirmation Required                               |
+| ------------------------------- | ---------------------- | --------------------------------------------------- |
+| `container_action`              | `idempotentHint: true` | No                                                  |
+| `update_container`              | `idempotentHint: true` | Yes (`confirm: true`, optional for `dry_run: true`) |
+| `update_containers`             | —                      | Yes (`confirm: true`)                               |
+| `docker_compose_recreate`       | —                      | Yes (`confirm: true`)                               |
+| `attach_container_network`      | —                      | Yes (`confirm: true`)                               |
+| `update_all_containers`         | —                      | Yes (`confirm: true`)                               |
+| `vm_action`                     | `idempotentHint: true` | No                                                  |
+| `create_vm_snapshot`            | —                      | Yes (`confirm: true`)                               |
+| `delete_vm_snapshot`            | —                      | Yes (`confirm: true`)                               |
+| `restore_vm_snapshot`           | —                      | Yes (`confirm: true`)                               |
+| `clone_vm`                      | —                      | Yes (`confirm: true`)                               |
+| `array_action`                  | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `service_action`                | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `execute_user_script`           | —                      | Yes (`confirm: true`)                               |
+| `system_reboot`                 | —                      | Yes (`confirm: true`)                               |
+| `system_shutdown`               | —                      | Yes (`confirm: true`)                               |
+| `system_health_report`          | —                      | Yes (`confirm: true` + `actions` list)              |
+| `run_runbook`                   | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_speed`                 | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_mode`                  | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `set_fan_profile`               | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `create_fan_profile`            | —                      | Yes (`confirm: true`)                               |
+| `restore_fan_defaults`          | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `remote_share_action`           | `idempotentHint: true` | Yes (`confirm: true`)                               |
+| `install_plugin`                | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_plugin`                 | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_all_plugins`            | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `remove_plugin`                 | —                      | Yes (`confirm: true`, verified HTTP credential)     |
+| `update_ssh_settings`           | —                      | Yes (`confirm: true`)                               |
+| `delete_archived_notifications` | —                      | Yes (`confirm: true`)                               |
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (27 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (30 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
@@ -625,6 +635,9 @@ These tools make changes that are safe and easily reversible:
 | `cancel_plugin_operation`    | —                      |
 | `enable_alert_template`      | `idempotentHint: true` |
 | `update_system_time`         | —                      |
+| `create_notification`        | —                      |
+| `archive_notifications`      | —                      |
+| `unarchive_notifications`    | —                      |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,
 > it can automatically decide whether to ask for user confirmation before calling

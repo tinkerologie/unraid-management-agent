@@ -43,6 +43,7 @@ var readCollectors = map[string][]string{
 	"get_registration":           {"registration"},
 	"get_notifications":          {"notification"},
 	"get_notifications_overview": {"notification"},
+	"get_warnings_and_alerts":    {"notification"},
 	"get_zfs_pools":              {"zfs"},
 	"get_zfs_datasets":           {"zfs:zfs_datasets_update"},
 	"get_zfs_snapshots":          {"zfs:zfs_snapshots_update"},

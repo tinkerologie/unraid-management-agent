@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,10 +15,18 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
-const defaultNotificationsBase = "/boot/config/plugins/dynamix/notifications"
+const (
+	defaultNotificationsBase = "/boot/config/plugins/dynamix/notifications"
+
+	// MaxNotificationFileSize bounds single .notify files on both read and write
+	// so an oversized or hostile file cannot exhaust memory or be silently
+	// truncated when scanning notification directories.
+	MaxNotificationFileSize = 256 * 1024 // 256 KiB
+)
 
 // Package-level variables for notification directories (overridable in tests)
 var (
@@ -74,59 +83,114 @@ func NewNotificationCollector(ctx *domain.Context) *NotificationCollector {
 	return &NotificationCollector{ctx: ctx, dynamixCfgPath: constants.DynamixCfg}
 }
 
+// CollectNotificationList reads the unread and archive notification directories
+// from disk and builds a complete NotificationList snapshot with overview counts.
+// Exported so controllers and API handlers reuse the exact collector parsing and
+// overview calculation after notification mutations.
+func CollectNotificationList(unreadDir, archiveDir string) *dto.NotificationList {
+	// Capture the snapshot timestamp before scanning disk so an in-flight
+	// collector scan started before a mutation carries an earlier timestamp
+	// than the post-mutation snapshot installed by RefreshNotificationsCache.
+	collectedAt := time.Now()
+	unread := CollectNotificationsFromDir(unreadDir, "unread")
+	archived := CollectNotificationsFromDir(archiveDir, "archive")
+
+	overview := CalculateNotificationOverview(unread, archived)
+
+	all := make([]dto.Notification, 0, len(unread)+len(archived))
+	all = append(all, unread...)
+	all = append(all, archived...)
+
+	return &dto.NotificationList{
+		Overview:      overview,
+		Notifications: all,
+		Timestamp:     collectedAt,
+	}
+}
+
 // collect gathers all notifications and publishes to event bus
 func (c *NotificationCollector) collect() {
 	unreadDir, archiveDir := c.unreadDir, c.archiveDir
 	if unreadDir == "" {
 		unreadDir, archiveDir = notificationsDir, notificationsArchiveDir
 	}
-	unread := c.collectNotifications(unreadDir, "unread")
-	archived := c.collectNotifications(archiveDir, "archive")
-
-	overview := c.calculateOverview(unread, archived)
-
-	notificationList := &dto.NotificationList{
-		Overview:      overview,
-		Notifications: append(unread, archived...),
-		Timestamp:     time.Now(),
-	}
+	notificationList := CollectNotificationList(unreadDir, archiveDir)
 
 	domain.Publish(c.ctx.Hub, constants.TopicNotificationsUpdate, notificationList)
 }
 
-// collectNotifications reads all notification files from a directory
-func (c *NotificationCollector) collectNotifications(dir string, notifType string) []dto.Notification {
+// CollectNotificationsFromDir reads all .notify files from dir and returns them
+// sorted newest-first.
+func CollectNotificationsFromDir(dir string, notifType string) []dto.Notification {
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		logger.Debug("Failed to read notifications directory %s: %v", dir, err)
 		return []dto.Notification{}
 	}
 
-	var notifications []dto.Notification
+	notifications := []dto.Notification{}
 	for _, file := range files {
-		if !strings.HasSuffix(file.Name(), ".notify") {
+		if file.IsDir() || !file.Type().IsRegular() || !strings.HasSuffix(file.Name(), ".notify") {
 			continue
 		}
 
-		notification := c.parseNotificationFile(filepath.Join(dir, file.Name()), notifType)
+		notification := ParseNotificationFile(filepath.Join(dir, file.Name()), notifType)
 		if notification != nil {
 			notifications = append(notifications, *notification)
 		}
 	}
 
 	// Sort by timestamp descending (newest first)
-	slices.SortFunc(notifications, func(a, b dto.Notification) int {
+	slices.SortStableFunc(notifications, func(a, b dto.Notification) int {
 		return b.Timestamp.Compare(a.Timestamp)
 	})
 
 	return notifications
 }
 
-// parseNotificationFile parses a notification file and returns a Notification
-func (c *NotificationCollector) parseNotificationFile(path string, notifType string) *dto.Notification {
-	content, err := os.ReadFile(path) // #nosec G304 - Path is from controlled directory scan
+// ParseNotificationFile parses a single .notify file and returns a Notification.
+// Symlinks, directories, other non-regular files, and files exceeding
+// MaxNotificationFileSize bytes are skipped and return nil rather than
+// returning a truncated partial notification.
+func ParseNotificationFile(path string, notifType string) *dto.Notification {
+	info, err := os.Lstat(path)
 	if err != nil {
-		logger.Debug("Failed to read notification file %s: %v", path, err)
+		logger.Debug("Failed to stat notification file %q: %v", path, err)
+		return nil
+	}
+	if !info.Mode().IsRegular() {
+		logger.Debug("Skipping non-regular notification file %q (mode=%s)", path, info.Mode())
+		return nil
+	}
+	if info.Size() > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (%d bytes > %d)", path, info.Size(), MaxNotificationFileSize)
+		return nil
+	}
+
+	f, err := os.Open(path) // #nosec G304 - Path is from controlled directory scan and Lstat-verified regular file
+	if err != nil {
+		logger.Debug("Failed to open notification file %q: %v", path, err)
+		return nil
+	}
+	defer f.Close() //nolint:errcheck
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		logger.Debug("Skipping non-regular opened notification file %q: %v", path, err)
+		return nil
+	}
+	if fi.Size() > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (%d bytes > %d)", path, fi.Size(), MaxNotificationFileSize)
+		return nil
+	}
+
+	content, err := io.ReadAll(io.LimitReader(f, MaxNotificationFileSize+1))
+	if err != nil {
+		logger.Debug("Failed to read notification file %q: %v", path, err)
+		return nil
+	}
+	if len(content) > MaxNotificationFileSize {
+		logger.Debug("Skipping oversized notification file %q (read > %d bytes)", path, MaxNotificationFileSize)
 		return nil
 	}
 
@@ -177,10 +241,8 @@ func (c *NotificationCollector) parseNotificationFile(path string, notifType str
 
 	// If timestamp wasn't parsed, use file modification time
 	if notification.Timestamp.IsZero() {
-		if info, err := os.Stat(path); err == nil {
-			notification.Timestamp = info.ModTime().UTC()
-			notification.FormattedTimestamp = notification.Timestamp.Format(time.RFC3339)
-		}
+		notification.Timestamp = fi.ModTime().UTC()
+		notification.FormattedTimestamp = notification.Timestamp.Format(time.RFC3339)
 	}
 
 	return notification
@@ -217,24 +279,24 @@ func stripSlashes(s string) string {
 	return b.String()
 }
 
-// calculateOverview calculates notification counts by type and importance
-func (c *NotificationCollector) calculateOverview(unread, archived []dto.Notification) dto.NotificationOverview {
+// CalculateNotificationOverview calculates notification counts by type and importance.
+func CalculateNotificationOverview(unread, archived []dto.Notification) dto.NotificationOverview {
 	return dto.NotificationOverview{
-		Unread:  c.countByImportance(unread),
-		Archive: c.countByImportance(archived),
+		Unread:  countNotificationsByImportance(unread),
+		Archive: countNotificationsByImportance(archived),
 	}
 }
 
-// countByImportance counts notifications by importance level
-func (c *NotificationCollector) countByImportance(notifications []dto.Notification) dto.NotificationCounts {
+// countNotificationsByImportance counts notifications by importance level.
+func countNotificationsByImportance(notifications []dto.Notification) dto.NotificationCounts {
 	counts := dto.NotificationCounts{}
 	for _, n := range notifications {
-		switch n.Importance {
+		switch lib.NormalizeNotificationImportance(n.Importance) {
 		case "alert":
 			counts.Alert++
 		case "warning":
 			counts.Warning++
-		case "info", "normal": // "normal" is Dynamix's importance level for informational notifications
+		case "info":
 			counts.Info++
 		}
 	}

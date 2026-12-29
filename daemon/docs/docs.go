@@ -4078,7 +4078,7 @@ const docTemplate = `{
         },
         "/notifications": {
             "get": {
-                "description": "Read all notifications with overview counts, optionally filtered by importance",
+                "description": "Read all notifications with overview counts, optionally filtered by importance (\"normal\" and \"info\" are normalized equivalently)",
                 "produces": [
                     "application/json"
                 ],
@@ -4089,7 +4089,7 @@ const docTemplate = `{
                 "parameters": [
                     {
                         "type": "string",
-                        "description": "Filter by importance level (alert, warning, normal)",
+                        "description": "Filter by importance level (alert, warning, info, normal)",
                         "name": "importance",
                         "in": "query"
                     }
@@ -4104,7 +4104,7 @@ const docTemplate = `{
                 }
             },
             "post": {
-                "description": "Create a new system notification",
+                "description": "Create a new system notification, optionally deduplicating against live unread notifications when if_unique is true",
                 "consumes": [
                     "application/json"
                 ],
@@ -4122,53 +4122,48 @@ const docTemplate = `{
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "type": "object",
-                            "properties": {
-                                "description": {
-                                    "type": "string"
-                                },
-                                "importance": {
-                                    "type": "string"
-                                },
-                                "link": {
-                                    "type": "string"
-                                },
-                                "subject": {
-                                    "type": "string"
-                                },
-                                "title": {
-                                    "type": "string"
-                                }
-                            }
+                            "$ref": "#/definitions/dto.NotificationCreateRequest"
                         }
                     }
                 ],
                 "responses": {
+                    "200": {
+                        "description": "Duplicate unread notification suppressed (if_unique=true)",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationCreateResponse"
+                        }
+                    },
                     "201": {
                         "description": "Notification created",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
+                            "$ref": "#/definitions/dto.NotificationCreateResponse"
                         }
                     },
                     "400": {
                         "description": "Invalid request",
                         "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
+                        "schema": {
                             "type": "object",
                             "additionalProperties": {
                                 "type": "string"
                             }
                         }
                     },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Failed to create notification",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4193,21 +4188,25 @@ const docTemplate = `{
                         }
                     }
                 }
-            }
-        },
-        "/notifications/archive/all": {
-            "post": {
-                "description": "Archive all unread notifications",
+            },
+            "delete": {
+                "description": "Delete all archived .notify files while preserving the archive directory, subdirectories, and non-.notify files",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "Notifications"
                 ],
-                "summary": "Archive all notifications",
+                "summary": "Purge archived notifications",
                 "responses": {
                     "200": {
-                        "description": "All notifications archived",
+                        "description": "Archived notifications purged",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBulkResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -4216,12 +4215,130 @@ const docTemplate = `{
                         }
                     },
                     "500": {
-                        "description": "Failed to archive",
+                        "description": "Failed to purge archived notifications",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/archive/all": {
+            "post": {
+                "description": "Archive all unread notifications, optionally filtered by importance (\"normal\" and \"info\" are normalized equivalently)",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Archive all notifications",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Filter by importance level (alert, warning, info, normal)",
+                        "name": "importance",
+                        "in": "query"
+                    },
+                    {
+                        "description": "Optional importance filter",
+                        "name": "filter",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBulkFilterRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "All matching notifications archived",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBulkResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid or conflicting importance filter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
                                 "type": "string"
                             }
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to archive notifications",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/archive/batch": {
+            "post": {
+                "description": "Validate all notification IDs upfront (1-200 items), deduplicate preserving order, and archive each unread notification continue-on-error",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Archive a batch of notifications",
+                "parameters": [
+                    {
+                        "description": "Notification IDs to archive",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBatchRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Batch archive results",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBatchResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request or invalid notification ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to archive notification batch",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4247,6 +4364,127 @@ const docTemplate = `{
                 }
             }
         },
+        "/notifications/unarchive/all": {
+            "post": {
+                "description": "Unarchive all archived notifications, optionally filtered by importance, skipping creation-time archive copies whose ID still exists in unread",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Unarchive all notifications",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Filter by importance level (alert, warning, info, normal)",
+                        "name": "importance",
+                        "in": "query"
+                    },
+                    {
+                        "description": "Optional importance filter",
+                        "name": "filter",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBulkFilterRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "All matching archived notifications processed",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBulkResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid or conflicting importance filter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to unarchive notifications",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/unarchive/batch": {
+            "post": {
+                "description": "Validate all notification IDs upfront (1-200 items), deduplicate preserving order, and unarchive each archived notification continue-on-error without overwriting existing unread files",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Unarchive a batch of notifications",
+                "parameters": [
+                    {
+                        "description": "Notification IDs to unarchive",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBatchRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Batch unarchive results",
+                        "schema": {
+                            "$ref": "#/definitions/dto.NotificationBatchResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request or invalid notification ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to unarchive notification batch",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/notifications/unread": {
             "get": {
                 "description": "Read only unread notifications",
@@ -4263,6 +4501,40 @@ const docTemplate = `{
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/notifications/warnings-and-alerts": {
+            "get": {
+                "description": "Read deduplicated unread warning and alert notifications ordered newest-first",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Notifications"
+                ],
+                "summary": "Get deduplicated unread warnings and alerts",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Maximum notifications to return (1-200, default 50)",
+                        "name": "limit",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Deduplicated unread warnings and alerts",
+                        "schema": {
+                            "$ref": "#/definitions/dto.WarningsAndAlertsResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid limit parameter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4297,10 +4569,7 @@ const docTemplate = `{
                     "404": {
                         "description": "Notification not found",
                         "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4339,13 +4608,25 @@ const docTemplate = `{
                             }
                         }
                     },
-                    "500": {
-                        "description": "Failed to delete",
+                    "400": {
+                        "description": "Invalid notification ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
                                 "type": "string"
                             }
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to delete",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4380,13 +4661,25 @@ const docTemplate = `{
                             }
                         }
                     },
-                    "500": {
-                        "description": "Failed to archive",
+                    "400": {
+                        "description": "Invalid notification ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
                                 "type": "string"
                             }
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to archive",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -4421,13 +4714,25 @@ const docTemplate = `{
                             }
                         }
                     },
-                    "500": {
-                        "description": "Failed to unarchive",
+                    "400": {
+                        "description": "Invalid notification ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network write lock active",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
                                 "type": "string"
                             }
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to unarchive",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -8012,17 +8317,45 @@ const docTemplate = `{
                     "type": "integer",
                     "example": 54975581388800
                 },
+                "fs_state": {
+                    "type": "string",
+                    "example": "Started"
+                },
                 "num_data_disks": {
                     "type": "integer",
                     "example": 8
+                },
+                "num_disabled_disks": {
+                    "type": "integer",
+                    "example": 0
                 },
                 "num_disks": {
                     "type": "integer",
                     "example": 10
                 },
+                "num_invalid_disks": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "num_missing_disks": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "num_mounted_disks": {
+                    "type": "integer",
+                    "example": 8
+                },
+                "num_new_disks": {
+                    "type": "integer",
+                    "example": 0
+                },
                 "num_parity_disks": {
                     "type": "integer",
                     "example": 2
+                },
+                "num_unmountable_disks": {
+                    "type": "integer",
+                    "example": 0
                 },
                 "parity_check_progress": {
                     "type": "number",
@@ -12745,6 +13078,96 @@ const docTemplate = `{
                 }
             }
         },
+        "dto.NotificationBatchItemResult": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "example": "Array_Started_1751500000.notify"
+                },
+                "message": {
+                    "type": "string",
+                    "example": "notification not found"
+                },
+                "status": {
+                    "description": "\"succeeded\", \"failed\", \"skipped\"",
+                    "type": "string",
+                    "example": "succeeded"
+                }
+            }
+        },
+        "dto.NotificationBatchRequest": {
+            "type": "object",
+            "properties": {
+                "ids": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                }
+            }
+        },
+        "dto.NotificationBatchResponse": {
+            "type": "object",
+            "properties": {
+                "failed": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "overview": {
+                    "$ref": "#/definitions/dto.NotificationOverview"
+                },
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.NotificationBatchItemResult"
+                    }
+                },
+                "skipped": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "succeeded": {
+                    "type": "integer",
+                    "example": 2
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.NotificationBulkFilterRequest": {
+            "type": "object",
+            "properties": {
+                "importance": {
+                    "type": "string",
+                    "example": "info"
+                }
+            }
+        },
+        "dto.NotificationBulkResponse": {
+            "type": "object",
+            "properties": {
+                "affected_count": {
+                    "type": "integer",
+                    "example": 5
+                },
+                "message": {
+                    "type": "string",
+                    "example": "All notifications archived successfully"
+                },
+                "overview": {
+                    "$ref": "#/definitions/dto.NotificationOverview"
+                },
+                "skipped_count": {
+                    "type": "integer",
+                    "example": 0
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
         "dto.NotificationCounts": {
             "type": "object",
             "properties": {
@@ -12763,6 +13186,61 @@ const docTemplate = `{
                 "warning": {
                     "type": "integer",
                     "example": 2
+                }
+            }
+        },
+        "dto.NotificationCreateRequest": {
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "example": "The array has been successfully started"
+                },
+                "if_unique": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "importance": {
+                    "description": "\"alert\", \"warning\", \"info\", \"normal\"",
+                    "type": "string",
+                    "example": "info"
+                },
+                "link": {
+                    "type": "string",
+                    "example": "/Dashboard"
+                },
+                "subject": {
+                    "type": "string",
+                    "example": "Array Status"
+                },
+                "title": {
+                    "type": "string",
+                    "example": "Array Started"
+                }
+            }
+        },
+        "dto.NotificationCreateResponse": {
+            "type": "object",
+            "properties": {
+                "created": {
+                    "type": "boolean",
+                    "example": true
+                },
+                "deduplicated": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "existing_id": {
+                    "type": "string",
+                    "example": "Array_Started_1751500000.notify"
+                },
+                "id": {
+                    "type": "string",
+                    "example": "Array_Started_1751500000.notify"
+                },
+                "message": {
+                    "type": "string",
+                    "example": "Notification created successfully"
                 }
             }
         },
@@ -14693,6 +15171,14 @@ const docTemplate = `{
                     "type": "string",
                     "example": "1.4"
                 },
+                "config_error": {
+                    "type": "string",
+                    "example": ""
+                },
+                "config_valid": {
+                    "type": "boolean",
+                    "example": true
+                },
                 "cpu_cores": {
                     "type": "integer",
                     "example": 8
@@ -14817,6 +15303,11 @@ const docTemplate = `{
                     "type": "number",
                     "example": 21504
                 },
+                "safe_mode": {
+                    "description": "Boot \u0026 Configuration Health (from var.ini; omitted when unavailable)",
+                    "type": "boolean",
+                    "example": false
+                },
                 "server_model": {
                     "description": "System Information",
                     "type": "string",
@@ -14829,6 +15320,10 @@ const docTemplate = `{
                             "$ref": "#/definitions/dto.SourceStatus"
                         }
                     ]
+                },
+                "start_mode": {
+                    "type": "string",
+                    "example": "Normal"
                 },
                 "swap_free_bytes": {
                     "type": "integer",
@@ -15931,6 +16426,28 @@ const docTemplate = `{
                 "mode": {
                     "type": "string",
                     "example": "rw"
+                }
+            }
+        },
+        "dto.WarningsAndAlertsResponse": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "example": 3
+                },
+                "notifications": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.Notification"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "total_unique": {
+                    "type": "integer",
+                    "example": 3
                 }
             }
         },

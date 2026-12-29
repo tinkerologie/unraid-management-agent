@@ -56,6 +56,12 @@ type SystemInfo struct {
 	ParityCheckSpeed string `json:"parity_check_speed,omitempty" example:"100 MB/s"`
 	KernelVersion    string `json:"kernel_version,omitempty" example:"6.1.64-Unraid"`
 
+	// Boot & Configuration Health (from var.ini; omitted when unavailable)
+	SafeMode    *bool  `json:"safe_mode,omitempty" example:"false"`
+	StartMode   string `json:"start_mode,omitempty" example:"Normal"`
+	ConfigValid *bool  `json:"config_valid,omitempty" example:"true"`
+	ConfigError string `json:"config_error,omitempty" example:""`
+
 	// CPU Power State (scaling governor)
 	CPUPowerState *CPUPowerState `json:"cpu_power_state,omitempty"`
 

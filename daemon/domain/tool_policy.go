@@ -262,6 +262,8 @@ func CategorizeMCPTool(name string) string {
 		return "cpu"
 	case strings.HasPrefix(name, "tuning_") || strings.Contains(name, "sysctl") || strings.Contains(name, "inotify") || strings.Contains(name, "dirty_"):
 		return "tuning"
+	case strings.Contains(name, "notification") || strings.Contains(name, "notify") || name == "get_warnings_and_alerts":
+		return "notification"
 	case strings.HasPrefix(name, "alert_") || strings.Contains(name, "alert"):
 		return "alerting"
 	case strings.HasPrefix(name, "watchdog_") || strings.Contains(name, "probe") || strings.Contains(name, "health_check"):
@@ -276,8 +278,6 @@ func CategorizeMCPTool(name string) string {
 		return "ups"
 	case strings.HasPrefix(name, "gpu_"):
 		return "gpu"
-	case strings.HasPrefix(name, "notification_") || strings.Contains(name, "notify"):
-		return "notification"
 	case strings.HasPrefix(name, "remote_share_") || strings.Contains(name, "unassigned"):
 		return "unassigned"
 	case strings.HasPrefix(name, "share_") || strings.Contains(name, "share"):

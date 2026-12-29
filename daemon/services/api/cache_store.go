@@ -66,6 +66,10 @@ type CacheStore struct {
 	installMu sync.Mutex
 	installs  map[string]*cacheInstall
 
+	// notificationsMu serializes notification cache writes so an in-flight
+	// collector scan started before a mutation cannot overwrite a newer snapshot.
+	notificationsMu sync.Mutex
+
 	// networkServicesMu guards networkServicesGen and coordinates concurrent
 	// lazy reads with explicit refreshes/invalidations so a stale read cannot
 	// overwrite a newer snapshot.
@@ -114,6 +118,26 @@ func (c *CacheStore) GetRegistrationCache() *dto.Registration {
 // GetNotificationsCache returns cached notifications.
 func (c *CacheStore) GetNotificationsCache() *dto.NotificationList {
 	return c.notificationsCache.Load()
+}
+
+// StoreNotificationsCache installs list into notificationsCache unless a newer
+// snapshot (by Timestamp) or the exact same snapshot pointer is already cached.
+// Returns true only when notificationsCache was updated.
+func (c *CacheStore) StoreNotificationsCache(list *dto.NotificationList) bool {
+	if list == nil {
+		return false
+	}
+	c.notificationsMu.Lock()
+	defer c.notificationsMu.Unlock()
+	cur := c.notificationsCache.Load()
+	if cur == list {
+		return false
+	}
+	if cur != nil && !cur.Timestamp.IsZero() && !list.Timestamp.IsZero() && list.Timestamp.Before(cur.Timestamp) {
+		return false
+	}
+	c.notificationsCache.Store(list)
+	return true
 }
 
 // GetZFSARCStatsCache returns cached ZFS ARC statistics.

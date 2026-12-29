@@ -3,8 +3,11 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -56,7 +59,7 @@ func restMethodContract(id, method, path, body, model, description string, statu
 }
 
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts())
 }
 
 func systemSettingsContracts() []contractCapture {
@@ -325,11 +328,54 @@ func powerContracts() []contractCapture {
 	}
 }
 
+func writeContractNotifyFile(t *testing.T, dir, filename string, ts int64, event, subject, description, importance, link string) {
+	t.Helper()
+	content := fmt.Sprintf(
+		"timestamp=%d\nevent=%q\nsubject=%q\ndescription=%q\nimportance=%q\nlink=%q\n",
+		ts, event, subject, description, importance, link,
+	)
+	if err := os.WriteFile(filepath.Join(dir, filename), []byte(content), 0o644); err != nil {
+		t.Fatalf("write contract notify file %s: %v", filename, err)
+	}
+}
+
+func setupContractNotifyDirs(t *testing.T) (string, string) {
+	t.Helper()
+	root := t.TempDir()
+	unreadDir := filepath.Join(root, "unread")
+	archiveDir := filepath.Join(root, "archive")
+	if err := os.MkdirAll(unreadDir, 0o755); err != nil {
+		t.Fatalf("mkdir unread: %v", err)
+	}
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir archive: %v", err)
+	}
+	t.Cleanup(controllers.SetNotificationDirsForTest(unreadDir, archiveDir))
+	t.Cleanup(controllers.SetNotificationClockForTest(func() time.Time { return contractTime }))
+	return unreadDir, archiveDir
+}
+
 func notificationContracts() []contractCapture {
 	list := &dto.NotificationList{Timestamp: contractTime,
 		Overview:      dto.NotificationOverview{Unread: dto.NotificationCounts{Info: 1, Total: 1}},
 		Notifications: []dto.Notification{{ID: "sample-notification", Subject: "Example", Importance: "info", Type: "unread", Timestamp: contractTime}}}
 	setList := func(s *Server) { s.notificationsCache.Store(list) }
+
+	triageList := &dto.NotificationList{
+		Timestamp: contractTime,
+		Overview: dto.NotificationOverview{
+			Unread:  dto.NotificationCounts{Info: 1, Warning: 1, Alert: 2, Total: 4},
+			Archive: dto.NotificationCounts{Alert: 1, Total: 1},
+		},
+		Notifications: []dto.Notification{
+			{ID: "alert_old.notify", Title: "Disk Temp", Subject: "Disk 1", Description: "High temperature", Importance: "alert", Link: "/Main", Type: "unread", Timestamp: contractTime.Add(-2 * time.Minute)},
+			{ID: "alert_new.notify", Title: "Disk Temp", Subject: "Disk 1", Description: "High temperature", Importance: "alert", Link: "/Main", Type: "unread", Timestamp: contractTime},
+			{ID: "warn_parity.notify", Title: "Parity", Subject: "Parity Check", Description: "Slow speed", Importance: "warning", Type: "unread", Timestamp: contractTime.Add(-1 * time.Minute)},
+			{ID: "info_ok.notify", Title: "Array", Subject: "Started", Description: "Healthy", Importance: "normal", Type: "unread", Timestamp: contractTime},
+			{ID: "archived_alert.notify", Title: "Old Alert", Subject: "Disk 2", Description: "Resolved", Importance: "alert", Type: "archive", Timestamp: contractTime},
+		},
+	}
+
 	return []contractCapture{
 		restContract("notifications", "/notifications", "dto.NotificationList", "List and overview with omitted title and link", 200, setList, "object", "omitted", "zero"),
 		normalizeTimestamp(restContract("notifications-fallback", "/notifications", "dto.NotificationList", "Fallback empty list", 200, nil, "list")),
@@ -337,8 +383,117 @@ func notificationContracts() []contractCapture {
 			func(s *Server) { s.notificationsCache.Store(&dto.NotificationList{Timestamp: contractTime}) }, "null"),
 		restContract("notifications-unread", "/notifications/unread", "notification wrapper", "Unread list and count wrapper", 200, setList, "object"),
 		restContract("notifications-overview", "/notifications/overview", "dto.NotificationOverview", "Overview and zero archive counts", 200, setList, "object", "zero"),
+		restContract("notifications-warnings-and-alerts", "/notifications/warnings-and-alerts?limit=10", "dto.WarningsAndAlertsResponse",
+			"Deduplicated unread warnings and alerts newest-first", 200,
+			func(s *Server) { s.notificationsCache.Store(triageList) }, "object", "list"),
+		restMethodContract("notifications-create-created", http.MethodPost, "/notifications",
+			`{"title":"Disk Alert","subject":"Disk 1","description":"High temperature","importance":"alert","link":"/Main","if_unique":true}`,
+			"dto.NotificationCreateResponse", "Create notification with if_unique when no equivalent unread exists", 201,
+			func(t *testing.T, _ *Server) { setupContractNotifyDirs(t) }, "object", "omitted"),
+		restMethodContract("notifications-create-deduplicated", http.MethodPost, "/notifications",
+			`{"title":"Disk Alert","subject":"Disk 1","description":"High temperature","importance":"alert","link":"/Main","if_unique":true}`,
+			"dto.NotificationCreateResponse", "Suppress duplicate unread notification when if_unique is true", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, _ := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "Disk_Alert_1767225600.notify", contractTime.Unix(), "Disk Alert", "Disk 1", "High temperature", "alert", "/Main")
+			}, "object", "omitted"),
+		normalizeTimestamp(restMethodContract("notifications-archive-all", http.MethodPost, "/notifications/archive/all?importance=info", "",
+			"dto.NotificationBulkResponse", "Archive all matching unread notifications normalizing normal and info", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, _ := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "info_one.notify", contractTime.Unix(), "Info", "OK", "Desc", "info", "")
+				writeContractNotifyFile(t, unreadDir, "normal_two.notify", contractTime.Unix(), "Normal", "OK", "Desc", "normal", "")
+				writeContractNotifyFile(t, unreadDir, "alert_keep.notify", contractTime.Unix(), "Alert", "Stay", "Desc", "alert", "")
+			}, "object", "zero")),
+		normalizeTimestamp(restMethodContract("notifications-unarchive-all", http.MethodPost, "/notifications/unarchive/all?importance=warning", "",
+			"dto.NotificationBulkResponse", "Unarchive matching archived notifications while skipping live unread creation copies", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, archiveDir := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "live_copy.notify", contractTime.Unix(), "Warn", "Live", "Desc", "warning", "/Main")
+				writeContractNotifyFile(t, archiveDir, "live_copy.notify", contractTime.Unix(), "Warn", "Copy", "Desc", "warning", "")
+				writeContractNotifyFile(t, archiveDir, "arch_warn.notify", contractTime.Unix(), "Warn 2", "Archived", "Desc", "warning", "")
+			}, "object", "zero")),
+		normalizeTimestamp(restMethodContract("notifications-archive-batch", http.MethodPost, "/notifications/archive/batch",
+			`{"ids":["sample_unread.notify","missing.notify"]}`,
+			"dto.NotificationBatchResponse", "Batch archive notification IDs continue-on-error", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, _ := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "sample_unread.notify", contractTime.Unix(), "Sample", "Sub", "Desc", "warning", "")
+			}, "object", "list", "zero")),
+		normalizeTimestamp(restMethodContract("notifications-unarchive-batch", http.MethodPost, "/notifications/unarchive/batch",
+			`{"ids":["sample_archived.notify","live_copy.notify","missing.notify"]}`,
+			"dto.NotificationBatchResponse", "Batch unarchive notification IDs with skipped creation copy and missing failure", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, archiveDir := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "live_copy.notify", contractTime.Unix(), "Live", "Sub", "Desc", "alert", "/Dashboard")
+				writeContractNotifyFile(t, archiveDir, "live_copy.notify", contractTime.Unix(), "Live", "Sub", "Desc", "alert", "")
+				writeContractNotifyFile(t, archiveDir, "sample_archived.notify", contractTime.Unix(), "Archived", "Sub", "Desc", "info", "")
+			}, "object", "list", "zero")),
+		normalizeTimestamp(restMethodContract("notifications-archive-purge", http.MethodDelete, "/notifications/archive", "",
+			"dto.NotificationBulkResponse", "Purge all archived .notify files while preserving unread notifications", 200,
+			func(t *testing.T, _ *Server) {
+				unreadDir, archiveDir := setupContractNotifyDirs(t)
+				writeContractNotifyFile(t, unreadDir, "stay_unread.notify", contractTime.Unix(), "Stay", "Sub", "Desc", "alert", "")
+				writeContractNotifyFile(t, archiveDir, "old_one.notify", contractTime.Unix(), "Old 1", "Sub", "Desc", "info", "")
+				writeContractNotifyFile(t, archiveDir, "old_two.notify", contractTime.Unix(), "Old 2", "Sub", "Desc", "warning", "")
+			}, "object", "zero")),
 		normalizeTimestamp(restContract("notification-missing", "/notifications/missing", "dto.Response", "Unknown notification", 404, setList, "object")),
 		eventContract("notifications-event", "notifications_update", "*dto.NotificationList", "List envelope contains overview", constants.TopicNotificationsUpdate, list, "object"),
+	}
+}
+
+func operationalHealthContracts() []contractCapture {
+	degradedArray := &dto.ArrayStatus{
+		State:               "STARTED",
+		UsedPercent:         52.5,
+		FreeBytes:           47500000000000,
+		TotalBytes:          100000000000000,
+		ParityValid:         false,
+		ParityCheckStatus:   "idle",
+		ParityCheckProgress: 0,
+		NumDisks:            10,
+		NumDataDisks:        8,
+		NumParityDisks:      2,
+		NumDisabledDisks:    1,
+		NumInvalidDisks:     1,
+		NumMissingDisks:     1,
+		NumNewDisks:         0,
+		NumMountedDisks:     7,
+		NumUnmountableDisks: 1,
+		FSState:             "Started",
+		Timestamp:           contractTime,
+	}
+	sysBootHealth := &dto.SystemInfo{
+		Hostname:     "tower",
+		Version:      "7.3.1",
+		AgentVersion: "2026.12.01",
+		Uptime:       86400,
+		SafeMode:     new(true),
+		StartMode:    "Normal",
+		ConfigValid:  new(false),
+		ConfigError:  "invalid_key",
+		Fans:         []dto.FanInfo{},
+		Timestamp:    contractTime,
+	}
+	sysBootHealthOmitted := &dto.SystemInfo{
+		Hostname:     "tower",
+		Version:      "7.3.1",
+		AgentVersion: "2026.12.01",
+		Uptime:       86400,
+		Fans:         []dto.FanInfo{},
+		Timestamp:    contractTime,
+	}
+
+	return []contractCapture{
+		syntheticContract(restContract("array-degraded", "/array", "dto.ArrayStatus",
+			"Array status with var.ini degradation, mount, and filesystem state fields", 200,
+			func(s *Server) { s.arrayCache.Store(degradedArray) }, "object", "zero")),
+		syntheticContract(restContract("system-boot-health", "/system", "dto.SystemInfo",
+			"System info with var.ini safe mode and invalid config boot health flags", 200,
+			func(s *Server) { s.systemCache.Store(sysBootHealth) }, "object", "omitted")),
+		syntheticContract(restContract("system-boot-health-omitted", "/system", "dto.SystemInfo",
+			"System info omitting nullable boot/config health fields when var.ini keys are unavailable", 200,
+			func(s *Server) { s.systemCache.Store(sysBootHealthOmitted) }, "object", "omitted")),
 	}
 }
 
