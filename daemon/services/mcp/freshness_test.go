@@ -232,6 +232,7 @@ var toolsWithoutCollectors = map[string]bool{
 	"get_syslog":               true,
 	"get_system_settings":      true,
 	"get_system_time":          true,
+	"get_ups_config":           true,
 	"get_user_script":          true,
 	"get_vm_settings":          true,
 	"list_alert_rules":         true,

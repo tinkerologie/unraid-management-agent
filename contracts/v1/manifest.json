@@ -775,6 +775,37 @@
       "sha256": "5fddc1bbd1e33d6f5f8c32a2f7ae34ba664f5e9f495779c0503f17e2a75aa9d3"
     },
     {
+      "id": "settings-ups",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/settings/ups",
+      "status": 200,
+      "model": "dto.UPSConfig",
+      "case": "Merged built-in apcupsd UPS configuration and live daemon status",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-ups.json",
+      "sha256": "4ff29580d134ea518ca7dd34eec75b02734102485d78740cb9ba71a10ac67c02"
+    },
+    {
+      "id": "settings-ups-update",
+      "transport": "rest",
+      "method": "PUT",
+      "path": "/api/v1/settings/ups",
+      "status": 200,
+      "model": "dto.UPSConfig",
+      "case": "Partial persistent apcupsd UPS configuration update clearing capacity override",
+      "semantics": [
+        "object",
+        "null"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-ups-update.json",
+      "sha256": "2a364a97ddff5daec04fe0b1f246783f9b42cb12e37559eec13febe87ef8afe3"
+    },
+    {
       "id": "shares-empty",
       "transport": "rest",
       "method": "GET",

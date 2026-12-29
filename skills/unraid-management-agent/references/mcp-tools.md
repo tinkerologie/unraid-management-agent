@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **156 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **158 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **156 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 156 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 158 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -94,6 +94,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R/W | Tool | Purpose |
 | --- | --- | --- |
 | R | `get_ups_status` | UPS battery level, load, runtime |
+| R | `get_ups_config` | Built-in `apcupsd` UPS configuration (`dynamix.apcupsd.cfg` + `apcupsd.conf` + defaults) and live running state |
 | R | `get_nut_status` | NUT (Network UPS Tools) variables/metrics |
 | R | `get_gpu_metrics` | GPU utilization, temp, memory |
 
@@ -198,6 +199,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | W | `service_action` | start / stop / restart a system service |
 | W | `update_system_time` | Persist timezone, NTP sync, NTP servers, or manual date/time via `emhttpd` (confirm=true) |
 | W ⚠️ | `update_ssh_settings` | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision guardrails (confirm=true) |
+| W ⚠️ | `update_ups_config` | Persist built-in `apcupsd` UPS configuration (tri-state `override_ups_capacity`, transactional rollback; confirm=true) |
 | W ⚠️ | `execute_user_script` | Run a User Scripts script |
 | W | `collector_action` | Enable/disable a collector at runtime |
 | W | `update_collector_interval` | Change a collector's interval (5–86400s) |

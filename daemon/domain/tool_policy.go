@@ -274,7 +274,7 @@ func CategorizeMCPTool(name string) string {
 		return "zfs"
 	case strings.HasPrefix(name, "network_") || strings.Contains(name, "interface"):
 		return "network"
-	case strings.HasPrefix(name, "ups_") || strings.HasPrefix(name, "nut_"):
+	case strings.HasPrefix(name, "ups_") || strings.HasSuffix(name, "_ups") || strings.Contains(name, "_ups_") || strings.Contains(name, "apcupsd") || strings.HasPrefix(name, "nut_") || strings.Contains(name, "_nut_"):
 		return "ups"
 	case strings.HasPrefix(name, "gpu_"):
 		return "gpu"

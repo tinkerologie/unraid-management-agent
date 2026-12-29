@@ -124,6 +124,8 @@ type Server struct {
 	pluginLifecycleService   *controllers.PluginLifecycleService
 	systemSettingsMu         sync.RWMutex
 	systemSettingsController *controllers.SystemSettingsController
+	upsConfigMu              sync.RWMutex
+	upsConfigController      *controllers.UPSConfigController
 	toolsListLoggedSessions  sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
@@ -145,6 +147,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.communityAppsCatalog, s.communityAppsService = apiServer.CommunityApps()
 		s.pluginLifecycleService = apiServer.PluginLifecycle()
 		s.systemSettingsController = apiServer.GetSystemSettingsController()
+		s.upsConfigController = apiServer.GetUPSConfigController()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
@@ -160,6 +163,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
 			AgentPort: port,
 		})
+		s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{})
 	}
 	return s
 }
@@ -363,6 +367,7 @@ func (s *Server) Initialize() error {
 	s.registerCPUControlTools()
 	s.registerTuningTools()
 	s.registerSystemSettingsTools()
+	s.registerUPSConfigTools()
 	s.registerNotificationTools()
 
 	// Both HTTP transports share the same tool registry and policy middleware.
