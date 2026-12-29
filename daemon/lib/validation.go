@@ -1202,3 +1202,50 @@ func ValidateArraySlotDiskID(diskID string) error {
 	}
 	return nil
 }
+
+const (
+	// MinFlashBackupCompressionLevel is the lowest valid ZIP compression level (store only).
+	MinFlashBackupCompressionLevel = 0
+	// MaxFlashBackupCompressionLevel is the highest valid ZIP compression level.
+	MaxFlashBackupCompressionLevel = 9
+)
+
+// ValidateFlashBackupCompressionLevel validates that a flash backup ZIP
+// compression level is within the inclusive range [0, 9].
+func ValidateFlashBackupCompressionLevel(level int) error {
+	if level < MinFlashBackupCompressionLevel || level > MaxFlashBackupCompressionLevel {
+		return fmt.Errorf("compression level must be between %d and %d, got %d",
+			MinFlashBackupCompressionLevel, MaxFlashBackupCompressionLevel, level)
+	}
+	return nil
+}
+
+// ValidateFlashBackupDestinationPath validates the user-supplied destination_dir
+// path string for a local flash drive backup before filesystem resolution.
+// It rejects empty/whitespace values, null bytes (CWE-158), ASCII control
+// characters, non-absolute paths, and ".." path traversal segments (CWE-22).
+func ValidateFlashBackupDestinationPath(rawDest, mountRoot string) error {
+	if rawDest == "" || strings.TrimSpace(rawDest) == "" {
+		return errors.New("destination_dir is required")
+	}
+	if strings.ContainsRune(rawDest, '\x00') {
+		return errors.New("destination_dir contains null byte")
+	}
+	for _, r := range rawDest {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("destination_dir contains invalid control characters")
+		}
+	}
+	if !filepath.IsAbs(rawDest) {
+		if mountRoot != "" {
+			return fmt.Errorf("destination_dir must be an absolute path under %s/", mountRoot)
+		}
+		return errors.New("destination_dir must be an absolute path")
+	}
+	for seg := range strings.SplitSeq(filepath.ToSlash(rawDest), "/") {
+		if seg == ".." {
+			return errors.New("destination_dir must not contain path traversal segments")
+		}
+	}
+	return nil
+}

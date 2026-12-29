@@ -7,12 +7,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -663,4 +665,134 @@ func TestRollingDeadlineWriter(t *testing.T) {
 	if buf.String() != "chunk-1-chunk-2-chunk-3" {
 		t.Fatalf("written bytes = %q, want chunk-1-chunk-2-chunk-3", buf.String())
 	}
+}
+
+func TestServerFlashBackupControllerLazyInitAndSystemInfoWiring(t *testing.T) {
+	t.Run("fresh server lazily initializes a single shared controller", func(t *testing.T) {
+		srv := NewServer(&domain.Context{
+			Config: domain.Config{Version: "test", Port: 8043},
+			Hub:    domain.NewEventBus(8),
+		})
+		t.Cleanup(srv.Stop)
+
+		const workers = 16
+		results := make([]*controllers.FlashBackupController, workers)
+		var ready sync.WaitGroup
+		ready.Add(workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				results[idx] = srv.GetFlashBackupController()
+			}(i)
+		}
+		ready.Wait()
+		close(start)
+		wg.Wait()
+
+		if results[0] == nil {
+			t.Fatal("expected lazily initialized FlashBackupController")
+		}
+		for i := 1; i < workers; i++ {
+			if results[i] != results[0] {
+				t.Fatalf("worker %d got %p, want %p", i, results[i], results[0])
+			}
+		}
+
+		// Resetting to nil re-initializes cleanly on next GetFlashBackupController call.
+		srv.SetFlashBackupController(nil)
+		reinit := srv.GetFlashBackupController()
+		if reinit == nil {
+			t.Fatal("expected non-nil re-initialized FlashBackupController")
+		}
+	})
+
+	t.Run("SetFlashBackupController wires cached SystemInfo lookup when unset", func(t *testing.T) {
+		bootDir, mntRoot, _ := setupFlashBackupTestEnv(t)
+		srv := NewServer(&domain.Context{
+			Config: domain.Config{
+				Version:  "test",
+				Port:     8043,
+				APIToken: apiTestFlashBackupToken,
+			},
+			Hub: domain.NewEventBus(8),
+		})
+		t.Cleanup(srv.Stop)
+
+		srv.systemCache.Store(&dto.SystemInfo{
+			Hostname: "Cached-Tower",
+			Version:  "7.3.1",
+		})
+		fixed := time.Date(2026, 4, 21, 8, 15, 0, 0, time.UTC)
+		srv.SetFlashBackupController(controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			BootDir:   bootDir,
+			MountRoot: mntRoot,
+			Now:       func() time.Time { return fixed },
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/system/flash/backup?level=0", nil)
+		req.Header.Set("Authorization", "Bearer "+apiTestFlashBackupToken)
+		rec := httptest.NewRecorder()
+		srv.router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		wantDisp := `attachment; filename="cached-tower-v7-3-1-boot-backup-20260421-081500.zip"`
+		if got := rec.Header().Get("Content-Disposition"); got != wantDisp {
+			t.Fatalf("Content-Disposition = %q, want %q", got, wantDisp)
+		}
+	})
+}
+
+func TestRespondFlashBackupErrorFallbacks(t *testing.T) {
+	bootDir, mntRoot, destDir := setupFlashBackupTestEnv(t)
+
+	t.Run("statfs failure maps to 500 Internal Server Error", func(t *testing.T) {
+		srv := newFlashBackupTestServer(t, domain.Config{
+			APIToken: apiTestFlashBackupToken,
+		}, controllers.FlashBackupOptions{
+			BootDir:   bootDir,
+			MountRoot: mntRoot,
+			StatfsFn: func(_ string, _ *syscall.Statfs_t) error {
+				return errors.New("statfs I/O failure")
+			},
+		})
+
+		body := `{"destination_dir":` + jsonQuote(destDir) + `}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/system/flash/backup", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiTestFlashBackupToken)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.router.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "Internal flash backup error") {
+			t.Fatalf("body = %q, want Internal flash backup error", rec.Body.String())
+		}
+	})
+
+	t.Run("canceled and deadline-exceeded contexts map to 408 Request Timeout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "canceled", err: context.Canceled},
+			{name: "deadline exceeded", err: context.DeadlineExceeded},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				respondFlashBackupError(rec, tc.err)
+				if rec.Code != http.StatusRequestTimeout {
+					t.Fatalf("status = %d, want 408; body=%s", rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
 }

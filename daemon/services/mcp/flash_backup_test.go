@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -220,29 +221,35 @@ func TestMCPFlashBackup_ControllerSharingAndRaceSafe(t *testing.T) {
 			t.Fatalf("expected identical non-nil controller across calls: first=%p second=%p", first, second)
 		}
 
-		server.SetFlashBackupController(nil)
+		const goroutines = 32
+		for range 8 {
+			server.SetFlashBackupController(nil)
 
-		const goroutines = 16
-		results := make([]*controllers.FlashBackupController, goroutines)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for i := range goroutines {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				<-start
-				results[idx] = server.GetFlashBackupController()
-			}(i)
-		}
-		close(start)
-		wg.Wait()
+			results := make([]*controllers.FlashBackupController, goroutines)
+			var ready sync.WaitGroup
+			ready.Add(goroutines)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := range goroutines {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					ready.Done()
+					<-start
+					results[idx] = server.GetFlashBackupController()
+				}(i)
+			}
+			ready.Wait()
+			close(start)
+			wg.Wait()
 
-		if results[0] == nil {
-			t.Fatal("expected non-nil lazily initialized controller")
-		}
-		for i := 1; i < goroutines; i++ {
-			if results[i] != results[0] {
-				t.Fatalf("goroutine %d got different controller pointer %p, want %p", i, results[i], results[0])
+			if results[0] == nil {
+				t.Fatal("expected non-nil lazily initialized controller")
+			}
+			for i := 1; i < goroutines; i++ {
+				if results[i] != results[0] {
+					t.Fatalf("goroutine %d got different controller pointer %p, want %p", i, results[i], results[0])
+				}
 			}
 		}
 	})
@@ -259,6 +266,47 @@ func TestMCPFlashBackup_ControllerSharingAndRaceSafe(t *testing.T) {
 		mcpSrv.SetFlashBackupController(nil)
 		if got := mcpSrv.GetFlashBackupController(); got != apiSrv.GetFlashBackupController() {
 			t.Fatalf("lazy api-backed controller %p != api controller %p", got, apiSrv.GetFlashBackupController())
+		}
+	})
+
+	t.Run("SetFlashBackupController injects cacheProvider SystemInfo lookup when unset", func(t *testing.T) {
+		fixture, _ := newMCPFlashBackupFixture(t, true, 1024)
+		mockCache := newMockCacheProvider()
+		mockCache.systemInfo = &dto.SystemInfo{
+			Hostname: "MCP-Host",
+			Version:  "7.4.0",
+		}
+		mcpSrv := NewServer(&domain.Context{Config: domain.Config{Version: "test", Port: 8043}}, mockCache)
+
+		ctrl := controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			BootDir:   fixture.bootDir,
+			MountRoot: fixture.mountRoot,
+			Now:       func() time.Time { return fixture.fixedNow },
+			StatfsFn: func(_ string, st *syscall.Statfs_t) error {
+				st.Bsize = 4096
+				st.Bavail = 1024
+				return nil
+			},
+		})
+		mcpSrv.SetFlashBackupController(ctrl)
+
+		resp, err := mcpSrv.GetFlashBackupController().SaveBackup(context.Background(), &dto.FlashBackupRequest{
+			DestinationDir: fixture.destDir,
+		})
+		if err != nil {
+			t.Fatalf("SaveBackup failed: %v", err)
+		}
+		wantFilename := "mcp-host-v7-4-0-boot-backup-20260420-103000.zip"
+		if resp.Filename != wantFilename {
+			t.Fatalf("Filename = %q, want %q", resp.Filename, wantFilename)
+		}
+	})
+
+	t.Run("nil cacheProvider initializes default controller cleanly", func(t *testing.T) {
+		mcpSrv := NewServer(&domain.Context{Config: domain.Config{Version: "test", Port: 8043}}, nil)
+		ctrl := mcpSrv.GetFlashBackupController()
+		if ctrl == nil {
+			t.Fatal("expected non-nil default FlashBackupController with nil cacheProvider")
 		}
 	})
 }
@@ -693,6 +741,163 @@ func TestMCPFlashBackup_HTTPVerifiedCredentialParity(t *testing.T) {
 		}
 		if _, err := os.Stat(got.Path); err != nil {
 			t.Fatalf("expected backup archive on disk at %q: %v", got.Path, err)
+		}
+	})
+}
+
+type mcpDeadlineTrackingRecorder struct {
+	*httptest.ResponseRecorder
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *mcpDeadlineTrackingRecorder) SetWriteDeadline(t time.Time) error {
+	d.mu.Lock()
+	d.deadlines = append(d.deadlines, t)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *mcpDeadlineTrackingRecorder) snapshotDeadlines() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]time.Time, len(d.deadlines))
+	copy(out, d.deadlines)
+	return out
+}
+
+func TestMCPFlashBackup_HTTPWriteDeadlineManagement(t *testing.T) {
+	const testToken = "flash-backup-deadline-bearer-token"
+
+	newTestRouter := func(t *testing.T, cfg domain.Config) (http.Handler, *mcpFlashBackupFixture) {
+		t.Helper()
+		fixture, ctrl := newMCPFlashBackupFixture(t, true, 1024)
+		cfg.Version = "test-1.0.0"
+		cfg.Port = 8043
+		ctx := &domain.Context{Config: cfg, Hub: domain.NewEventBus(64)}
+
+		apiServer := api.NewServer(ctx)
+		apiServer.SetFlashBackupController(ctrl)
+		t.Cleanup(apiServer.Stop)
+
+		mcpServer := NewServer(ctx, apiServer)
+		mcpServer.SetNetworkWriteLock(ctx.WritesLocked())
+		if err := mcpServer.Initialize(); err != nil {
+			t.Fatalf("Initialize() failed: %v", err)
+		}
+		apiServer.RegisterMCPRoutes(mcpServer.GetHTTPHandler())
+		apiServer.RegisterMCPStatelessRoute(mcpServer.GetStatelessHTTPHandler())
+		return apiServer.GetRouter(), fixture
+	}
+
+	callStatelessPOST := func(t *testing.T, router http.Handler, token string, args map[string]any) (*mcpDeadlineTrackingRecorder, time.Time) {
+		t.Helper()
+		payload, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "backup_flash_drive",
+				"arguments": args,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal jsonrpc: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp-stateless", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := &mcpDeadlineTrackingRecorder{ResponseRecorder: httptest.NewRecorder()}
+		before := time.Now()
+		router.ServeHTTP(rec, req)
+		return rec, before
+	}
+
+	t.Run("successful backup sets finite POST deadline then clears it via onReady after preflight", func(t *testing.T) {
+		router, fixture := newTestRouter(t, domain.Config{APIToken: testToken})
+
+		rec, before := callStatelessPOST(t, router, testToken, map[string]any{
+			"destination_dir": fixture.destDir,
+			"confirm":         true,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+
+		deadlines := rec.snapshotDeadlines()
+		if len(deadlines) != 2 {
+			t.Fatalf("SetWriteDeadline calls = %d (%v), want 2 (initial finite + cleared zero)", len(deadlines), deadlines)
+		}
+		minExpected := before.Add(mcpPostWriteTimeout - 10*time.Second)
+		maxExpected := before.Add(mcpPostWriteTimeout + 10*time.Second)
+		if deadlines[0].IsZero() || deadlines[0].Before(minExpected) || deadlines[0].After(maxExpected) {
+			t.Fatalf("initial deadline = %v, want finite ~now+%v (window [%v, %v])", deadlines[0], mcpPostWriteTimeout, minExpected, maxExpected)
+		}
+		if !deadlines[1].IsZero() {
+			t.Fatalf("second deadline = %v, want zero time (cleared via onReady)", deadlines[1])
+		}
+		if !strings.Contains(rec.Body.String(), "tower-v7-2-0-boot-backup-20260420-103000.zip") {
+			t.Fatalf("expected backup filename in MCP response body, got: %s", rec.Body.String())
+		}
+	})
+
+	t.Run("failed validation keeps write deadline bounded without clearing", func(t *testing.T) {
+		router, fixture := newTestRouter(t, domain.Config{APIToken: testToken})
+
+		rec, _ := callStatelessPOST(t, router, testToken, map[string]any{
+			"destination_dir": fixture.bootDir,
+			"confirm":         true,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 JSON-RPC error response; body=%s", rec.Code, rec.Body.String())
+		}
+
+		deadlines := rec.snapshotDeadlines()
+		if len(deadlines) != 1 {
+			t.Fatalf("SetWriteDeadline calls = %d (%v), want 1 (bounded, never cleared)", len(deadlines), deadlines)
+		}
+		if deadlines[0].IsZero() {
+			t.Fatalf("expected finite bounded deadline on validation error, got zero time")
+		}
+	})
+
+	t.Run("unconfirmed call keeps write deadline bounded without clearing", func(t *testing.T) {
+		router, fixture := newTestRouter(t, domain.Config{APIToken: testToken})
+
+		rec, _ := callStatelessPOST(t, router, testToken, map[string]any{
+			"destination_dir": fixture.destDir,
+			"confirm":         false,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+
+		deadlines := rec.snapshotDeadlines()
+		if len(deadlines) != 1 || deadlines[0].IsZero() {
+			t.Fatalf("unconfirmed call deadlines = %v, want single finite bounded deadline", deadlines)
+		}
+	})
+
+	t.Run("unauthenticated HTTP MCP call keeps write deadline bounded without clearing", func(t *testing.T) {
+		router, fixture := newTestRouter(t, domain.Config{
+			APIToken:                   "",
+			AllowUnauthenticatedWrites: true,
+		})
+
+		rec, _ := callStatelessPOST(t, router, "", map[string]any{
+			"destination_dir": fixture.destDir,
+			"confirm":         true,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+
+		deadlines := rec.snapshotDeadlines()
+		if len(deadlines) != 1 || deadlines[0].IsZero() {
+			t.Fatalf("unauthenticated call deadlines = %v, want single finite bounded deadline", deadlines)
 		}
 	})
 }

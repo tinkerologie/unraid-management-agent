@@ -24,20 +24,22 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
 const (
 	// MinFlashBackupCompressionLevel is the lowest valid ZIP compression level (store only).
-	MinFlashBackupCompressionLevel = 0
+	MinFlashBackupCompressionLevel = lib.MinFlashBackupCompressionLevel
 	// MaxFlashBackupCompressionLevel is the highest valid ZIP compression level.
-	MaxFlashBackupCompressionLevel = 9
+	MaxFlashBackupCompressionLevel = lib.MaxFlashBackupCompressionLevel
 	// DefaultFlashBackupCompressionLevel is the default ZIP deflate compression level.
 	DefaultFlashBackupCompressionLevel = 6
 
-	flashBackupCopyBufSize = 32 * 1024
-	defaultServerName      = "tower"
-	defaultUnraidVersion   = "unknown"
+	flashBackupCopyBufSize   = 32 * 1024
+	maxBackupPublishAttempts = 100
+	defaultServerName        = "tower"
+	defaultUnraidVersion     = "unknown"
 )
 
 // ErrInsufficientStorage indicates the backup destination does not have enough
@@ -89,6 +91,7 @@ type FlashBackupController struct {
 	identCfgPath      string
 	unraidVersionPath string
 	statfsFn          func(path string, stat *syscall.Statfs_t) error
+	privatePermsFn    func(f *os.File, destDir string) error
 	now               func() time.Time
 
 	systemInfoMu sync.RWMutex
@@ -141,6 +144,7 @@ func NewFlashBackupController(opts FlashBackupOptions) *FlashBackupController {
 		identCfgPath:      identCfgPath,
 		unraidVersionPath: unraidVersionPath,
 		statfsFn:          statfsFn,
+		privatePermsFn:    enforcePrivateBackupPerms,
 		now:               nowFn,
 		systemInfoFn:      opts.SystemInfoFn,
 		hostnameFn:        hostnameFn,
@@ -162,9 +166,8 @@ func (c *FlashBackupController) SetSystemInfoFnIfNil(fn func() *dto.SystemInfo) 
 
 // ValidateCompressionLevel validates that level is within [0, 9].
 func ValidateCompressionLevel(level int) error {
-	if level < MinFlashBackupCompressionLevel || level > MaxFlashBackupCompressionLevel {
-		return fmt.Errorf("%w: compression level must be between %d and %d, got %d",
-			ErrInvalidRequest, MinFlashBackupCompressionLevel, MaxFlashBackupCompressionLevel, level)
+	if err := lib.ValidateFlashBackupCompressionLevel(level); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	return nil
 }
@@ -284,7 +287,6 @@ func (c *FlashBackupController) SaveBackupWithReady(
 	wallStart := time.Now()
 	nowTS := c.now().UTC()
 	filename := c.buildBackupFilename(nowTS)
-	finalPath := filepath.Join(resolvedDest, filename)
 
 	tmp, tmpName, err := createTempBackupFile(destRoot)
 	if err != nil {
@@ -301,11 +303,8 @@ func (c *FlashBackupController) SaveBackupWithReady(
 		}
 	}()
 
-	if err := tmp.Chmod(0o600); err != nil {
-		if !isTolerableChmodErr(err) {
-			return nil, fmt.Errorf("set permissions on temporary backup file: %w", err)
-		}
-		logger.Debug("FlashBackup: unable to chmod 0600 on %s (tolerable on filesystem): %v", tmpName, err)
+	if err := c.privatePermsFn(tmp, resolvedDest); err != nil {
+		return nil, err
 	}
 
 	hasher := sha256.New()
@@ -329,17 +328,20 @@ func (c *FlashBackupController) SaveBackupWithReady(
 	}
 	tmpClosed = true
 
-	if err := destRoot.Rename(tmpName, filename); err != nil {
-		return nil, fmt.Errorf("commit flash backup archive to %q: %w", finalPath, err)
+	committedFilename, err := publishBackupArchive(destRoot, tmpName, filename)
+	if err != nil {
+		return nil, err
 	}
 	cleanup = false
+
+	finalPath := filepath.Join(resolvedDest, committedFilename)
 
 	if err := syncBackupRoot(destRoot); err != nil {
 		logger.Debug("FlashBackup: unable to sync destination directory %s: %v", resolvedDest, err)
 	}
 
 	return &dto.FlashBackupResponse{
-		Filename:   filename,
+		Filename:   committedFilename,
 		Path:       finalPath,
 		SizeBytes:  counter.n,
 		SHA256:     hex.EncodeToString(hasher.Sum(nil)),
@@ -349,19 +351,8 @@ func (c *FlashBackupController) SaveBackupWithReady(
 }
 
 func (c *FlashBackupController) openValidatedDestinationDir(rawDest string) (*os.Root, string, error) {
-	if rawDest == "" || strings.TrimSpace(rawDest) == "" {
-		return nil, "", fmt.Errorf("%w: destination_dir is required", ErrInvalidRequest)
-	}
-	if strings.ContainsRune(rawDest, '\x00') {
-		return nil, "", fmt.Errorf("%w: destination_dir contains null byte", ErrInvalidRequest)
-	}
-	if !filepath.IsAbs(rawDest) {
-		return nil, "", fmt.Errorf("%w: destination_dir must be an absolute path under %s/", ErrInvalidRequest, c.mountRoot)
-	}
-	for _, seg := range strings.Split(filepath.ToSlash(rawDest), "/") {
-		if seg == ".." {
-			return nil, "", fmt.Errorf("%w: destination_dir must not contain path traversal segments", ErrInvalidRequest)
-		}
+	if err := lib.ValidateFlashBackupDestinationPath(rawDest, c.mountRoot); err != nil {
+		return nil, "", fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 
 	resolvedMountRoot, err := filepath.EvalSymlinks(c.mountRoot)
@@ -543,8 +534,81 @@ func (c *FlashBackupController) checkDestinationFreeSpace(resolvedDest string, i
 	return nil
 }
 
-func isTolerableChmodErr(err error) bool {
-	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.ENOSYS)
+type backupPermFile interface {
+	Chmod(os.FileMode) error
+	Stat() (os.FileInfo, error)
+}
+
+func enforcePrivateBackupPerms(f *os.File, destDir string) error {
+	return enforcePrivateBackupPermsFile(f, destDir)
+}
+
+func enforcePrivateBackupPermsFile(f backupPermFile, destDir string) error {
+	if err := f.Chmod(0o600); err != nil {
+		return fmt.Errorf("%w: destination %q cannot enforce private 0600 permissions: %w", ErrInvalidRequest, destDir, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat temporary backup file: %w", err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("%w: destination %q does not enforce private 0600 permissions (got %04o)", ErrInvalidRequest, destDir, perm)
+	}
+	return nil
+}
+
+type backupPublishRoot interface {
+	Link(oldname, newname string) error
+	Remove(name string) error
+	Lstat(name string) (os.FileInfo, error)
+	Rename(oldname, newname string) error
+}
+
+func backupCandidateFilename(desiredFilename string, attempt int) string {
+	if attempt == 0 {
+		return desiredFilename
+	}
+	return strings.TrimSuffix(desiredFilename, ".zip") + fmt.Sprintf("-%d.zip", attempt+1)
+}
+
+func isHardlinkUnsupportedErr(err error) bool {
+	return errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.EPERM) ||
+		errors.Is(err, syscall.EXDEV)
+}
+
+func publishBackupArchive(destRoot *os.Root, tmpName, desiredFilename string) (string, error) {
+	return publishBackupArchiveRoot(destRoot, tmpName, desiredFilename)
+}
+
+func publishBackupArchiveRoot(destRoot backupPublishRoot, tmpName, desiredFilename string) (string, error) {
+	for attempt := range maxBackupPublishAttempts {
+		candidate := backupCandidateFilename(desiredFilename, attempt)
+		err := destRoot.Link(tmpName, candidate)
+		if err == nil {
+			_ = destRoot.Remove(tmpName)
+			return candidate, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if isHardlinkUnsupportedErr(err) {
+			_, statErr := destRoot.Lstat(candidate)
+			if statErr == nil {
+				continue
+			}
+			if errors.Is(statErr, os.ErrNotExist) {
+				if renameErr := destRoot.Rename(tmpName, candidate); renameErr != nil {
+					return "", fmt.Errorf("commit flash backup archive %q: %w", candidate, renameErr)
+				}
+				return candidate, nil
+			}
+			return "", fmt.Errorf("stat candidate flash backup archive %q: %w", candidate, statErr)
+		}
+		return "", fmt.Errorf("commit flash backup archive %q: %w", candidate, err)
+	}
+	return "", fmt.Errorf("%w: backup filename %q already exists", ErrConflict, desiredFilename)
 }
 
 func syncBackupRoot(destRoot *os.Root) error {

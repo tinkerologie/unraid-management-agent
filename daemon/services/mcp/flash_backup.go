@@ -96,7 +96,13 @@ func (s *Server) registerFlashBackupTools() {
 			CompressionLevel: args.CompressionLevel,
 		}
 
-		resp, err := s.GetFlashBackupController().SaveBackup(ctx, req)
+		resp, err := s.GetFlashBackupController().SaveBackupWithReady(ctx, req, func() error {
+			// Clear the HTTP write deadline only after verified-credential check,
+			// confirm=true, input validation, single-flight lock, /boot preflight,
+			// and destination free-space check all succeed.
+			clearHTTPWriteDeadline(ctx)
+			return nil
+		})
 		if err != nil {
 			logger.Error("MCP: backup_flash_drive failed: %v", err)
 			return flashBackupErrorResult("Failed to create flash drive backup", err)
