@@ -48,10 +48,11 @@ func invalidNotificationInput(err error) error {
 	return notificationInputError{err: err}
 }
 
-// Package-level variables for notification directories (overridable in tests)
+// Package-level variables for notification directories and clock (overridable in tests)
 var (
 	notificationsDir        = "/boot/config/plugins/dynamix/notifications/unread"
 	notificationsArchiveDir = "/boot/config/plugins/dynamix/notifications/archive"
+	notificationNow         = time.Now
 
 	// notificationWriteMu serializes all notification directory mutations and
 	// if_unique check-and-create operations in-process.
@@ -77,6 +78,26 @@ func SetNotificationDirsForTest(unread, archive string) func() {
 	return func() {
 		notificationWriteMu.Lock()
 		notificationsDir, notificationsArchiveDir = oldUnread, oldArchive
+		notificationWriteMu.Unlock()
+	}
+}
+
+// SetNotificationClockForTest overrides the clock used when creating
+// notification filenames and timestamps and returns a restore function.
+// Intended for deterministic contract and unit tests.
+func SetNotificationClockForTest(nowFn func() time.Time) func() {
+	notificationWriteMu.Lock()
+	oldNow := notificationNow
+	if nowFn != nil {
+		notificationNow = nowFn
+	} else {
+		notificationNow = time.Now
+	}
+	notificationWriteMu.Unlock()
+
+	return func() {
+		notificationWriteMu.Lock()
+		notificationNow = oldNow
 		notificationWriteMu.Unlock()
 	}
 }
@@ -160,7 +181,7 @@ func CreateNotificationWithOptions(title, subject, description, importance, link
 		}
 	}
 
-	timestamp := time.Now()
+	timestamp := notificationNow()
 	filename := uniqueNotificationFilenameLocked(event, timestamp.Unix())
 	path := filepath.Join(notificationsDir, filename)
 

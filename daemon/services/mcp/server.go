@@ -363,6 +363,7 @@ func (s *Server) Initialize() error {
 	s.registerCPUControlTools()
 	s.registerTuningTools()
 	s.registerSystemSettingsTools()
+	s.registerNotificationTools()
 
 	// Both HTTP transports share the same tool registry and policy middleware.
 	serverForRequest := func(_ *http.Request) *mcp.Server { return s.mcpServer }

@@ -1,0 +1,20 @@
+{
+  "state": "STARTED",
+  "used_percent": 52.5,
+  "free_bytes": 47500000000000,
+  "total_bytes": 100000000000000,
+  "parity_valid": false,
+  "parity_check_status": "idle",
+  "parity_check_progress": 0,
+  "num_disks": 10,
+  "num_data_disks": 8,
+  "num_parity_disks": 2,
+  "num_disabled_disks": 1,
+  "num_invalid_disks": 1,
+  "num_missing_disks": 1,
+  "num_new_disks": 0,
+  "num_mounted_disks": 7,
+  "num_unmountable_disks": 1,
+  "fs_state": "Started",
+  "timestamp": "2026-01-01T00:00:00Z"
+}
