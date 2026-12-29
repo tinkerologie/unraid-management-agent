@@ -244,7 +244,7 @@ func TestTemplateURLSecurityAndPlaceholderResolution(t *testing.T) {
 			xml: `<Container>
 				<Name>app</Name>
 				<WebUI>javascript:alert(1)</WebUI>
-				<Support>https://user:secret@forums.unraid.net/topic/1</Support>
+				<Support>https://user:secret@forums.unraid.net/topic/1</Support><!-- pragma: allowlist secret -->
 				<Project>file:///etc/passwd</Project>
 				<Registry>ftp://registry.example.com/app</Registry>
 				<Shell>bash; id</Shell>
@@ -265,7 +265,7 @@ func TestTemplateURLSecurityAndPlaceholderResolution(t *testing.T) {
 		},
 		{
 			name: "rejects invalid template WebUI without falling back to label",
-			xml:  `<Container><Name>app</Name><WebUI>https://user:secret@example.com/</WebUI></Container>`,
+			xml:  `<Container><Name>app</Name><WebUI>https://user:secret@example.com/</WebUI></Container>`, // pragma: allowlist secret
 			labels: map[string]string{
 				"net.unraid.docker.webui": "https://safe.example.com/",
 			},

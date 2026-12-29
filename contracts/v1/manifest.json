@@ -87,7 +87,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "docker-configuration.json",
-      "sha256": "3b9a648698eaf32e43383c201ed30263571342d4d81fe34bd04eeabf000b4e82"
+      "sha256": "fccf249db9117a7f2a4c0c42688c2f65dfde2576c5a1b9634d942d3e7c1c463e"
     },
     {
       "id": "docker-configuration-event",
@@ -103,7 +103,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "docker-configuration-event.json",
-      "sha256": "f2e46c666b84877608d42650703993cae6e93141dc1897bc03920e8472825a96"
+      "sha256": "f0feb9f2233aa7cd5b2b7f18fac3c7ee0b20985d01113bbbb3059de2d876d001"
     },
     {
       "id": "docker-networks",

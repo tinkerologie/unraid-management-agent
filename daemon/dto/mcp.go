@@ -181,6 +181,13 @@ type MCPContainerUpdateArgs struct {
 	Confirm     bool   `json:"confirm" jsonschema:"Must be set to true to confirm the update operation"`
 }
 
+// MCPContainersBatchUpdateArgs represents arguments for selective multi-container update operations.
+type MCPContainersBatchUpdateArgs struct {
+	Containers []string `json:"containers" jsonschema:"Ordered list of 1-100 Docker container IDs or names to update"`
+	Force      bool     `json:"force,omitempty" jsonschema:"Recreate each requested container even if its image did not change"`
+	Confirm    bool     `json:"confirm,omitempty" jsonschema:"Must be set to true to confirm the selective batch update operation"`
+}
+
 // MCPContainerSingleUpdateArgs represents arguments for updating a single Docker container.
 type MCPContainerSingleUpdateArgs struct {
 	ContainerID    string `json:"container_id" jsonschema:"The Docker container ID or name"`

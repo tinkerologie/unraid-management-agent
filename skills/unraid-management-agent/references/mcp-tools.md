@@ -1,6 +1,6 @@
 # MCP Tool Catalog
 
-All **133 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
+All **146 MCP tools** exposed by the Unraid Management Agent, grouped by purpose.
 
 - **R** = read-only (`ReadOnlyHint: true`) — safe to call freely.
 - **W** = write/control — changes the system.
@@ -8,7 +8,7 @@ All **133 MCP tools** exposed by the Unraid Management Agent, grouped by purpose
 
 Tool names are exact. Do not invent or alias them.
 
-> Counts: 133 tools + 5 resources + 6 prompts. Resources and prompts are listed
+> Counts: 146 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
 
 ---
@@ -72,7 +72,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R | `get_container_info` | One container's detail |
 | R | `get_container_logs` | Container stdout/stderr (docker logs) |
 | R | `get_docker_log` | Docker **daemon** log |
-| R | `get_container_size` | Writable-layer + virtual size of a container |
+| R | `get_container_size` | Writable-layer, rootfs, image, and nullable local log file (`size_log_bytes`) disk usage of a container |
 | R | `get_docker_stats` | Aggregate CPU/memory across running containers |
 | R | `list_docker_networks` | Docker networks: driver, scope, IPAM |
 | R | `get_port_conflicts` | Host ports bound by more than one running container |
@@ -155,10 +155,12 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | --- | --- | --- |
 | W | `container_action` | start / stop / restart / pause / unpause a container |
 | W ⚠️ | `container_action` (remove) | remove a container (+optional image) — requires confirm |
-| W | `set_container_autostart` | enable/disable a container's auto-start at boot |
+| W | `set_container_autostart` | Enable/disable a container's auto-start at boot with optional `wait_seconds` (0–3600) |
+| W | `set_docker_autostart_order` | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) |
 | W | `vm_action` | start / stop / restart / pause / resume / hibernate / force-stop a VM |
 | W ⚠️ | `vm_action` (reset) | hard-reset a running VM (power-cycle) — requires confirm |
-| W | `update_container` | Update one container to latest image |
+| W ⚠️ | `update_container` | Update one container to latest image |
+| W ⚠️ | `update_containers` | Sequentially update a selected subset of 1–100 containers (`containers`, optional `force`) |
 | W ⚠️ | `update_all_containers` | Update all containers with available updates |
 | W | `create_vm_snapshot` | Snapshot a VM |
 | W ⚠️ | `delete_vm_snapshot` | Delete a VM snapshot (irreversible) |

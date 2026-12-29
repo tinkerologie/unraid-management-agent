@@ -276,7 +276,7 @@ func TestResolveTailscaleWebUIURLValidation(t *testing.T) {
 		{"expand via dnsName", "https://[hostname][magicdns]/ui", "vikunja.tail12345.ts.net", "vikunja", "tail12345.ts.net", "https://vikunja.tail12345.ts.net/ui"},
 		{"expand via hostname and magicDNS", "https://[hostname][magicdns]:8443", "", "vikunja", "tail12345.ts.net", "https://vikunja.tail12345.ts.net:8443"},
 		{"unresolved placeholder rejected", "https://[hostname][magicdns]", "", "", "", ""},
-		{"embedded user pass rejected", "https://admin:secret@plex.tail12345.ts.net", "", "", "", ""},
+		{"embedded user pass rejected", "https://admin:secret@plex.tail12345.ts.net", "", "", "", ""}, // pragma: allowlist secret
 		{"embedded user only rejected", "https://token@plex.tail12345.ts.net", "", "", "", ""},
 		{"empty userinfo rejected", "https://@plex.tail12345.ts.net", "", "", "", ""},
 		{"javascript scheme rejected", "javascript:alert(1)", "", "", "", ""},

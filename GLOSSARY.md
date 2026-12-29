@@ -26,6 +26,14 @@ _Avoid_: Fallback icon, consumer icon.
 A persisted Unraid configuration file stored on the server's boot device (such as `ident.cfg` or `shares/<name>.cfg`), distinct from live runtime state.
 _Avoid_: Runtime state, emhttp INI state.
 
+**Orphaned container**:
+A Docker container on Unraid that has neither a matching native Docker Manager user template (`templates-user/*.xml`) nor Docker Compose project labels (`com.docker.compose.project`), reported with `managed_by: "other"` and `is_orphaned: true`.
+_Avoid_: Calling Docker Compose containers orphaned, or conflating orphaned containers with dangling images.
+
+**Tailscale container integration**:
+Unraid 7.x's built-in per-container Tailscale sidecar configuration detected from `net.unraid.docker.tailscale.*` labels or `TAILSCALE_STATE_DIR`, queried locally via Docker exec without outbound Tailscale internet requests and with raw `auth_url` login tokens omitted.
+_Avoid_: Host-level Tailscale telemetry or external Tailscale control-plane API queries.
+
 ### Collection and source health
 
 **Collector**:

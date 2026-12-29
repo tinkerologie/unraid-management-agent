@@ -310,11 +310,11 @@ func TestDockerSizeEndpointReportsLogBytes(t *testing.T) {
 	}
 
 	withLogs, _ := json.Marshal(map[string]any{
-		"Id": "abcdef1234567890", "Name": "/plex", "Image": "sha256:img",
+		"Id": "abcdef1234567890", "Name": "/plex", "Image": "sha256:img", // pragma: allowlist secret
 		"LogPath": primary, "SizeRw": 100, "SizeRootFs": 5000,
 	})
 	withEmpty, _ := json.Marshal(map[string]any{
-		"Id": "123456abcdef7890", "Name": "/empty", "Image": "sha256:img",
+		"Id": "123456abcdef7890", "Name": "/empty", "Image": "sha256:img", // pragma: allowlist secret
 		"LogPath": empty, "SizeRw": 10, "SizeRootFs": 500,
 	})
 	withoutLogs, _ := json.Marshal(map[string]any{
