@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (159 total)
+## Available Tools (160 total)
 
 ### System Monitoring Tools
 
@@ -504,6 +504,7 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 | `update_system_time`            | Persist timezone, NTP sync, up to 4 NTP servers, or manual date/time via `emhttpd`                     | Requires `confirm: true`                                   |
 | `update_ssh_settings`           | Persist SSH enabled state or port (`1–65535`) via `emhttpd` with port-collision & preflight checks     | Destructive — requires `confirm: true`                     |
 | `update_ups_config`             | Persist built-in `apcupsd` UPS configuration with tri-state capacity override & transactional rollback | Destructive — requires `confirm: true`                     |
+| `backup_flash_drive`            | Save a pure-Go ZIP backup of `/boot` atomically (`0600`) under `/mnt/...` (metadata-only response)     | Requires `confirm: true`                                   |
 | `create_notification`           | Create a system notification with optional `if_unique` deduplication against live unread files         | Non-destructive                                            |
 | `archive_notifications`         | Archive unread notifications by `ids` (1–200) or `all: true` (with optional `importance`)              | Requires `confirm: true` when `all: true`                  |
 | `unarchive_notifications`       | Unarchive archived notifications by `ids` (1–200) or `all: true` (protects live unread copies)         | Requires `confirm: true` when `all: true`                  |
@@ -621,7 +622,7 @@ These tools make changes that may be difficult or impossible to reverse:
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (30 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (31 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
@@ -644,6 +645,7 @@ These tools make changes that are safe and easily reversible:
 | `create_notification`        | —                      |
 | `archive_notifications`      | —                      |
 | `unarchive_notifications`    | —                      |
+| `backup_flash_drive`         | —                      |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,
 > it can automatically decide whether to ask for user confirmation before calling

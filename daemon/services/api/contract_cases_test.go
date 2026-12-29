@@ -1,15 +1,21 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -60,7 +66,7 @@ func restMethodContract(id, method, path, body, model, description string, statu
 }
 
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts(), flashBackupContracts())
 }
 
 func diskAndArraySlotContracts() []contractCapture {
@@ -749,5 +755,230 @@ func TestProducerContractAccess(t *testing.T) {
 		if err == nil || response == nil || response.StatusCode != tc.want {
 			t.Fatalf("WebSocket rejection should be HTTP %d, got %v", tc.want, err)
 		}
+	}
+}
+
+func flashBackupContracts() []contractCapture {
+	const (
+		canonicalDestPath = "/mnt/user/backups/flash"
+		sha256Sentinel    = "0000000000000000000000000000000000000000000000000000000000000000"
+	)
+
+	setupFlashFixture := func(t *testing.T, s *Server, fileBytes []byte, availBlocks uint64) string {
+		t.Helper()
+		root := t.TempDir()
+		bootDir := filepath.Join(root, "boot")
+		mountRoot := filepath.Join(root, "mnt")
+		destDir := filepath.Join(mountRoot, "user", "backups", "flash")
+
+		cfgDir := filepath.Join(bootDir, "config")
+		if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+			t.Fatalf("mkdir boot/config: %v", err)
+		}
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatalf("mkdir destDir: %v", err)
+		}
+		samplePath := filepath.Join(cfgDir, "ident.cfg")
+		if err := os.WriteFile(samplePath, fileBytes, 0o644); err != nil {
+			t.Fatalf("write ident.cfg: %v", err)
+		}
+		if err := os.Chmod(samplePath, 0o644); err != nil {
+			t.Fatalf("chmod ident.cfg: %v", err)
+		}
+		if err := os.Chtimes(samplePath, contractTime, contractTime); err != nil {
+			t.Fatalf("chtimes ident.cfg: %v", err)
+		}
+
+		s.SetFlashBackupController(controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			BootDir:   bootDir,
+			MountRoot: mountRoot,
+			Now:       func() time.Time { return contractTime },
+			SystemInfoFn: func() *dto.SystemInfo {
+				return &dto.SystemInfo{Hostname: "tower", Version: "7.2.0"}
+			},
+			StatfsFn: func(_ string, st *syscall.Statfs_t) error {
+				st.Bsize = 4096
+				st.Bavail = availBlocks
+				return nil
+			},
+		}))
+		return destDir
+	}
+
+	var createDestDir string
+	createCase := contractCapture{
+		contractCase: contractCase{
+			ID:               "flash-backup-create",
+			Transport:        "rest",
+			Method:           http.MethodPost,
+			Path:             "/api/v1/system/flash/backup",
+			Status:           http.StatusOK,
+			Model:            "dto.FlashBackupResponse",
+			Case:             "Atomically save a pure-Go ZIP backup of /boot into a validated /mnt directory and return metadata",
+			Semantics:        []string{"object"},
+			Origin:           "producer-reachable",
+			NormalizedFields: []string{"/path", "/sha256", "/duration_ms"},
+		},
+		configureWithT: func(t *testing.T, s *Server) {
+			createDestDir = setupFlashFixture(t, s, []byte("NAME=\"Tower\"\n"), 1024)
+		},
+		bodyFn: func(t *testing.T, _ *Server) string {
+			payload, err := json.Marshal(map[string]any{
+				"destination_dir":   createDestDir,
+				"compression_level": 0,
+			})
+			if err != nil {
+				t.Fatalf("marshal flash backup request: %v", err)
+			}
+			return string(payload)
+		},
+		normalizeFn: func(t *testing.T, raw []byte) []byte {
+			t.Helper()
+			var resp dto.FlashBackupResponse
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				t.Fatalf("decode FlashBackupResponse: %v", err)
+			}
+			resolvedDest, err := filepath.EvalSymlinks(createDestDir)
+			if err != nil {
+				t.Fatalf("eval symlinks destDir: %v", err)
+			}
+			wantPath := filepath.Join(resolvedDest, resp.Filename)
+			if resp.Path != wantPath {
+				t.Fatalf("path = %q, want %q", resp.Path, wantPath)
+			}
+			archiveBytes, err := os.ReadFile(resp.Path)
+			if err != nil {
+				t.Fatalf("read saved flash backup %s: %v", resp.Path, err)
+			}
+			if int64(len(archiveBytes)) != resp.SizeBytes || resp.SizeBytes <= 0 {
+				t.Fatalf("size_bytes = %d, disk len = %d", resp.SizeBytes, len(archiveBytes))
+			}
+			sum := sha256.Sum256(archiveBytes)
+			if wantHash := hex.EncodeToString(sum[:]); resp.SHA256 != wantHash {
+				t.Fatalf("sha256 = %q, want %q", resp.SHA256, wantHash)
+			}
+			if resp.DurationMS < 0 {
+				t.Fatalf("duration_ms = %d, want >= 0", resp.DurationMS)
+			}
+
+			out := raw
+			pathJSON, err := json.Marshal(resp.Path)
+			if err != nil {
+				t.Fatalf("marshal path: %v", err)
+			}
+			canonicalJSON, err := json.Marshal(canonicalDestPath + "/" + resp.Filename)
+			if err != nil {
+				t.Fatalf("marshal canonical path: %v", err)
+			}
+			pathField := append([]byte(`"path":`), pathJSON...)
+			if bytes.Count(out, pathField) != 1 {
+				t.Fatalf("expected one exact path field in %s", string(out))
+			}
+			out = bytes.Replace(out, pathField, append([]byte(`"path":`), canonicalJSON...), 1)
+
+			shaField := []byte(fmt.Sprintf(`"sha256":%q`, resp.SHA256))
+			if bytes.Count(out, shaField) != 1 {
+				t.Fatalf("expected one exact sha256 field in %s", string(out))
+			}
+			out = bytes.Replace(out, shaField, []byte(fmt.Sprintf(`"sha256":%q`, sha256Sentinel)), 1)
+
+			durField := []byte(fmt.Sprintf(`"duration_ms":%d`, resp.DurationMS))
+			if bytes.Count(out, durField) != 1 {
+				t.Fatalf("expected one exact duration_ms field in %s", string(out))
+			}
+			out = bytes.Replace(out, durField, []byte(`"duration_ms":0`), 1)
+			return out
+		},
+	}
+
+	var conflictDestDir string
+	conflictCase := normalizeTimestamp(contractCapture{
+		contractCase: contractCase{
+			ID:        "flash-backup-conflict",
+			Transport: "rest",
+			Method:    http.MethodPost,
+			Path:      "/api/v1/system/flash/backup",
+			Status:    http.StatusConflict,
+			Model:     "dto.Response",
+			Case:      "Concurrent flash backup rejected by single-flight lock",
+			Semantics: []string{"object"},
+			Origin:    "producer-reachable",
+		},
+		configureWithT: func(t *testing.T, s *Server) {
+			conflictDestDir = setupFlashFixture(t, s, []byte("NAME=\"Tower\"\n"), 1024)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- s.GetFlashBackupController().StreamBackup(
+					context.Background(),
+					io.Discard,
+					controllers.DefaultFlashBackupCompressionLevel,
+					func(_ string) error {
+						close(started)
+						<-release
+						return nil
+					},
+				)
+			}()
+			<-started
+			t.Cleanup(func() {
+				close(release)
+				if err := <-done; err != nil {
+					t.Errorf("background contract flash backup failed: %v", err)
+				}
+			})
+		},
+		bodyFn: func(t *testing.T, _ *Server) string {
+			payload, err := json.Marshal(map[string]any{"destination_dir": conflictDestDir})
+			if err != nil {
+				t.Fatalf("marshal conflict request: %v", err)
+			}
+			return string(payload)
+		},
+	})
+
+	var lowSpaceDestDir string
+	lowSpaceCase := normalizeTimestamp(contractCapture{
+		contractCase: contractCase{
+			ID:        "flash-backup-insufficient-storage",
+			Transport: "rest",
+			Method:    http.MethodPost,
+			Path:      "/api/v1/system/flash/backup",
+			Status:    http.StatusInsufficientStorage,
+			Model:     "dto.Response",
+			Case:      "Flash backup rejected when destination free space is below 1.5x included /boot size",
+			Semantics: []string{"object"},
+			Origin:    "producer-reachable",
+		},
+		configureWithT: func(t *testing.T, s *Server) {
+			lowSpaceDestDir = setupFlashFixture(t, s, bytes.Repeat([]byte("a"), 8192), 1)
+		},
+		bodyFn: func(t *testing.T, _ *Server) string {
+			payload, err := json.Marshal(map[string]any{"destination_dir": lowSpaceDestDir})
+			if err != nil {
+				t.Fatalf("marshal insufficient storage request: %v", err)
+			}
+			return string(payload)
+		},
+	})
+
+	invalidDestCase := normalizeTimestamp(restMethodContract(
+		"flash-backup-invalid-destination",
+		http.MethodPost,
+		"/system/flash/backup",
+		`{"destination_dir":"/mnt/../etc"}`,
+		"dto.Response",
+		"Flash backup rejected when destination_dir contains traversal segments",
+		http.StatusBadRequest,
+		nil,
+		"object",
+	))
+
+	return []contractCapture{
+		createCase,
+		invalidDestCase,
+		conflictCase,
+		lowSpaceCase,
 	}
 }

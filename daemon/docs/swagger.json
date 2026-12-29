@@ -6410,6 +6410,163 @@
                 }
             }
         },
+        "/system/flash/backup": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Streams a freshly built pure-Go ZIP archive of /boot directly to the authenticated caller without staging temporary files in RAM or on disk. Excludes Unraid's native top-level skip list (prev, previous, System Volume Information, macOS/Trash metadata, and stray *-boot-backup-*.zip files) and skips symlinks and non-regular files. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled; allowed in read-only mode when bearer-authenticated.",
+                "produces": [
+                    "application/zip"
+                ],
+                "tags": [
+                    "System"
+                ],
+                "summary": "Stream a ZIP backup of the Unraid USB flash drive",
+                "parameters": [
+                    {
+                        "maximum": 9,
+                        "minimum": 0,
+                        "type": "integer",
+                        "default": 6,
+                        "description": "ZIP compression level (0 = store, 1-9 = deflate, default 6)",
+                        "name": "level",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "ZIP archive of /boot (binary stream)",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid compression level query parameter",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Verified bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Another flash backup is already in progress",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to stream flash backup archive",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Unraid /boot directory is missing or unreadable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Creates a pure-Go ZIP archive of /boot and atomically saves it with 0600 permissions inside a validated existing directory strictly under /mnt/. Verifies available destination space is at least 1.5x the included /boot size before writing and returns archive metadata with SHA-256 digest. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled and is disabled in read-only mode.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "System"
+                ],
+                "summary": "Atomically save a ZIP backup of the Unraid USB flash drive locally",
+                "parameters": [
+                    {
+                        "description": "Flash backup destination and optional compression level",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.FlashBackupRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Saved flash backup archive metadata",
+                        "schema": {
+                            "$ref": "#/definitions/dto.FlashBackupResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload, destination_dir, or compression_level",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Verified bearer API token required or read-only mode active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Another flash backup is already in progress",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to create flash backup archive",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Unraid /boot directory is missing or unreadable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "507": {
+                        "description": "Insufficient storage space at destination directory",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/system/reboot": {
             "post": {
                 "description": "Reboot the system",
@@ -11508,6 +11665,40 @@
                 "FanTempSourceHwmon",
                 "FanTempSourceDrives"
             ]
+        },
+        "dto.FlashBackupRequest": {
+            "type": "object",
+            "properties": {
+                "compression_level": {
+                    "type": "integer"
+                },
+                "destination_dir": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.FlashBackupResponse": {
+            "type": "object",
+            "properties": {
+                "duration_ms": {
+                    "type": "integer"
+                },
+                "filename": {
+                    "type": "string"
+                },
+                "path": {
+                    "type": "string"
+                },
+                "sha256": {
+                    "type": "string"
+                },
+                "size_bytes": {
+                    "type": "integer"
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
         },
         "dto.FlashDriveHealth": {
             "description": "USB flash boot drive health information",

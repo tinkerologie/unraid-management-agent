@@ -81,6 +81,8 @@ func TestReadOnlyModeBlocksWriteTools(t *testing.T) {
 		{"delete_archived_notifications", map[string]any{"confirm": true}},
 		// registerUPSConfigTools
 		{"update_ups_config", map[string]any{"battery_level": 20, "confirm": true}},
+		// registerFlashBackupTools
+		{"backup_flash_drive", map[string]any{"destination_dir": "/mnt/user/backups/flash", "confirm": true}},
 	}
 
 	for _, tc := range writeCalls {

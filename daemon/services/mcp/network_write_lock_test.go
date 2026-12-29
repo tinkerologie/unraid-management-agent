@@ -43,6 +43,7 @@ func TestNetworkWriteLockBlocksWriteTools(t *testing.T) {
 		{"unarchive_notifications", map[string]any{"all": true, "confirm": true}},
 		{"delete_archived_notifications", map[string]any{"confirm": true}},
 		{"update_ups_config", map[string]any{"battery_level": 20, "confirm": true}},
+		{"backup_flash_drive", map[string]any{"destination_dir": "/mnt/user/backups/flash", "confirm": true}},
 	}
 	for _, tc := range writeCalls {
 		t.Run(tc.tool, func(t *testing.T) {

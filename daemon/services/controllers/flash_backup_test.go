@@ -108,9 +108,9 @@ func TestFlashBackupStreamExclusionsAndFilename(t *testing.T) {
 
 	entries := readZipEntries(t, buf.Bytes())
 	wantFiles := map[string]string{
-		"bzimage":                                   "kernel-image",
-		"config/ident.cfg":                          "NAME=\"My Server\"\n",
-		"config/prev/keep.txt":                      "nested-prev-must-be-kept",
+		"bzimage":              "kernel-image",
+		"config/ident.cfg":     "NAME=\"My Server\"\n",
+		"config/prev/keep.txt": "nested-prev-must-be-kept",
 		"config/old-boot-backup-20260101-000000.zip": "nested-zip-kept",
 	}
 

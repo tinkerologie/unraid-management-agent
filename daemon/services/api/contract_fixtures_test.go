@@ -43,8 +43,10 @@ type contractCase struct {
 type contractCapture struct {
 	contractCase
 	body           string
+	bodyFn         func(*testing.T, *Server) string
 	configure      func(*Server)
 	configureWithT func(*testing.T, *Server)
+	normalizeFn    func(*testing.T, []byte) []byte
 	publish        func(*domain.EventBus)
 }
 
@@ -125,8 +127,12 @@ func captureContractResponse(t *testing.T, s *Server, c contractCapture) []byte 
 	w := httptest.NewRecorder()
 	var bodyReader *strings.Reader
 	var req *http.Request
-	if c.body != "" {
-		bodyReader = strings.NewReader(c.body)
+	body := c.body
+	if c.bodyFn != nil {
+		body = c.bodyFn(t, s)
+	}
+	if body != "" {
+		bodyReader = strings.NewReader(body)
 		req = httptest.NewRequest(c.Method, c.Path, bodyReader)
 		req.Header.Set("Content-Type", "application/json")
 	} else {
@@ -139,6 +145,9 @@ func captureContractResponse(t *testing.T, s *Server, c contractCapture) []byte 
 		t.Fatalf("%s %s: HTTP status %d, want %d (body: %s)", c.Method, c.Path, w.Code, c.Status, w.Body.String())
 	}
 	raw := w.Body.Bytes()
+	if c.normalizeFn != nil {
+		return c.normalizeFn(t, raw)
+	}
 	if len(c.NormalizedFields) != 0 {
 		return normalizeContractTimestamp(t, raw, start, time.Now())
 	}
