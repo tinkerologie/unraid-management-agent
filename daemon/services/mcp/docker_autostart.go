@@ -26,7 +26,7 @@ func (s *Server) registerDockerAutostartTools() {
 			DestructiveHint: new(false),
 			IdempotentHint:  true,
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPSetAutostartArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPSetAutostartArgs) (*mcp.CallToolResult, any, error) {
 		logger.Info("MCP: set_container_autostart(%s, enabled=%v, wait_set=%v)", args.ContainerID, args.Enabled, args.WaitSeconds != nil)
 
 		if err := controllers.ValidateAutostartWaitSeconds(args.WaitSeconds); err != nil {
@@ -37,7 +37,7 @@ func (s *Server) registerDockerAutostartTools() {
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
 
-		if err := dockerCtrl.SetAutostartWithWait(args.ContainerID, args.Enabled, args.WaitSeconds); err != nil {
+		if err := dockerCtrl.SetAutostartWithWait(ctx, args.ContainerID, args.Enabled, args.WaitSeconds); err != nil {
 			logger.Error("MCP: set_container_autostart failed: %v", err)
 			msg := controllers.PublicUpdateErrorMessage(err, err.Error())
 			return textResult(fmt.Sprintf("Failed to set autostart for container %q: %s", args.ContainerID, msg)), nil, nil

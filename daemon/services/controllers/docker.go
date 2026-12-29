@@ -202,7 +202,7 @@ func (dc *DockerController) Remove(containerID string, removeImage bool) error {
 // name from the Unraid autostart file (/var/lib/docker/unraid-autostart), preserving
 // any existing wait delay when enabling.
 func (dc *DockerController) SetAutostart(containerID string, enabled bool) error {
-	return dc.SetAutostartWithWait(containerID, enabled, nil)
+	return dc.SetAutostartWithWait(context.Background(), containerID, enabled, nil)
 }
 
 // Close closes the Docker client connection.

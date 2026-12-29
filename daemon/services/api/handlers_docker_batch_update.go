@@ -1,9 +1,8 @@
 package api
 
 import (
-	"encoding/json"
-	"fmt"
-	"io"
+	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"time"
@@ -28,28 +27,8 @@ import (
 //	@Failure		500		{object}	dto.Response					"Failed to update containers"
 //	@Router			/docker/update [post]
 func (s *Server) handleDockerBatchUpdate(w http.ResponseWriter, r *http.Request) {
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
-
 	var req dto.ContainerBatchUpdateRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   fmt.Sprintf("Invalid request body: %v", err),
-			Timestamp: time.Now(),
-		})
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   "Invalid request body: unexpected trailing data",
-			Timestamp: time.Now(),
-		})
+	if !decodeStrictJSON(w, r, &req) {
 		return
 	}
 
@@ -62,6 +41,12 @@ func (s *Server) handleDockerBatchUpdate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	// Only clear HTTP read/write deadlines after bounded body decoding and
+	// validation have succeeded so slow-loris requests stay bound by ReadTimeout.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
+
 	logger.Info("API: POST /docker/update (%d requested containers, force=%v)", len(req.Containers), req.Force)
 
 	controller := controllers.NewDockerController()
@@ -69,6 +54,24 @@ func (s *Server) handleDockerBatchUpdate(w http.ResponseWriter, r *http.Request)
 
 	result, err := controller.UpdateContainers(r.Context(), req.Containers, req.Force)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			logger.Info("API: POST /docker/update canceled by client")
+			respondJSON(w, http.StatusRequestTimeout, dto.Response{
+				Success:   false,
+				Message:   "Request canceled",
+				Timestamp: time.Now(),
+			})
+			return
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			logger.Warning("API: POST /docker/update timed out: %v", err)
+			respondJSON(w, http.StatusGatewayTimeout, dto.Response{
+				Success:   false,
+				Message:   "Batch container update timed out",
+				Timestamp: time.Now(),
+			})
+			return
+		}
 		status := controllers.HTTPStatusCode(err)
 		msg := controllers.PublicUpdateErrorMessage(err, "Failed to update containers")
 		logger.Error("API: Failed to batch update containers (status=%d): %v", status, err)

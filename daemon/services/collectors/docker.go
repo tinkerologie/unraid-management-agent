@@ -198,7 +198,7 @@ func (c *DockerCollector) collect(ctx context.Context) error {
 
 			inspectData := inspectResult.Container
 
-			c.recordDockerMemoryCap(apiContainer.ID, inspectData.HostConfig)
+			c.recordDockerMemoryCapWithConfig(apiContainer.ID, inspectData.HostConfig, inspectData.Config)
 
 			populateDockerConfiguration(cont, inspectData)
 

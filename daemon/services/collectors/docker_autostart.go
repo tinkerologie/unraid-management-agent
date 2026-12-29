@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
@@ -71,7 +72,7 @@ func ReadAutostartEntries(path string) ([]AutostartEntry, error) {
 // Callers must hold either the read lock or the exclusive write lock from LockAutostartFile.
 func ReadAutostartEntriesLocked(path string) ([]AutostartEntry, error) {
 	// #nosec G304 -- path is the controlled Unraid autostart path or a test fixture.
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -79,6 +80,14 @@ func ReadAutostartEntriesLocked(path string) ([]AutostartEntry, error) {
 		return nil, fmt.Errorf("failed to open autostart file %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat autostart file %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing to read non-regular autostart file %s (mode %s)", path, info.Mode())
+	}
 
 	entries, err := ParseAutostartEntries(f)
 	if err != nil {

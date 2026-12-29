@@ -1,9 +1,6 @@
 package api
 
 import (
-	"encoding/json"
-	"fmt"
-	"io"
 	"net/http"
 	"time"
 
@@ -27,23 +24,7 @@ import (
 //	@Router			/docker/autostart [put]
 func (s *Server) handleDockerAutostartOrder(w http.ResponseWriter, r *http.Request) {
 	var req dto.DockerAutostartOrderRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   fmt.Sprintf("Invalid request body: %v", err),
-			Timestamp: time.Now(),
-		})
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   "Invalid request body: unexpected trailing data",
-			Timestamp: time.Now(),
-		})
+	if !decodeStrictJSON(w, r, &req) {
 		return
 	}
 	if req.Containers == nil {

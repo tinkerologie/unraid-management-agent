@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -78,14 +80,16 @@ func TestValidateBatchUpdateContainerRefs(t *testing.T) {
 		}
 	})
 
-	t.Run("deduplicates repeated refs while preserving order", func(t *testing.T) {
+	t.Run("deduplicates repeated refs while preserving order including hex ID case", func(t *testing.T) {
+		fullUpper := strings.Repeat("ABCDEF01", 8)
+		fullLower := strings.ToLower(fullUpper)
 		got, err := ValidateBatchUpdateContainerRefs([]string{
-			"sonarr", "plex", "sonarr", "aaaaaaaaaaaa", "radarr", "plex", "aaaaaaaaaaaa",
+			"sonarr", "plex", "sonarr", "ABC123DEF456", "radarr", "plex", "abc123def456", fullUpper, fullLower, // pragma: allowlist secret
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		want := []string{"sonarr", "plex", "aaaaaaaaaaaa", "radarr"}
+		want := []string{"sonarr", "plex", "abc123def456", "radarr", fullLower} // pragma: allowlist secret
 		if !slices.Equal(got, want) {
 			t.Fatalf("got %v, want %v", got, want)
 		}
@@ -290,5 +294,136 @@ func TestUpdateContainersForceRecreatesUpToDate(t *testing.T) {
 	}
 	if len(res.Results) != 1 || !res.Results[0].Recreated {
 		t.Fatalf("expected recreated result, got %+v", res.Results)
+	}
+}
+
+func TestUpdateContainersDeduplicatesIDAndNameAliases(t *testing.T) {
+	const (
+		plexShortID = "123456abcdef"                                                     // pragma: allowlist secret
+		plexFullID  = "123456abcdef123456abcdef123456abcdef123456abcdef123456abcdef1234" // pragma: allowlist secret
+	)
+
+	for _, tc := range []struct {
+		name string
+		refs []string
+	}{
+		{name: "short ID then name", refs: []string{plexShortID, "plex"}},
+		{name: "name then short ID", refs: []string{"plex", plexShortID}},
+		{name: "uppercase short ID then name", refs: []string{strings.ToUpper(plexShortID), "plex"}},
+		{name: "name then full ID", refs: []string{"plex", plexFullID}},
+		{name: "full ID then short ID then name", refs: []string{plexFullID, plexShortID, "plex"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pullCalls atomic.Int32
+			var createCalls atomic.Int32
+			var recreated atomic.Bool
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+				switch {
+				case path == "/_ping":
+					w.Header().Set("API-Version", "1.56")
+				case path == "/containers/plex/json":
+					id := plexFullID
+					if recreated.Load() {
+						id = "999999abcdef999999abcdef999999abcdef999999abcdef999999abcdef9999" // pragma: allowlist secret
+					}
+					_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/plex","Image":"sha256:same","Config":{"Image":"plex:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, id)
+				case path == "/containers/"+plexShortID+"/json" || path == "/containers/"+plexFullID+"/json":
+					if recreated.Load() {
+						w.WriteHeader(http.StatusNotFound)
+						_, _ = fmt.Fprint(w, `{"message":"No such container"}`)
+						return
+					}
+					_, _ = fmt.Fprintf(w, `{"Id":%q,"Name":"/plex","Image":"sha256:same","Config":{"Image":"plex:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, plexFullID)
+				case path == "/images/sha256:same/json" || path == "/images/plex:latest/json":
+					_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+				case path == "/images/create":
+					pullCalls.Add(1)
+					_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+				case strings.HasSuffix(path, "/rename") || strings.HasSuffix(path, "/update"):
+					_, _ = fmt.Fprint(w, `{"Warnings":[]}`)
+				case path == "/containers/create":
+					createCalls.Add(1)
+					recreated.Store(true)
+					w.WriteHeader(http.StatusCreated)
+					_, _ = fmt.Fprint(w, `{"Id":"999999abcdef999999abcdef999999abcdef999999abcdef999999abcdef9999"}`)
+				case r.Method == http.MethodDelete && strings.HasPrefix(path, "/containers/"):
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+			t.Setenv("DOCKER_HOST", srv.URL)
+
+			dc := NewDockerController()
+			defer dc.Close() //nolint:errcheck
+
+			res, err := dc.UpdateContainers(context.Background(), tc.refs, true)
+			if err != nil {
+				t.Fatalf("UpdateContainers(%v) error = %v", tc.refs, err)
+			}
+			if res.Succeeded != 1 || res.Failed != 0 || res.Skipped != 0 || len(res.Results) != 1 {
+				t.Fatalf("counts = (succeeded=%d, failed=%d, skipped=%d, len=%d), want (1, 0, 0, 1); results=%+v",
+					res.Succeeded, res.Failed, res.Skipped, len(res.Results), res.Results)
+			}
+			if pullCalls.Load() != 1 || createCalls.Load() != 1 {
+				t.Fatalf("pullCalls=%d createCalls=%d, want 1, 1 (must not double-recreate alias)", pullCalls.Load(), createCalls.Load())
+			}
+		})
+	}
+}
+
+func TestUpdateContainersCancelsMidBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var inspected []string
+	var mu sync.Mutex
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		path := strings.TrimPrefix(r.URL.Path, "/v1.56")
+		switch {
+		case path == "/_ping":
+			w.Header().Set("API-Version", "1.56")
+		case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
+			name := strings.TrimSuffix(strings.TrimPrefix(path, "/containers/"), "/json")
+			mu.Lock()
+			if len(inspected) == 0 || inspected[len(inspected)-1] != name {
+				inspected = append(inspected, name)
+			}
+			mu.Unlock()
+			_, _ = fmt.Fprintf(w, `{"Id":"%s000000000001","Name":"/%s","Image":"sha256:same","Config":{"Image":"redis:latest"},"State":{"Running":false},"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, name, name)
+		case path == "/images/sha256:same/json" || path == "/images/redis:latest/json":
+			_, _ = fmt.Fprint(w, `{"Id":"sha256:same"}`)
+		case path == "/images/create":
+			// Cancel context during the first container's pull so subsequent containers must not run.
+			cancel()
+			_, _ = fmt.Fprintln(w, `{"status":"pulled"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	defer dc.Close() //nolint:errcheck
+
+	res, err := dc.UpdateContainers(ctx, []string{"app1", "app2", "app3", "app4"}, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("UpdateContainers() err = %v, want context.Canceled (res=%+v)", err, res)
+	}
+	if res != nil {
+		t.Fatalf("expected nil result on cancellation, got %+v", res)
+	}
+	mu.Lock()
+	gotInspected := slices.Clone(inspected)
+	mu.Unlock()
+	if !slices.Equal(gotInspected, []string{"app1"}) {
+		t.Fatalf("inspected containers = %v, want only [app1]", gotInspected)
 	}
 }

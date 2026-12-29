@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/moby/moby/api/types/container"
 
@@ -18,10 +19,10 @@ import (
 )
 
 const (
-	dockerWebUILabel  = "net.unraid.docker.webui"
-	maxCachedTemplate = 1024
-	maxTemplateURLLen = 2048
-	maxTemplateShell  = 64
+	dockerWebUILabel   = "net.unraid.docker.webui"
+	maxCachedTemplate  = 1024
+	maxContainerURLLen = 2048
+	maxTemplateShell   = 64
 )
 
 var (
@@ -151,6 +152,22 @@ func EnrichContainerFromTemplates(
 	if templatesDir != "" && info.ComposeProject == "" && info.Name != "" {
 		entry, hasTemplate = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
 	}
+	EnrichContainerFromTemplateEntry(info, labels, entry, hasTemplate, lanIPFn)
+}
+
+// EnrichContainerFromTemplateEntry populates management origin, orphan status,
+// and validated native DockerMan template metadata on info from a pre-resolved
+// template lookup result without re-walking the templates directory.
+func EnrichContainerFromTemplateEntry(
+	info *dto.ContainerInfo,
+	labels map[string]string,
+	entry usertemplate.Entry,
+	hasTemplate bool,
+	lanIPFn func() string,
+) {
+	if info == nil {
+		return
+	}
 	getLANIP := func() string {
 		if lanIPFn == nil {
 			return ""
@@ -203,9 +220,9 @@ func applyDockerTemplateMetadata(
 			}
 		}
 
-		info.SupportURL = validateTemplateHTTPURL(singleTemplateElement(tpl.Supports))
-		info.ProjectURL = validateTemplateHTTPURL(singleTemplateElement(tpl.Projects))
-		info.RegistryURL = validateTemplateHTTPURL(singleTemplateElement(tpl.Registries))
+		info.SupportURL = validateContainerHTTPURL(singleTemplateElement(tpl.Supports))
+		info.ProjectURL = validateContainerHTTPURL(singleTemplateElement(tpl.Projects))
+		info.RegistryURL = validateContainerHTTPURL(singleTemplateElement(tpl.Registries))
 		info.Shell = sanitizeTemplateShell(singleTemplateElement(tpl.Shells))
 	default:
 		info.ManagedBy = dto.ContainerManagedByOther
@@ -225,7 +242,7 @@ func singleTemplateElement(values []string) string {
 
 func resolveWebUIURL(raw string, info *dto.ContainerInfo, networkMode string, getLANIP func() string) string {
 	resolved := strings.TrimSpace(raw)
-	if resolved == "" || len(resolved) > maxTemplateURLLen {
+	if resolved == "" || len(resolved) > maxContainerURLLen {
 		return ""
 	}
 
@@ -268,7 +285,7 @@ func resolveWebUIURL(raw string, info *dto.ContainerInfo, networkMode string, ge
 		}
 	}
 
-	return validateTemplateHTTPURL(resolved)
+	return validateContainerHTTPURL(resolved)
 }
 
 func resolveContainerHostPort(info *dto.ContainerInfo, networkMode string, containerPort int) (int, bool) {
@@ -325,24 +342,32 @@ func resolveContainerHostPort(info *dto.ContainerInfo, networkMode string, conta
 	return 0, false
 }
 
-// validateTemplateHTTPURL strictly validates an exposed container URL:
-// only http/https schemes, non-empty valid host, valid optional port,
-// no embedded credentials, no control/unsafe characters, and no unresolved
-// DockerMan placeholders.
-func validateTemplateHTTPURL(raw string) string {
-	value := strings.TrimSpace(raw)
-	if value == "" || len(value) > maxTemplateURLLen {
+// validateContainerHTTPURL strictly validates an exposed container HTTP/HTTPS URL
+// (shared by DockerMan templates and Tailscale WebUI labels):
+//   - trimmed length <= maxContainerURLLen (2048)
+//   - no Unicode control or whitespace characters
+//   - no unsafe quote/HTML/escape characters (" ' < > ` \)
+//   - no unresolved Unraid placeholders ([ip], [port:, [hostname], [magicdns], case-insensitive)
+//   - only http/https schemes, no opaque URI, no embedded credentials
+//   - non-empty host, no bracketed non-IP hosts (e.g. [hostname]), valid optional port 1..65535
+func validateContainerHTTPURL(raw string) string {
+	value := strings.Trim(raw, " ")
+	if value == "" || len(value) > maxContainerURLLen {
 		return ""
 	}
-	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return ""
-		}
-	}
-	if strings.ContainsAny(value, " \t\r\n\"'<>`\\") {
+	if strings.IndexFunc(value, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.IsSpace(r)
+	}) >= 0 {
 		return ""
 	}
-	if strings.Contains(value, "[IP]") || strings.Contains(value, "[PORT:") {
+	if strings.ContainsAny(value, "\"'<>`\\") {
+		return ""
+	}
+	lower := strings.ToLower(value)
+	if strings.Contains(lower, "[ip]") ||
+		strings.Contains(lower, "[port:") ||
+		strings.Contains(lower, "[hostname]") ||
+		strings.Contains(lower, "[magicdns]") {
 		return ""
 	}
 
@@ -350,7 +375,8 @@ func validateTemplateHTTPURL(raw string) string {
 	if err != nil || parsed.Opaque != "" || parsed.User != nil {
 		return ""
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return ""
 	}
 	host := parsed.Hostname()

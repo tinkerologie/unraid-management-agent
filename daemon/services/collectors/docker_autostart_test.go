@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -164,6 +165,37 @@ func TestReadAutostartEntries_MissingAndOversized(t *testing.T) {
 		_, err := ParseAutostartEntries(bytes.NewReader(oversized))
 		if err == nil {
 			t.Fatal("expected error for oversized autostart file, got nil")
+		}
+	})
+
+	t.Run("rejects symlink, directory, and FIFO without blocking", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "real-autostart")
+		if err := os.WriteFile(target, []byte("plex 10\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "symlink-autostart")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadAutostartEntries(link); err == nil {
+			t.Fatal("expected error reading symlinked autostart file, got nil")
+		}
+
+		subDir := filepath.Join(dir, "dir-autostart")
+		if err := os.Mkdir(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadAutostartEntries(subDir); err == nil {
+			t.Fatal("expected error reading directory as autostart file, got nil")
+		}
+
+		fifoPath := filepath.Join(dir, "fifo-autostart")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		if _, err := ReadAutostartEntries(fifoPath); err == nil {
+			t.Fatal("expected error reading FIFO as autostart file, got nil")
 		}
 	})
 }

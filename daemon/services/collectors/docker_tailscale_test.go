@@ -276,6 +276,20 @@ func TestResolveTailscaleWebUIURLValidation(t *testing.T) {
 		{"expand via dnsName", "https://[hostname][magicdns]/ui", "vikunja.tail12345.ts.net", "vikunja", "tail12345.ts.net", "https://vikunja.tail12345.ts.net/ui"},
 		{"expand via hostname and magicDNS", "https://[hostname][magicdns]:8443", "", "vikunja", "tail12345.ts.net", "https://vikunja.tail12345.ts.net:8443"},
 		{"unresolved placeholder rejected", "https://[hostname][magicdns]", "", "", "", ""},
+		{"unresolved bracketed hostname port rejected", "https://[hostname]:8443/ui", "", "", "", ""},
+		{"unresolved magicdns rejected", "https://[magicdns]", "", "", "", ""},
+		{"arbitrary bracketed non-IP host rejected", "https://[notanip]:8443/ui", "", "", "", ""},
+		{"uppercase placeholder rejected", "https://[HOSTNAME]/ui", "", "", "", ""},
+		{"stdout hostname path/query injection rejected", "https://[hostname][magicdns]/ui", "", "attacker.example/phish?", "tail12345.ts.net", ""},
+		{"stdout dnsName fragment injection rejected", "https://[hostname][magicdns]/ui", "attacker.example#", "plex", "tail12345.ts.net", ""},
+		{"stdout magicdns path injection rejected", "https://[hostname][magicdns]/ui", "", "plex", "evil.example/path", ""},
+		{"stdout double-dot dns rejected", "https://[hostname][magicdns]/ui", "evil..example", "", "", ""},
+		{"port zero rejected", "https://plex.tail12345.ts.net:0/ui", "", "", "", ""},
+		{"port out of range rejected", "https://plex.tail12345.ts.net:99999/ui", "", "", "", ""},
+		{"backslash rejected", `https://plex.tail12345.ts.net\evil`, "", "", "", ""},
+		{"unicode nbsp rejected", "https://plex.tail12345.ts.net/\u00a0ui", "", "", "", ""},
+		{"unicode control char rejected", "https://plex.tail12345.ts.net/\u0085ui", "", "", "", ""},
+		{"quote and html chars rejected", `https://plex.tail12345.ts.net/<script>`, "", "", "", ""},
 		{"embedded user pass rejected", "https://admin:secret@plex.tail12345.ts.net", "", "", "", ""}, // pragma: allowlist secret
 		{"embedded user only rejected", "https://token@plex.tail12345.ts.net", "", "", "", ""},
 		{"empty userinfo rejected", "https://@plex.tail12345.ts.net", "", "", "", ""},
@@ -943,5 +957,203 @@ func TestDockerCollectorTailscaleOversizedStderrRejected(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Docker refresh did not publish")
+	}
+}
+
+func TestDockerCollectorTailscaleEnvOnlyPreservedAfterStop(t *testing.T) {
+	const envOnlyID = "9999888877776666"
+	var (
+		running      atomic.Bool
+		execCount    atomic.Int32
+		inspectCount atomic.Int32
+	)
+	running.Store(true)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			w.Header().Set("API-Version", "1.56")
+			w.WriteHeader(http.StatusOK)
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			w.Header().Set("Content-Type", "application/json")
+			state := "exited"
+			if running.Load() {
+				state = "running"
+			}
+			// No Tailscale labels — detection relies solely on TAILSCALE_STATE_DIR env var.
+			_, _ = fmt.Fprintf(w, `[{"Id":"%s","Names":["/env-only-ts"],"State":"%s","Labels":{}}]`, envOnlyID, state)
+		case strings.HasSuffix(r.URL.Path, "/"+envOnlyID+"/json"):
+			inspectCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			state := "exited"
+			if running.Load() {
+				state = "running"
+			}
+			_, _ = fmt.Fprintf(w, `{"Id":"%s","Config":{"Labels":{},"Env":["TAILSCALE_STATE_DIR=/config/.tailscale_state"]},"HostConfig":{"Memory":536870912},"State":{"Status":"%s"}}`, envOnlyID, state)
+		case strings.HasSuffix(r.URL.Path, "/exec"):
+			execCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"Id":"exec-env-only"}`)
+		case strings.Contains(r.URL.Path, "/exec/exec-env-only/start"):
+			writeHijackedMultiplexed(w, r, `{"Version":"1.80.3","BackendState":"Running","Self":{"Online":true,"HostName":"env-only-ts"}}`, "")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("DOCKER_HOST", strings.Replace(server.URL, "http://", "tcp://", 1))
+
+	hub := domain.NewEventBus(10)
+	sub := hub.Sub(constants.TopicContainerListUpdate.Name)
+	t.Cleanup(func() { hub.Unsub(sub) })
+
+	collector := NewDockerCollector(&domain.Context{Hub: hub}, nil)
+	t.Cleanup(collector.Close)
+
+	// Cycle 1: running -> inspects, probes via exec, records tailscaleEnabled in memoryCaps cache.
+	if err := collector.Refresh(t.Context()); err != nil {
+		t.Fatalf("first Refresh() error = %v", err)
+	}
+	first := (<-sub).([]*dto.ContainerInfo)[0]
+	if !first.TailscaleEnabled || first.Tailscale == nil || !first.Tailscale.Online {
+		t.Fatalf("running cycle unexpected: enabled=%t ts=%+v", first.TailscaleEnabled, first.Tailscale)
+	}
+	if execCount.Load() != 1 || inspectCount.Load() != 1 {
+		t.Fatalf("running cycle counts: exec=%d inspect=%d, want 1, 1", execCount.Load(), inspectCount.Load())
+	}
+
+	// Cycle 2: container stops -> must retain TailscaleEnabled=true from cache without exec or re-inspect.
+	running.Store(false)
+	if err := collector.Refresh(t.Context()); err != nil {
+		t.Fatalf("second Refresh() error = %v", err)
+	}
+	second := (<-sub).([]*dto.ContainerInfo)[0]
+	if !second.TailscaleEnabled {
+		t.Fatalf("stopped TAILSCALE_STATE_DIR-only container lost TailscaleEnabled=true after stopping")
+	}
+	if second.Tailscale != nil {
+		t.Fatalf("stopped container must not emit live Tailscale status, got %+v", second.Tailscale)
+	}
+	if execCount.Load() != 1 {
+		t.Fatalf("stopped container must not invoke docker exec, execCount=%d", execCount.Load())
+	}
+	if inspectCount.Load() != 1 {
+		t.Fatalf("expected stopped container within TTL to reuse cached cap without re-inspect, inspectCount=%d", inspectCount.Load())
+	}
+}
+
+func TestTailscaleProberRecoversFromWorkerPanic(t *testing.T) {
+	prober := newTailscaleProber()
+	prober.maxConcurrency = 1 // ensures a leaked semaphore slot would deadlock subsequent targets
+	prober.execFn = func(_ context.Context, _ *client.Client, containerID string) ([]byte, error) {
+		if containerID == "panic-id" {
+			panic("simulated tailscale probe panic")
+		}
+		return fmt.Appendf(nil, `{"Version":"1.80.3","BackendState":"Running","Self":{"Online":true,"HostName":%q}}`, containerID), nil
+	}
+
+	cPanic := &dto.ContainerInfo{FullID: "panic-id", ID: "panic-id", TailscaleEnabled: true}
+	cHealthy := &dto.ContainerInfo{FullID: "healthy-id", ID: "healthy-id", TailscaleEnabled: true}
+
+	if err := prober.probeAll(t.Context(), nil, []tailscaleProbeTarget{
+		{cont: cPanic},
+		{cont: cHealthy},
+	}); err != nil {
+		t.Fatalf("probeAll() error = %v", err)
+	}
+	if cPanic.Tailscale != nil {
+		t.Fatalf("panicking probe should leave Tailscale nil, got %+v", cPanic.Tailscale)
+	}
+	if cHealthy.Tailscale == nil || !cHealthy.Tailscale.Online || cHealthy.Tailscale.Hostname != "healthy-id" {
+		t.Fatalf("healthy sibling failed after worker panic: %+v", cHealthy.Tailscale)
+	}
+}
+
+func TestParseTailscaleStatusBoundsAndSanitizesUntrustedFields(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	huge := strings.Repeat("x", 500)
+	ips := make([]string, 0, 80)
+	ips = append(ips, "not-an-ip", "999.999.999.999", "100.64.0.1/32", "evil\n100.64.0.2")
+	for i := range 75 {
+		ips = append(ips, fmt.Sprintf("100.64.1.%d", i+1))
+	}
+	routes := make([]string, 0, 80)
+	routes = append(routes, "not-a-cidr", "10.0.0.1", "10.0.0.0/99")
+	for i := range 75 {
+		routes = append(routes, fmt.Sprintf("10.%d.0.0/24", i+1))
+	}
+	exitIPs := make([]string, 0, 80)
+	exitIPs = append(exitIPs, "bogus", "bad/cidr")
+	for i := range 75 {
+		exitIPs = append(exitIPs, fmt.Sprintf("100.64.2.%d/32", i+1))
+	}
+
+	payload, err := json.Marshal(map[string]any{
+		"Version":      "1.80.3\x00\x1b[31m" + huge,
+		"BackendState": "Running\r\n",
+		"Self": map[string]any{
+			"Online":        true,
+			"HostName":      "host\x00\n" + huge,
+			"DNSName":       "dns\x1bname." + huge + ".",
+			"Relay":         "nyc\x07" + huge,
+			"TailscaleIPs":  ips,
+			"PrimaryRoutes": routes,
+		},
+		"ExitNodeStatus": map[string]any{
+			"ID":           "exit\x00" + huge,
+			"Online":       true,
+			"TailscaleIPs": exitIPs,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := parseTailscaleStatus(payload, map[string]string{
+		tailscaleWebUILabel: "https://[hostname][magicdns]/ui",
+	}, now)
+	if err != nil {
+		t.Fatalf("parseTailscaleStatus() error = %v", err)
+	}
+
+	for name, val := range map[string]string{
+		"Version":        got.Version,
+		"BackendState":   got.BackendState,
+		"Hostname":       got.Hostname,
+		"DNSName":        got.DNSName,
+		"Relay":          got.Relay,
+		"ExitNodeStatus": got.ExitNodeStatus.ID,
+	} {
+		if len(val) > maxTailscaleFieldLen {
+			t.Errorf("%s length = %d, exceeds max %d", name, len(val), maxTailscaleFieldLen)
+		}
+		if strings.ContainsAny(val, "\x00\x07\x1b\r\n") {
+			t.Errorf("%s retained control characters: %q", name, val)
+		}
+	}
+	if got.BackendState != "Running" || !got.Online {
+		t.Errorf("sanitized BackendState=%q Online=%t, want Running/true", got.BackendState, got.Online)
+	}
+	if got.WebUIURL != "" {
+		t.Errorf("control-char DNSName/HostName must not produce WebUIURL, got %q", got.WebUIURL)
+	}
+	if len(got.TailscaleIPs) != maxTailscaleSliceLen {
+		t.Fatalf("len(TailscaleIPs) = %d, want %d", len(got.TailscaleIPs), maxTailscaleSliceLen)
+	}
+	if got.TailscaleIPs[0] != "100.64.1.1" {
+		t.Errorf("first valid TailscaleIP = %q, want 100.64.1.1", got.TailscaleIPs[0])
+	}
+	if len(got.PrimaryRoutes) != maxTailscaleSliceLen {
+		t.Fatalf("len(PrimaryRoutes) = %d, want %d", len(got.PrimaryRoutes), maxTailscaleSliceLen)
+	}
+	if got.PrimaryRoutes[0] != "10.1.0.0/24" {
+		t.Errorf("first valid PrimaryRoute = %q, want 10.1.0.0/24", got.PrimaryRoutes[0])
+	}
+	if len(got.ExitNodeStatus.TailscaleIPs) != maxTailscaleSliceLen {
+		t.Fatalf("len(ExitNodeStatus.TailscaleIPs) = %d, want %d", len(got.ExitNodeStatus.TailscaleIPs), maxTailscaleSliceLen)
+	}
+	if got.ExitNodeStatus.TailscaleIPs[0] != "100.64.2.1/32" {
+		t.Errorf("first valid ExitNodeStatus.TailscaleIPs = %q, want 100.64.2.1/32", got.ExitNodeStatus.TailscaleIPs[0])
 	}
 }

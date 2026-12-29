@@ -14,7 +14,9 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/communityapps"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/usertemplate"
 )
 
 // dockerDetailLANIPFn resolves the server's primary LAN IP for WebUI placeholder
@@ -31,13 +33,25 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 		return nil, err
 	}
 	info, inspected := live.info, live.inspected
+	name := strings.TrimPrefix(inspected.Name, "/")
 	lib.ApplyComposeMetadata(&info, inspected.Config.Labels)
-	if live.fromInspect || info.ManagedBy == "" {
-		templatesDir := ""
-		if live.local {
-			templatesDir = s.dockerUserTemplatesDir()
+
+	// Walk the native DockerMan templates directory at most once on cache-miss
+	// and reuse the matched template for both metadata enrichment and CatalogLink.
+	needTemplateEnrich := live.fromInspect || info.ManagedBy == ""
+	var (
+		tplEntry    usertemplate.Entry
+		hasTemplate bool
+		tplLookedUp bool
+	)
+	if live.local && needTemplateEnrich && info.ComposeProject == "" && info.Name != "" {
+		if templatesDir := s.dockerUserTemplatesDir(); templatesDir != "" {
+			tplEntry, hasTemplate = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
+			tplLookedUp = true
 		}
-		collectors.EnrichContainerFromTemplates(ctx, &info, inspected.Config.Labels, templatesDir, dockerDetailLANIPFn)
+	}
+	if needTemplateEnrich {
+		collectors.EnrichContainerFromTemplateEntry(&info, inspected.Config.Labels, tplEntry, hasTemplate, dockerDetailLANIPFn)
 	}
 
 	health := controllers.ExtractContainerHealth(inspected.State)
@@ -47,7 +61,11 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	}
 	// Native user templates describe containers on this host.
 	if live.local {
-		detail.CatalogLink = s.communityAppsService.InstalledCatalogLink(ctx, strings.TrimPrefix(inspected.Name, "/"), inspected.Config.Labels)
+		if tplLookedUp {
+			detail.CatalogLink = communityapps.CatalogLinkFromTemplate(tplEntry.Template, hasTemplate, inspected.Config.Labels)
+		} else if s.communityAppsService != nil {
+			detail.CatalogLink = s.communityAppsService.InstalledCatalogLink(ctx, name, inspected.Config.Labels)
+		}
 	}
 	return detail, nil
 }
@@ -95,7 +113,7 @@ func (s *Server) liveDockerContainer(ctx context.Context, ref string) (*liveCont
 		return nil, fmt.Errorf("incomplete container information from Docker")
 	}
 
-	live := &liveContainer{inspected: inspected, local: strings.HasPrefix(engine.DaemonHost(), "unix://")}
+	live := &liveContainer{inspected: inspected, local: lib.IsLocalDockerHost(engine.DaemonHost())}
 	for _, cached := range s.GetDockerCache() {
 		if cached.FullID == inspected.ID && cached.Name == name && cached.State == string(inspected.State.Status) {
 			live.info = cached
@@ -105,7 +123,9 @@ func (s *Server) liveDockerContainer(ctx context.Context, ref string) (*liveCont
 	if live.info.ID == "" {
 		live.info = collectors.DockerContainerInfoFromInspect(inspected)
 		live.info.ResourceIcon = s.resourceIcons.Docker(name, inspected.Config.Labels)
-		collectors.ApplyDockerAutostartInfo(&live.info)
+		if live.local {
+			collectors.ApplyDockerAutostartInfo(&live.info)
+		}
 		live.fromInspect = true
 	}
 	return live, nil

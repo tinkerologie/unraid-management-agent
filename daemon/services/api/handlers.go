@@ -620,23 +620,7 @@ func (s *Server) handleDockerAutostart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.ContainerAutostartRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   fmt.Sprintf("Invalid request body: %v", err),
-			Timestamp: time.Now(),
-		})
-		return
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		respondJSON(w, http.StatusBadRequest, dto.Response{
-			Success:   false,
-			Message:   "Invalid request body: unexpected trailing data",
-			Timestamp: time.Now(),
-		})
+	if !decodeStrictJSON(w, r, &req) {
 		return
 	}
 
@@ -654,7 +638,7 @@ func (s *Server) handleDockerAutostart(w http.ResponseWriter, r *http.Request) {
 	controller := controllers.NewDockerController()
 	defer controller.Close() //nolint:errcheck
 
-	if err := controller.SetAutostartWithWait(containerID, req.Enabled, req.WaitSeconds); err != nil {
+	if err := controller.SetAutostartWithWait(r.Context(), containerID, req.Enabled, req.WaitSeconds); err != nil {
 		status := controllers.HTTPStatusCode(err)
 		msg := controllers.PublicUpdateErrorMessage(err, "Failed to update autostart")
 		logger.Error("Failed to set autostart for container %s (status=%d): %v", containerID, status, err)

@@ -5,14 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 // isLocalDockerDaemon reports whether daemonHost addresses a local Unix Docker
-// socket (or the empty default local socket). Remote transports (tcp://,
-// http://, https://, ssh://, etc.) return false so host filesystem reads are skipped.
+// socket (or the empty default local socket). Delegates to lib.IsLocalDockerHost.
 func isLocalDockerDaemon(daemonHost string) bool {
-	trimmed := strings.TrimSpace(daemonHost)
-	return trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "unix://")
+	return lib.IsLocalDockerHost(daemonHost)
 }
 
 // containerLogSizeBytes sums the primary Docker container log file at logPath

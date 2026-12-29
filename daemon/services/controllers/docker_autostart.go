@@ -72,7 +72,7 @@ func ValidateAutostartWaitSeconds(wait *int) error {
 // optionally configuring its post-start wait delay in seconds (0..3600).
 // When enabled is true and waitSeconds is nil, any existing wait delay is
 // preserved; passing waitSeconds = 0 explicitly clears the wait delay.
-func (dc *DockerController) SetAutostartWithWait(containerID string, enabled bool, waitSeconds *int) error {
+func (dc *DockerController) SetAutostartWithWait(ctx context.Context, containerID string, enabled bool, waitSeconds *int) error {
 	logger.Info("Docker: SetAutostart(%s, enabled=%v, wait_set=%v)", containerID, enabled, waitSeconds != nil)
 
 	if err := lib.ValidateContainerRef(containerID); err != nil {
@@ -87,10 +87,13 @@ func (dc *DockerController) SetAutostartWithWait(containerID string, enabled boo
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	_, name, err := dc.resolveContainerIdentity(ctx, containerID)
+	_, name, err := dc.resolveContainerIdentity(inspectCtx, containerID)
 	if err != nil {
 		return err
 	}
@@ -403,9 +406,21 @@ func modifyAutostartFileWithWait(path, containerName string, enabled bool, waitS
 }
 
 // writeAutostartFileLocked writes lines atomically (CreateTemp + Chmod + Write +
-// Sync + Close + Rename) preserving existing file permissions or defaulting to 0644.
-// When lines is empty, it removes the autostart file cleanly (ignoring ErrNotExist).
+// Sync + Close + Rename) rejecting symlinks and non-regular files via os.Lstat,
+// and masking preserved permissions with (perm & 0o644) | 0o600 (defaulting to
+// 0644). When lines is empty, it removes a regular autostart file cleanly
+// (ignoring ErrNotExist).
 func writeAutostartFileLocked(path string, lines []autostartLine) (bool, error) {
+	perm := os.FileMode(0o644)
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return false, fmt.Errorf("refusing to modify non-regular autostart file %s (mode %s)", path, info.Mode())
+		}
+		perm = (info.Mode().Perm() & 0o644) | 0o600
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("failed to inspect autostart file %s: %w", path, err)
+	}
+
 	if len(lines) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return false, fmt.Errorf("failed to remove empty autostart file %s: %w", path, err)
@@ -421,11 +436,6 @@ func writeAutostartFileLocked(path string, lines []autostartLine) (bool, error) 
 			sb.WriteString(line.name)
 			sb.WriteByte('\n')
 		}
-	}
-
-	perm := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
-		perm = info.Mode().Perm()
 	}
 
 	dir := filepath.Dir(path)

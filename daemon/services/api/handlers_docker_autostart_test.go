@@ -21,6 +21,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/communityapps"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/communityappstest"
 )
 
 type apiAutostartDockerEngine struct {
@@ -322,6 +323,10 @@ func TestDockerDetailInspectFallbackPopulatesAutostart(t *testing.T) {
 	if err := os.WriteFile(path, []byte("sonarr\nplex 25\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Use a local Unix Docker socket so live.local is true and host autostart metadata is read.
+	communityappstest.UseDockerInspectEngine(t, map[string]string{
+		"plex": `{"Id":"1111111111111111111111111111111111111111111111111111111111111111","Name":"/plex","State":{"Status":"running","Running":true,"StartedAt":"2026-05-01T00:00:00Z"},"Config":{"Image":"example/plex:latest"},"HostConfig":{}}`,
+	})
 
 	// Empty cache forces liveDockerContainer to use DockerContainerInfoFromInspect fallback.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex", nil)

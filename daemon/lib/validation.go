@@ -79,6 +79,14 @@ func ValidateContainerID(id string) error {
 	return errors.New("invalid container ID format: must be 12 or 64 hexadecimal characters")
 }
 
+// IsLocalDockerHost reports whether daemonHost addresses a local Unix Docker
+// socket (or the empty default local socket). Remote transports (tcp://,
+// http://, https://, ssh://, etc.) return false so host filesystem reads are skipped.
+func IsLocalDockerHost(daemonHost string) bool {
+	trimmed := strings.TrimSpace(daemonHost)
+	return trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "unix://")
+}
+
 // ValidateVMName validates a virtual machine name
 // Allows alphanumeric characters, spaces, hyphens, underscores, and dots
 // Maximum length: 253 characters (DNS hostname limit)

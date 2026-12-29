@@ -316,3 +316,79 @@ func TestHandleDockerBatchUpdate_AuthAndWriteLock(t *testing.T) {
 		}
 	})
 }
+
+func TestHandleDockerBatchUpdate_SlowLorisBodyRespectsReadTimeout(t *testing.T) {
+	ctx := &domain.Context{
+		Hub:    domain.NewEventBus(16),
+		Config: domain.Config{AllowUnauthenticatedWrites: true},
+	}
+	s := NewServer(ctx)
+	defer s.Stop()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpSrv := &http.Server{
+		Handler:      s.router,
+		ReadTimeout:  80 * time.Millisecond,
+		WriteTimeout: 80 * time.Millisecond,
+	}
+	go func() { _ = httpSrv.Serve(ln) }()
+	defer func() { _ = httpSrv.Close() }()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	// Send headers claiming 100 bytes of body, then stall after 14 bytes.
+	// ReadTimeout must terminate decoding rather than hanging indefinitely.
+	_, err = fmt.Fprint(conn, "POST /api/v1/docker/update HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"containers\":")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 512)
+	start := time.Now()
+	n, readErr := conn.Read(buf)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("slow-loris body took %v, expected ReadTimeout (~80ms) to abort", elapsed)
+	}
+	if n > 0 && !strings.Contains(string(buf[:n]), "400 Bad Request") {
+		t.Fatalf("unexpected response for timed-out body: %q", string(buf[:n]))
+	}
+	if n == 0 && readErr == nil {
+		t.Fatal("expected HTTP 400 or closed connection after ReadTimeout")
+	}
+}
+
+func TestHandleDockerBatchUpdate_CanceledContextAndNilBody(t *testing.T) {
+	s, _ := setupTestServer()
+	defer s.Stop()
+
+	t.Run("nil request body returns 400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", nil)
+		req.Body = nil
+		rr := httptest.NewRecorder()
+		s.handleDockerBatchUpdate(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("nil body status = %d, want 400 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+
+	t.Run("canceled context returns 408 cleanly", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/docker/update", strings.NewReader(`{"containers":["app1","app2"]}`)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		s.router.ServeHTTP(rr, req)
+		if rr.Code != http.StatusRequestTimeout {
+			t.Fatalf("canceled request status = %d, want 408 (body=%s)", rr.Code, rr.Body.String())
+		}
+	})
+}

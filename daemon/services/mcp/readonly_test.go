@@ -39,6 +39,7 @@ func TestReadOnlyModeBlocksWriteTools(t *testing.T) {
 		// registerControlTools
 		{"container_action", map[string]any{"container_id": "abc", "action": "stop"}},
 		{"set_container_autostart", map[string]any{"container_id": "abc", "enabled": true}},
+		{"set_docker_autostart_order", map[string]any{"containers": []map[string]any{{"id": "abc", "auto_start": true}}}},
 		{"vm_action", map[string]any{"vm_name": "vm1", "action": "stop"}},
 		{"array_action", map[string]any{"action": "stop", "confirm": true}},
 		{"system_reboot", map[string]any{"confirm": true}},

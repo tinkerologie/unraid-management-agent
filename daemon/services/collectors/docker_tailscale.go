@@ -7,11 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
@@ -24,13 +25,15 @@ const (
 	tailscaleHostnameLabel = "net.unraid.docker.tailscale.hostname"
 	tailscaleWebUILabel    = "net.unraid.docker.tailscale.webui"
 	tailscaleStateDirEnv   = "TAILSCALE_STATE_DIR="
-	maxTailscaleURLLength  = 2048
 
 	tailscaleCacheTTL       = 60 * time.Second
 	tailscaleExecTimeout    = 3 * time.Second
 	tailscaleMaxConcurrency = 4
 	maxTailscaleStdoutBytes = 1 << 20 // 1 MiB stdout cap
 	maxTailscaleStreamBytes = 2 << 20 // 2 MiB total multiplexed stream cap
+	maxTailscaleFieldLen    = 256
+	maxTailscaleSliceLen    = 64
+	maxTailscaleDNSLen      = 253
 )
 
 var errTailscaleOutputTooLarge = errors.New("tailscale status output exceeds size limit")
@@ -137,6 +140,11 @@ func (p *tailscaleProber) probeAll(ctx context.Context, cli *client.Client, targ
 			defer func() {
 				<-sem
 				wg.Done()
+			}()
+			defer func() {
+				if r := recover(); r != nil {
+					logger.LogPanicWithStack("Docker Tailscale probe", r)
+				}
 			}()
 
 			status, ok := p.probeOne(ctx, cli, tgt)
@@ -335,29 +343,29 @@ func parseTailscaleStatus(data []byte, labels map[string]string, now time.Time) 
 		return nil, fmt.Errorf("decode tailscale status JSON: %w", err)
 	}
 
-	backendState := strings.TrimSpace(raw.BackendState)
+	backendState := sanitizeTailscaleField(raw.BackendState, maxTailscaleFieldLen)
 	needsAuth := strings.TrimSpace(raw.AuthURL) != "" ||
 		strings.EqualFold(backendState, "NeedsLogin") ||
 		strings.EqualFold(backendState, "NeedsMachineAuth")
 
 	status := &dto.ContainerTailscaleStatus{
-		Version:      strings.TrimSpace(raw.Version),
+		Version:      sanitizeTailscaleField(raw.Version, maxTailscaleFieldLen),
 		BackendState: backendState,
 		NeedsAuth:    needsAuth,
 	}
 
+	rawDNSName := ""
+	rawHostName := ""
 	if raw.Self != nil {
+		rawDNSName = raw.Self.DNSName
+		rawHostName = raw.Self.HostName
 		status.Online = raw.Self.Online && (backendState == "" || strings.EqualFold(backendState, "Running"))
-		status.Hostname = strings.TrimSpace(raw.Self.HostName)
-		status.DNSName = strings.TrimSuffix(strings.TrimSpace(raw.Self.DNSName), ".")
-		status.Relay = strings.TrimSpace(raw.Self.Relay)
+		status.Hostname = sanitizeTailscaleField(raw.Self.HostName, maxTailscaleFieldLen)
+		status.DNSName = strings.TrimSuffix(sanitizeTailscaleField(raw.Self.DNSName, maxTailscaleFieldLen), ".")
+		status.Relay = sanitizeTailscaleField(raw.Self.Relay, maxTailscaleFieldLen)
 		status.IsExitNode = raw.Self.ExitNodeOption || raw.Self.ExitNode
-		if len(raw.Self.TailscaleIPs) > 0 {
-			status.TailscaleIPs = append([]string(nil), raw.Self.TailscaleIPs...)
-		}
-		if len(raw.Self.PrimaryRoutes) > 0 {
-			status.PrimaryRoutes = append([]string(nil), raw.Self.PrimaryRoutes...)
-		}
+		status.TailscaleIPs = sanitizeTailscaleIPs(raw.Self.TailscaleIPs)
+		status.PrimaryRoutes = sanitizeTailscalePrefixes(raw.Self.PrimaryRoutes)
 		status.KeyExpired = raw.Self.Expired
 		if raw.Self.KeyExpiry != nil && !raw.Self.KeyExpiry.IsZero() {
 			expiry := raw.Self.KeyExpiry.UTC()
@@ -375,82 +383,183 @@ func parseTailscaleStatus(data []byte, labels map[string]string, now time.Time) 
 	}
 
 	if len(status.TailscaleIPs) == 0 && len(raw.TailscaleIPs) > 0 {
-		status.TailscaleIPs = append([]string(nil), raw.TailscaleIPs...)
+		status.TailscaleIPs = sanitizeTailscaleIPs(raw.TailscaleIPs)
 	}
 	if status.Hostname == "" {
-		status.Hostname = strings.TrimSpace(labels[tailscaleHostnameLabel])
+		status.Hostname = sanitizeTailscaleField(labels[tailscaleHostnameLabel], maxTailscaleFieldLen)
+	}
+	if strings.TrimSpace(rawHostName) == "" {
+		rawHostName = labels[tailscaleHostnameLabel]
 	}
 
 	if raw.ExitNodeStatus != nil {
 		exitStatus := &dto.ContainerTailscaleExitNodeStatus{
-			ID:     strings.TrimSpace(raw.ExitNodeStatus.ID),
-			Online: raw.ExitNodeStatus.Online,
-		}
-		if len(raw.ExitNodeStatus.TailscaleIPs) > 0 {
-			exitStatus.TailscaleIPs = append([]string(nil), raw.ExitNodeStatus.TailscaleIPs...)
+			ID:           sanitizeTailscaleField(raw.ExitNodeStatus.ID, maxTailscaleFieldLen),
+			Online:       raw.ExitNodeStatus.Online,
+			TailscaleIPs: sanitizeTailscaleExitNodeIPs(raw.ExitNodeStatus.TailscaleIPs),
 		}
 		status.ExitNodeStatus = exitStatus
 	}
 
-	magicDNSSuffix := strings.TrimSpace(raw.MagicDNSSuffix)
-	if magicDNSSuffix == "" && raw.CurrentTailnet != nil {
-		magicDNSSuffix = strings.TrimSpace(raw.CurrentTailnet.MagicDNSSuffix)
+	magicDNSSuffix := raw.MagicDNSSuffix
+	if strings.TrimSpace(magicDNSSuffix) == "" && raw.CurrentTailnet != nil {
+		magicDNSSuffix = raw.CurrentTailnet.MagicDNSSuffix
 	}
-	status.WebUIURL = resolveTailscaleWebUIURL(labels[tailscaleWebUILabel], status.DNSName, status.Hostname, magicDNSSuffix)
+	status.WebUIURL = resolveTailscaleWebUIURL(labels[tailscaleWebUILabel], rawDNSName, rawHostName, magicDNSSuffix)
 
 	return status, nil
 }
 
+// sanitizeTailscaleField trims whitespace, removes Unicode control characters,
+// and bounds the resulting UTF-8 string to maxBytes without splitting runes.
+func sanitizeTailscaleField(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, trimmed)
+	cleaned = strings.TrimSpace(cleaned)
+	if len(cleaned) <= maxBytes {
+		return cleaned
+	}
+	// Truncate on a valid UTF-8 rune boundary.
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(cleaned[end]) {
+		end--
+	}
+	return cleaned[:end]
+}
+
+func sanitizeTailscaleIPs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, entry := range raw {
+		if len(out) >= maxTailscaleSliceLen {
+			break
+		}
+		trimmed := strings.TrimSpace(entry)
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			out = append(out, addr.String())
+		}
+	}
+	return out
+}
+
+func sanitizeTailscalePrefixes(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, entry := range raw {
+		if len(out) >= maxTailscaleSliceLen {
+			break
+		}
+		trimmed := strings.TrimSpace(entry)
+		if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+			out = append(out, prefix.String())
+		}
+	}
+	return out
+}
+
+func sanitizeTailscaleExitNodeIPs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	for _, entry := range raw {
+		if len(out) >= maxTailscaleSliceLen {
+			break
+		}
+		trimmed := strings.TrimSpace(entry)
+		if prefix, err := netip.ParsePrefix(trimmed); err == nil {
+			out = append(out, prefix.String())
+		} else if addr, err := netip.ParseAddr(trimmed); err == nil {
+			out = append(out, addr.String())
+		}
+	}
+	return out
+}
+
+// isValidTailscaleDNSName validates a DNS hostname or MagicDNS suffix strictly
+// as RFC-1123 dot-separated labels (ASCII alphanumeric and '-', no leading or
+// trailing '.'/'-', no '..', no '/', '?', '#', '@', ':', '\', whitespace, or
+// control characters).
+func isValidTailscaleDNSName(s string) bool {
+	if s == "" || len(s) > maxTailscaleDNSLen {
+		return false
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for label := range strings.SplitSeq(s, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			ch := label[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if !isAlphaNum && ch != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // resolveTailscaleWebUIURL expands Unraid's Tailscale WebUI label placeholders
-// ([hostname], [magicdns]) and validates that the resulting URL uses http or
-// https with a non-empty host and no embedded credentials.
+// ([hostname], [magicdns]) after strictly validating DNS substitution inputs,
+// and validates the resulting URL with validateContainerHTTPURL.
 func resolveTailscaleWebUIURL(rawLabel, dnsName, hostname, magicDNSSuffix string) string {
 	value := strings.Trim(rawLabel, " ")
 	if value == "" {
 		return ""
 	}
 
-	dnsName = strings.TrimSuffix(strings.TrimSpace(dnsName), ".")
-	hostname = strings.TrimSpace(hostname)
-	magicDNSSuffix = strings.Trim(strings.TrimSpace(magicDNSSuffix), ".")
+	dnsName = strings.TrimSuffix(strings.Trim(dnsName, " "), ".")
+	hostname = strings.Trim(hostname, " ")
+	magicDNSSuffix = strings.Trim(strings.Trim(magicDNSSuffix, " "), ".")
 
 	if strings.Contains(value, "[hostname][magicdns]") {
-		fqdn := dnsName
-		if fqdn == "" && hostname != "" && magicDNSSuffix != "" {
+		var fqdn string
+		switch {
+		case dnsName != "":
+			if !isValidTailscaleDNSName(dnsName) {
+				return ""
+			}
+			fqdn = dnsName
+		case hostname != "" && magicDNSSuffix != "":
+			if !isValidTailscaleDNSName(hostname) || !isValidTailscaleDNSName(magicDNSSuffix) {
+				return ""
+			}
 			fqdn = hostname + "." + magicDNSSuffix
+		default:
+			return ""
 		}
-		if fqdn != "" {
-			value = strings.ReplaceAll(value, "[hostname][magicdns]", fqdn)
-		}
+		value = strings.ReplaceAll(value, "[hostname][magicdns]", fqdn)
 	}
-	if strings.Contains(value, "[hostname]") && hostname != "" {
+	if strings.Contains(value, "[hostname]") {
+		if !isValidTailscaleDNSName(hostname) {
+			return ""
+		}
 		value = strings.ReplaceAll(value, "[hostname]", hostname)
 	}
-	if strings.Contains(value, "[magicdns]") && magicDNSSuffix != "" {
+	if strings.Contains(value, "[magicdns]") {
+		if !isValidTailscaleDNSName(magicDNSSuffix) {
+			return ""
+		}
 		value = strings.ReplaceAll(value, "[magicdns]", "."+magicDNSSuffix)
 	}
 
-	return validateTailscaleWebUIURL(value)
-}
-
-func validateTailscaleWebUIURL(raw string) string {
-	value := strings.Trim(raw, " ")
-	if value == "" || len(value) > maxTailscaleURLLength ||
-		strings.IndexFunc(value, unicode.IsControl) >= 0 ||
-		strings.IndexFunc(value, unicode.IsSpace) >= 0 {
-		return ""
-	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.User != nil || parsed.Opaque != "" {
-		return ""
-	}
-	host := parsed.Hostname()
-	if host == "" || strings.ContainsAny(host, "[]") {
-		return ""
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return ""
-	}
-	return value
+	return validateContainerHTTPURL(value)
 }

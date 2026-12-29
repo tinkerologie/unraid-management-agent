@@ -101,7 +101,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := ctrl.SetAutostartWithWait("111111111111", false, nil); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "111111111111", false, nil); err != nil {
 			t.Fatalf("disable plex failed: %v", err)
 		}
 
@@ -121,7 +121,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := ctrl.SetAutostartWithWait("plex", true, nil); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, nil); err != nil {
 			t.Fatalf("enable plex failed: %v", err)
 		}
 
@@ -142,7 +142,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 		}
 
 		wait45 := 45
-		if err := ctrl.SetAutostartWithWait("plex", true, &wait45); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, &wait45); err != nil {
 			t.Fatalf("update wait failed: %v", err)
 		}
 		got, _ := os.ReadFile(path)
@@ -151,7 +151,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 		}
 
 		waitZero := 0
-		if err := ctrl.SetAutostartWithWait("plex", true, &waitZero); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, &waitZero); err != nil {
 			t.Fatalf("clear wait failed: %v", err)
 		}
 		got, _ = os.ReadFile(path)
@@ -167,7 +167,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 		}
 
 		waitMax := 3600
-		if err := ctrl.SetAutostartWithWait("plex", true, &waitMax); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, &waitMax); err != nil {
 			t.Fatalf("enable with wait=3600 failed: %v", err)
 		}
 		got, _ := os.ReadFile(path)
@@ -186,7 +186,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 	t.Run("creates new file with 0644 permissions", func(t *testing.T) {
 		path, ctrl := useFakeAutostartEnv(t)
 		wait15 := 15
-		if err := ctrl.SetAutostartWithWait("plex", true, &wait15); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, &wait15); err != nil {
 			t.Fatalf("enable on missing file failed: %v", err)
 		}
 		info, err := os.Stat(path)
@@ -203,7 +203,7 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 		if err := os.WriteFile(path, []byte("plex 20\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if err := ctrl.SetAutostartWithWait("plex", false, nil); err != nil {
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", false, nil); err != nil {
 			t.Fatalf("disable last failed: %v", err)
 		}
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -219,13 +219,13 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 
 		for _, bad := range []int{-1, 3601} {
 			w := bad
-			err := ctrl.SetAutostartWithWait("plex", true, &w)
+			err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, &w)
 			if err == nil || HTTPStatusCode(err) != http.StatusBadRequest {
 				t.Fatalf("wait=%d: got err=%v status=%d, want 400", bad, err, HTTPStatusCode(err))
 			}
 		}
 
-		err := ctrl.SetAutostartWithWait("missing-container", true, nil)
+		err := ctrl.SetAutostartWithWait(t.Context(), "missing-container", true, nil)
 		if err == nil || HTTPStatusCode(err) != http.StatusNotFound {
 			t.Fatalf("unknown container: got err=%v status=%d, want 404", err, HTTPStatusCode(err))
 		}
@@ -234,6 +234,68 @@ func TestSetAutostartWithWait_SingleContainer(t *testing.T) {
 		got, _ := os.ReadFile(path)
 		if string(got) != "plex 10\n" {
 			t.Fatalf("file was modified on error: %q", string(got))
+		}
+	})
+
+	t.Run("respects cancelled context", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if err := ctrl.SetAutostartWithWait(ctx, "plex", true, nil); err == nil {
+			t.Fatal("expected error for cancelled context, got nil")
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("autostart file must not be created on cancelled context, stat err = %v", err)
+		}
+	})
+
+	t.Run("rejects symlink target and masks overly permissive mode", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		outside := filepath.Join(t.TempDir(), "outside-target")
+		if err := os.WriteFile(outside, []byte("secret\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, path); err != nil {
+			t.Fatal(err)
+		}
+
+		// Both write and removal must refuse symlinks.
+		if _, err := ctrl.SetAutostartOrder(t.Context(), []dto.DockerAutostartEntry{
+			{ID: "plex", AutoStart: true},
+		}); err == nil {
+			t.Fatal("expected SetAutostartOrder write to reject symlink target")
+		}
+		if _, err := ctrl.SetAutostartOrder(t.Context(), []dto.DockerAutostartEntry{}); err == nil {
+			t.Fatal("expected SetAutostartOrder remove to reject symlink target")
+		}
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, nil); err == nil {
+			t.Fatal("expected SetAutostartWithWait to reject symlink target")
+		}
+		gotOutside, _ := os.ReadFile(outside)
+		if string(gotOutside) != "secret\n" {
+			t.Fatalf("symlink target was modified: %q", string(gotOutside))
+		}
+
+		// Replace symlink with an overly permissive 0777 regular file; write must mask to 0644.
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("sonarr\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.SetAutostartWithWait(t.Context(), "plex", true, nil); err != nil {
+			t.Fatalf("SetAutostartWithWait failed: %v", err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("masked mode = %o, want 0644", info.Mode().Perm())
 		}
 	})
 }
@@ -361,7 +423,7 @@ func TestSetAutostartOrder_BatchAtomic(t *testing.T) {
 			wg.Go(func() {
 				c := NewDockerController()
 				defer func() { _ = c.Close() }()
-				_ = c.SetAutostartWithWait("plex", true, &wait5)
+				_ = c.SetAutostartWithWait(context.Background(), "plex", true, &wait5)
 			})
 			wg.Go(func() {
 				c := NewDockerController()

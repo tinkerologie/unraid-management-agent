@@ -76,25 +76,10 @@ func Find(ctx context.Context, dir, name string, read ReadFunc) (Template, bool)
 // matched file path. It enforces the same traversal, safety, and ambiguity
 // limits as Find.
 func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, bool) {
-	if read == nil {
-		read = defaultRead
-	}
 	var found Entry
 	matched := false
-	entries := 0
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		entries++
-		if err != nil || ctx.Err() != nil || entries > maxEntries {
-			return fs.ErrInvalid
-		}
-		if path != dir && strings.HasPrefix(entry.Name(), ".") && entry.IsDir() {
-			return fs.SkipDir
-		}
-		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".xml" || strings.HasPrefix(entry.Name(), ".") {
-			return nil
-		}
-		template, err := read(path, entry)
-		if err != nil || !template.Named(name) {
+	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
+		if !template.Named(name) {
 			return nil
 		}
 		if matched {
@@ -115,30 +100,9 @@ func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, 
 // without discarding other templates. A missing directory, cancelled context,
 // or oversized tree returns nil. A nil read uses Read.
 func Index(ctx context.Context, dir string, read ReadFunc) map[string]Entry {
-	if dir == "" {
-		return nil
-	}
-	if read == nil {
-		read = defaultRead
-	}
 	index := make(map[string]Entry)
 	ambiguous := make(map[string]bool)
-	entries := 0
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		entries++
-		if err != nil || ctx.Err() != nil || entries > maxEntries {
-			return fs.ErrInvalid
-		}
-		if path != dir && strings.HasPrefix(entry.Name(), ".") && entry.IsDir() {
-			return fs.SkipDir
-		}
-		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".xml" || strings.HasPrefix(entry.Name(), ".") {
-			return nil
-		}
-		template, err := read(path, entry)
-		if err != nil {
-			return nil
-		}
+	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
 		name, ok := template.SingleName()
 		if !ok || ambiguous[name] {
 			return nil
@@ -155,6 +119,33 @@ func Index(ctx context.Context, dir string, read ReadFunc) map[string]Entry {
 		return nil
 	}
 	return index
+}
+
+func walkTemplates(ctx context.Context, dir string, read ReadFunc, fn func(path string, template Template) error) error {
+	if dir == "" {
+		return fs.ErrInvalid
+	}
+	if read == nil {
+		read = defaultRead
+	}
+	entries := 0
+	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		entries++
+		if err != nil || ctx.Err() != nil || entries > maxEntries {
+			return fs.ErrInvalid
+		}
+		if path != dir && strings.HasPrefix(entry.Name(), ".") && entry.IsDir() {
+			return fs.SkipDir
+		}
+		if !entry.Type().IsRegular() || filepath.Ext(entry.Name()) != ".xml" || strings.HasPrefix(entry.Name(), ".") {
+			return nil
+		}
+		template, err := read(path, entry)
+		if err != nil {
+			return nil
+		}
+		return fn(path, template)
+	})
 }
 
 func defaultRead(path string, _ fs.DirEntry) (Template, error) {
