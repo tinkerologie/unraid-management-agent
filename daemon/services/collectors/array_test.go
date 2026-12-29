@@ -1,12 +1,16 @@
 package collectors
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
 func TestNewArrayCollector(t *testing.T) {
@@ -1038,4 +1042,194 @@ func containsTest(s, substr string) bool {
 		}
 	}
 	return false
+}
+
+func TestArrayCollectorDegradationAndMountFields(t *testing.T) {
+	tests := []struct {
+		name               string
+		varIniContent      string
+		varIniFixture      string
+		disksIniFixture    string
+		wantDisabled       int
+		wantInvalid        int
+		wantMissing        int
+		wantNew            int
+		wantMounted        int
+		wantUnmountable    int
+		wantFSState        string
+		wantFSStatePresent bool
+	}{
+		{
+			name: "healthy array",
+			varIniContent: `mdState="STARTED"
+mdNumDisks="10"
+mdNumDisabled="0"
+mdNumInvalid="0"
+mdNumMissing="0"
+mdNumNew="0"
+fsNumMounted="8"
+fsNumUnmountable="0"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantDisabled:       0,
+			wantInvalid:        0,
+			wantMissing:        0,
+			wantNew:            0,
+			wantMounted:        8,
+			wantUnmountable:    0,
+			wantFSState:        "Started",
+			wantFSStatePresent: true,
+		},
+		{
+			name: "degraded array with unmountable and missing disks",
+			varIniContent: `mdState="STARTED"
+mdNumDisks="10"
+mdNumDisabled="1"
+mdNumInvalid="2"
+mdNumMissing="1"
+mdNumNew="1"
+fsNumMounted="6"
+fsNumUnmountable="2"
+fsState="Started"
+sbSynced="1735897200"
+sbSyncErrs="0"
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantDisabled:       1,
+			wantInvalid:        2,
+			wantMissing:        1,
+			wantNew:            1,
+			wantMounted:        6,
+			wantUnmountable:    2,
+			wantFSState:        "Started",
+			wantFSStatePresent: true,
+		},
+		{
+			name:               "unraid 7.3.1 fixture",
+			varIniFixture:      "testdata/fixtures/unraid-7.3.1/var.ini",
+			disksIniFixture:    "testdata/fixtures/unraid-7.3.1/disks.ini",
+			wantDisabled:       1,
+			wantInvalid:        1,
+			wantMissing:        0,
+			wantNew:            0,
+			wantMounted:        7,
+			wantUnmountable:    0,
+			wantFSState:        "Started",
+			wantFSStatePresent: true,
+		},
+		{
+			name: "missing or invalid values default safely and omit empty fs_state",
+			varIniContent: `mdState="STOPPED"
+mdNumDisks="5"
+mdNumDisabled="not-a-number"
+mdNumInvalid="-3"
+fsNumMounted=""
+fsState=""
+mdResync="0"
+mdResyncPos="0"
+`,
+			wantDisabled:       0,
+			wantInvalid:        0,
+			wantMissing:        0,
+			wantNew:            0,
+			wantMounted:        0,
+			wantUnmountable:    0,
+			wantFSState:        "",
+			wantFSStatePresent: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hub := domain.NewEventBus(4)
+			sub := hub.Sub(constants.TopicArrayStatusUpdate.Name)
+			t.Cleanup(func() { hub.Unsub(sub) })
+
+			c := NewArrayCollector(&domain.Context{Hub: hub})
+			c.statfs = func(string, *syscall.Statfs_t) error { return os.ErrNotExist }
+
+			if tt.varIniFixture != "" {
+				c.varIni = tt.varIniFixture
+				c.disksIni = tt.disksIniFixture
+			} else {
+				dir := t.TempDir()
+				c.varIni = filepath.Join(dir, "var.ini")
+				c.disksIni = filepath.Join(dir, "disks.ini")
+				if err := os.WriteFile(c.varIni, []byte(tt.varIniContent), 0o600); err != nil {
+					t.Fatalf("write var.ini: %v", err)
+				}
+				if err := os.WriteFile(c.disksIni, []byte("[parity]\ntype=\"Parity\"\nstatus=\"DISK_OK\"\n"), 0o600); err != nil {
+					t.Fatalf("write disks.ini: %v", err)
+				}
+			}
+
+			c.Collect()
+
+			select {
+			case event := <-sub:
+				status, ok := event.(*dto.ArrayStatus)
+				if !ok {
+					t.Fatalf("expected *dto.ArrayStatus, got %T", event)
+				}
+				if status.NumDisabledDisks != tt.wantDisabled {
+					t.Errorf("NumDisabledDisks = %d, want %d", status.NumDisabledDisks, tt.wantDisabled)
+				}
+				if status.NumInvalidDisks != tt.wantInvalid {
+					t.Errorf("NumInvalidDisks = %d, want %d", status.NumInvalidDisks, tt.wantInvalid)
+				}
+				if status.NumMissingDisks != tt.wantMissing {
+					t.Errorf("NumMissingDisks = %d, want %d", status.NumMissingDisks, tt.wantMissing)
+				}
+				if status.NumNewDisks != tt.wantNew {
+					t.Errorf("NumNewDisks = %d, want %d", status.NumNewDisks, tt.wantNew)
+				}
+				if status.NumMountedDisks != tt.wantMounted {
+					t.Errorf("NumMountedDisks = %d, want %d", status.NumMountedDisks, tt.wantMounted)
+				}
+				if status.NumUnmountableDisks != tt.wantUnmountable {
+					t.Errorf("NumUnmountableDisks = %d, want %d", status.NumUnmountableDisks, tt.wantUnmountable)
+				}
+				if status.FSState != tt.wantFSState {
+					t.Errorf("FSState = %q, want %q", status.FSState, tt.wantFSState)
+				}
+
+				raw, err := json.Marshal(status)
+				if err != nil {
+					t.Fatalf("json.Marshal: %v", err)
+				}
+				var wire map[string]any
+				if err := json.Unmarshal(raw, &wire); err != nil {
+					t.Fatalf("json.Unmarshal: %v", err)
+				}
+				for key, want := range map[string]float64{
+					"num_disabled_disks":    float64(tt.wantDisabled),
+					"num_invalid_disks":     float64(tt.wantInvalid),
+					"num_missing_disks":     float64(tt.wantMissing),
+					"num_new_disks":         float64(tt.wantNew),
+					"num_mounted_disks":     float64(tt.wantMounted),
+					"num_unmountable_disks": float64(tt.wantUnmountable),
+				} {
+					got, exists := wire[key]
+					if !exists {
+						t.Errorf("JSON missing key %q", key)
+						continue
+					}
+					if got != want {
+						t.Errorf("JSON[%q] = %v, want %v", key, got, want)
+					}
+				}
+				_, hasFSState := wire["fs_state"]
+				if hasFSState != tt.wantFSStatePresent {
+					t.Errorf("JSON has fs_state = %v, want %v (payload: %s)", hasFSState, tt.wantFSStatePresent, raw)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for array_status_update event")
+			}
+		})
+	}
 }
