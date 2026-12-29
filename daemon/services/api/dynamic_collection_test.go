@@ -707,6 +707,7 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/docker/{id}/check-update":    true,
 	"/api/v1/docker/{id}/size":            true,
 	"/api/v1/docker/{id}/logs":            true,
+	"/api/v1/system/boot":                 true,
 	"/api/v1/system/flash":                true,
 	"/api/v1/system/flash/backup":         true,
 	"/api/v1/network/access-urls":         true,
