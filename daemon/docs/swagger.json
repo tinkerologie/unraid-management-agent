@@ -944,6 +944,191 @@
                 }
             }
         },
+        "/array/slots/{slot}": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Assign a physical drive from live devs.ini to a canonical Data or Parity array slot (e.g. disk1, parity, parity2) via emhttpd while the array is STOPPED. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Array"
+                ],
+                "summary": "Assign an assignable disk to an array slot",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Canonical Unraid array slot name (e.g. disk1, parity, parity2)",
+                        "name": "slot",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Array slot assignment payload",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.ArraySlotAssignRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Verified array slot assignment",
+                        "schema": {
+                            "$ref": "#/definitions/dto.ArraySlotAssignmentResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload, slot name, or disk_id not present in live devs.ini",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Verified bearer API token required or read-only mode active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Canonical array slot not found in disks.ini",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Array is not STOPPED, slot is non-array (Flash/Boot/Cache), slot is occupied without force=true, or Parity slot requires allow_parity=true",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "emhttpd rejected or failed to confirm slot assignment",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "var.ini, disks.ini, devs.ini, or emhttpd socket unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Clear a canonical Data or Parity array slot (e.g. disk1, parity, parity2) via emhttpd while the array is STOPPED. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Array"
+                ],
+                "summary": "Unassign a disk from an array slot",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Canonical Unraid array slot name (e.g. disk1, parity, parity2)",
+                        "name": "slot",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Optional unassign options (allow_parity required for Parity slots)",
+                        "name": "request",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/dto.ArraySlotUnassignRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Verified cleared array slot",
+                        "schema": {
+                            "$ref": "#/definitions/dto.ArraySlotAssignmentResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload or slot name",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Verified bearer API token required or read-only mode active",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Canonical array slot not found in disks.ini",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Array is not STOPPED, slot is non-array (Flash/Boot/Cache), or Parity slot requires allow_parity=true",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "emhttpd rejected or failed to confirm slot unassignment",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "var.ini, disks.ini, or emhttpd socket unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/array/start": {
             "post": {
                 "description": "Start the Unraid array",
@@ -1687,6 +1872,44 @@
                             "items": {
                                 "$ref": "#/definitions/dto.DiskInfo"
                             }
+                        }
+                    }
+                }
+            }
+        },
+        "/disks/assignable": {
+            "get": {
+                "description": "Read Unraid's native devs.ini to list unassigned physical drives eligible for array or pool slot assignment, enriched with kernel-only lsblk metadata without waking standby disks",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Disks"
+                ],
+                "summary": "List assignable disks",
+                "responses": {
+                    "200": {
+                        "description": "List of assignable disks",
+                        "schema": {
+                            "$ref": "#/definitions/dto.AssignableDiskList"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal error reading assignable disks",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Assignable disks source (devs.ini) unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
                         }
                     }
                 }
@@ -8402,6 +8625,60 @@
                 }
             }
         },
+        "dto.ArraySlotAssignRequest": {
+            "type": "object",
+            "properties": {
+                "allow_parity": {
+                    "type": "boolean",
+                    "example": false
+                },
+                "disk_id": {
+                    "type": "string",
+                    "example": "WDC_WD120EFBX-68B0EN0_WD-ABC123"
+                },
+                "force": {
+                    "type": "boolean",
+                    "example": false
+                }
+            }
+        },
+        "dto.ArraySlotAssignmentResponse": {
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "example": "sde"
+                },
+                "disk_id": {
+                    "type": "string",
+                    "example": "WDC_WD120EFBX-68B0EN0_WD-ABC123"
+                },
+                "idx": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "role": {
+                    "type": "string",
+                    "example": "data"
+                },
+                "slot": {
+                    "type": "string",
+                    "example": "disk1"
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.ArraySlotUnassignRequest": {
+            "type": "object",
+            "properties": {
+                "allow_parity": {
+                    "type": "boolean",
+                    "example": false
+                }
+            }
+        },
         "dto.ArrayStatus": {
             "type": "object",
             "properties": {
@@ -8488,6 +8765,71 @@
                 "used_percent": {
                     "type": "number",
                     "example": 45.5
+                }
+            }
+        },
+        "dto.AssignableDisk": {
+            "type": "object",
+            "properties": {
+                "bytes_per_sector": {
+                    "type": "integer",
+                    "example": 512
+                },
+                "device": {
+                    "type": "string",
+                    "example": "sde"
+                },
+                "firmware_revision": {
+                    "type": "string",
+                    "example": "83.00A83"
+                },
+                "id": {
+                    "type": "string",
+                    "example": "WDC_WD120EFBX-68B0EN0_WD-WMC4N0123456"
+                },
+                "interface_type": {
+                    "type": "string",
+                    "example": "sata"
+                },
+                "model": {
+                    "type": "string",
+                    "example": "WDC WD120EFBX-68B0EN0"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "dev1"
+                },
+                "partitions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.DiskPartition"
+                    }
+                },
+                "serial_number": {
+                    "type": "string",
+                    "example": "WD-WMC4N0123456"
+                },
+                "size_bytes": {
+                    "type": "integer",
+                    "example": 12000138625024
+                }
+            }
+        },
+        "dto.AssignableDiskList": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "example": 1
+                },
+                "disks": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.AssignableDisk"
+                    }
+                },
+                "timestamp": {
+                    "type": "string"
                 }
             }
         },
@@ -9948,6 +10290,10 @@
         "dto.DiskInfo": {
             "type": "object",
             "properties": {
+                "bytes_per_sector": {
+                    "type": "integer",
+                    "example": 512
+                },
                 "device": {
                     "type": "string",
                     "example": "sda"
@@ -9957,6 +10303,11 @@
                     "type": "string",
                     "example": "xfs"
                 },
+                "firmware_revision": {
+                    "description": "Kernel-only hardware and partition metadata (lsblk -J, zero spin-up)",
+                    "type": "string",
+                    "example": "83.00A83"
+                },
                 "free_bytes": {
                     "description": "Free comes from disks.ini fsFree (KiB converted to bytes) when present; statfs/ZFS is the fallback.",
                     "type": "integer",
@@ -9965,6 +10316,10 @@
                 "id": {
                     "type": "string",
                     "example": "disk1"
+                },
+                "interface_type": {
+                    "type": "string",
+                    "example": "sata"
                 },
                 "io_utilization_percent": {
                     "type": "number",
@@ -9982,6 +10337,12 @@
                 "name": {
                     "type": "string",
                     "example": "Disk 1"
+                },
+                "partitions": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.DiskPartition"
+                    }
                 },
                 "power_cycle_count": {
                     "type": "integer",
@@ -10089,6 +10450,31 @@
                 "write_ops": {
                     "type": "integer",
                     "example": 50000
+                }
+            }
+        },
+        "dto.DiskPartition": {
+            "type": "object",
+            "properties": {
+                "fs_type": {
+                    "type": "string",
+                    "example": "xfs"
+                },
+                "name": {
+                    "type": "string",
+                    "example": "sdb1"
+                },
+                "part_label": {
+                    "type": "string",
+                    "example": "primary"
+                },
+                "part_type": {
+                    "type": "string",
+                    "example": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+                },
+                "size_bytes": {
+                    "type": "integer",
+                    "example": 12000137576448
                 }
             }
         },

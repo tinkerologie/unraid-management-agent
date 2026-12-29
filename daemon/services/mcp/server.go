@@ -39,6 +39,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/api"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/communityapps"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/remediation"
@@ -126,6 +127,8 @@ type Server struct {
 	systemSettingsController *controllers.SystemSettingsController
 	upsConfigMu              sync.RWMutex
 	upsConfigController      *controllers.UPSConfigController
+	assignableDisksMu        sync.RWMutex
+	assignableDisksProvider  *collectors.AssignableDisksProvider
 	toolsListLoggedSessions  sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
@@ -148,6 +151,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.pluginLifecycleService = apiServer.PluginLifecycle()
 		s.systemSettingsController = apiServer.GetSystemSettingsController()
 		s.upsConfigController = apiServer.GetUPSConfigController()
+		s.assignableDisksProvider = apiServer.GetAssignableDisksProvider()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
 		s.communityAppsService = communityapps.NewHostService(s.communityAppsCatalog)
@@ -164,6 +168,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 			AgentPort: port,
 		})
 		s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{})
+		s.assignableDisksProvider = collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{})
 	}
 	return s
 }
@@ -368,6 +373,7 @@ func (s *Server) Initialize() error {
 	s.registerTuningTools()
 	s.registerSystemSettingsTools()
 	s.registerUPSConfigTools()
+	s.registerAssignableDisksTools()
 	s.registerNotificationTools()
 
 	// Both HTTP transports share the same tool registry and policy middleware.

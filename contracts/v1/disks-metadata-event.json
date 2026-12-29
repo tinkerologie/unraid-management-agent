@@ -1,0 +1,78 @@
+{
+  "event": "disk_list_update",
+  "timestamp": "2026-01-01T00:00:00Z",
+  "data": [
+    {
+      "id": "WDC_WD160EDGZ-11B2DA0_PARITY0",
+      "device": "sdb",
+      "name": "parity",
+      "status": "DISK_OK",
+      "size_bytes": 16000900661248,
+      "used_bytes": 0,
+      "free_bytes": 0,
+      "temperature_celsius": 35,
+      "smart_status": "PASSED",
+      "smart_errors": 0,
+      "spindown_delay": 0,
+      "filesystem": "",
+      "role": "parity",
+      "spin_state": "active",
+      "firmware_revision": "85.00A85",
+      "interface_type": "sata",
+      "bytes_per_sector": 512,
+      "partitions": [
+        {
+          "name": "sdb1",
+          "size_bytes": 16000900611584,
+          "part_type": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        }
+      ],
+      "timestamp": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "Samsung_SSD_980_PRO_2TB_CACHE0",
+      "device": "nvme0n1",
+      "name": "cache",
+      "status": "DISK_OK",
+      "size_bytes": 2000398934016,
+      "used_bytes": 500000000000,
+      "free_bytes": 1500398934016,
+      "temperature_celsius": 41,
+      "smart_status": "PASSED",
+      "smart_errors": 0,
+      "spindown_delay": 0,
+      "filesystem": "btrfs",
+      "role": "cache",
+      "spin_state": "active",
+      "firmware_revision": "5B2QGXA7",
+      "interface_type": "nvme",
+      "bytes_per_sector": 4096,
+      "partitions": [
+        {
+          "name": "nvme0n1p1",
+          "fs_type": "btrfs",
+          "size_bytes": 2000397885440,
+          "part_label": "cache_pool",
+          "part_type": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        }
+      ],
+      "timestamp": "2026-01-01T00:00:00Z"
+    },
+    {
+      "id": "",
+      "device": "",
+      "name": "disk3",
+      "status": "DISK_NP",
+      "size_bytes": 0,
+      "used_bytes": 0,
+      "free_bytes": 0,
+      "temperature_celsius": null,
+      "smart_status": "",
+      "smart_errors": 0,
+      "spindown_delay": 0,
+      "filesystem": "",
+      "role": "data",
+      "timestamp": "2026-01-01T00:00:00Z"
+    }
+  ]
+}

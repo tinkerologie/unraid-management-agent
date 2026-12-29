@@ -550,6 +550,44 @@ definitions:
       tool_name:
         type: string
     type: object
+  dto.ArraySlotAssignRequest:
+    properties:
+      allow_parity:
+        example: false
+        type: boolean
+      disk_id:
+        example: WDC_WD120EFBX-68B0EN0_WD-ABC123
+        type: string
+      force:
+        example: false
+        type: boolean
+    type: object
+  dto.ArraySlotAssignmentResponse:
+    properties:
+      device:
+        example: sde
+        type: string
+      disk_id:
+        example: WDC_WD120EFBX-68B0EN0_WD-ABC123
+        type: string
+      idx:
+        example: 1
+        type: integer
+      role:
+        example: data
+        type: string
+      slot:
+        example: disk1
+        type: string
+      timestamp:
+        type: string
+    type: object
+  dto.ArraySlotUnassignRequest:
+    properties:
+      allow_parity:
+        example: false
+        type: boolean
+    type: object
   dto.ArrayStatus:
     properties:
       capacity_sampled_at:
@@ -615,6 +653,52 @@ definitions:
       used_percent:
         example: 45.5
         type: number
+    type: object
+  dto.AssignableDisk:
+    properties:
+      bytes_per_sector:
+        example: 512
+        type: integer
+      device:
+        example: sde
+        type: string
+      firmware_revision:
+        example: 83.00A83
+        type: string
+      id:
+        example: WDC_WD120EFBX-68B0EN0_WD-WMC4N0123456
+        type: string
+      interface_type:
+        example: sata
+        type: string
+      model:
+        example: WDC WD120EFBX-68B0EN0
+        type: string
+      name:
+        example: dev1
+        type: string
+      partitions:
+        items:
+          $ref: '#/definitions/dto.DiskPartition'
+        type: array
+      serial_number:
+        example: WD-WMC4N0123456
+        type: string
+      size_bytes:
+        example: 12000138625024
+        type: integer
+    type: object
+  dto.AssignableDiskList:
+    properties:
+      count:
+        example: 1
+        type: integer
+      disks:
+        items:
+          $ref: '#/definitions/dto.AssignableDisk'
+        type: array
+      timestamp:
+        type: string
     type: object
   dto.AvailableDriveSensor:
     properties:
@@ -1699,12 +1783,19 @@ definitions:
     type: object
   dto.DiskInfo:
     properties:
+      bytes_per_sector:
+        example: 512
+        type: integer
       device:
         example: sda
         type: string
       filesystem:
         description: FileSystem comes from disks.ini fsType, not the partition format.
         example: xfs
+        type: string
+      firmware_revision:
+        description: Kernel-only hardware and partition metadata (lsblk -J, zero spin-up)
+        example: 83.00A83
         type: string
       free_bytes:
         description: Free comes from disks.ini fsFree (KiB converted to bytes) when
@@ -1713,6 +1804,9 @@ definitions:
         type: integer
       id:
         example: disk1
+        type: string
+      interface_type:
+        example: sata
         type: string
       io_utilization_percent:
         example: 5.2
@@ -1727,6 +1821,10 @@ definitions:
       name:
         example: Disk 1
         type: string
+      partitions:
+        items:
+          $ref: '#/definitions/dto.DiskPartition'
+        type: array
       power_cycle_count:
         example: 100
         type: integer
@@ -1813,6 +1911,24 @@ definitions:
         type: integer
       write_ops:
         example: 50000
+        type: integer
+    type: object
+  dto.DiskPartition:
+    properties:
+      fs_type:
+        example: xfs
+        type: string
+      name:
+        example: sdb1
+        type: string
+      part_label:
+        example: primary
+        type: string
+      part_type:
+        example: 0fc63daf-8483-4772-8e79-3d69d8477de4
+        type: string
+      size_bytes:
+        example: 12000137576448
         type: integer
     type: object
   dto.DiskSettings:
@@ -7837,6 +7953,134 @@ paths:
       summary: Stop parity check
       tags:
       - Array
+  /array/slots/{slot}:
+    delete:
+      consumes:
+      - application/json
+      description: Clear a canonical Data or Parity array slot (e.g. disk1, parity,
+        parity2) via emhttpd while the array is STOPPED. Requires a verified bearer
+        API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
+      parameters:
+      - description: Canonical Unraid array slot name (e.g. disk1, parity, parity2)
+        in: path
+        name: slot
+        required: true
+        type: string
+      - description: Optional unassign options (allow_parity required for Parity slots)
+        in: body
+        name: request
+        schema:
+          $ref: '#/definitions/dto.ArraySlotUnassignRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Verified cleared array slot
+          schema:
+            $ref: '#/definitions/dto.ArraySlotAssignmentResponse'
+        "400":
+          description: Invalid request payload or slot name
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Verified bearer API token required or read-only mode active
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Canonical array slot not found in disks.ini
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "409":
+          description: Array is not STOPPED, slot is non-array (Flash/Boot/Cache),
+            or Parity slot requires allow_parity=true
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "502":
+          description: emhttpd rejected or failed to confirm slot unassignment
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: var.ini, disks.ini, or emhttpd socket unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Unassign a disk from an array slot
+      tags:
+      - Array
+    put:
+      consumes:
+      - application/json
+      description: Assign a physical drive from live devs.ini to a canonical Data
+        or Parity array slot (e.g. disk1, parity, parity2) via emhttpd while the array
+        is STOPPED. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES
+        is enabled.
+      parameters:
+      - description: Canonical Unraid array slot name (e.g. disk1, parity, parity2)
+        in: path
+        name: slot
+        required: true
+        type: string
+      - description: Array slot assignment payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.ArraySlotAssignRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Verified array slot assignment
+          schema:
+            $ref: '#/definitions/dto.ArraySlotAssignmentResponse'
+        "400":
+          description: Invalid request payload, slot name, or disk_id not present
+            in live devs.ini
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Verified bearer API token required or read-only mode active
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Canonical array slot not found in disks.ini
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "409":
+          description: Array is not STOPPED, slot is non-array (Flash/Boot/Cache),
+            slot is occupied without force=true, or Parity slot requires allow_parity=true
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "502":
+          description: emhttpd rejected or failed to confirm slot assignment
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: var.ini, disks.ini, devs.ini, or emhttpd socket unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Assign an assignable disk to an array slot
+      tags:
+      - Array
   /array/start:
     post:
       description: Start the Unraid array
@@ -8421,6 +8665,33 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Spin up a disk
+      tags:
+      - Disks
+  /disks/assignable:
+    get:
+      description: Read Unraid's native devs.ini to list unassigned physical drives
+        eligible for array or pool slot assignment, enriched with kernel-only lsblk
+        metadata without waking standby disks
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: List of assignable disks
+          schema:
+            $ref: '#/definitions/dto.AssignableDiskList'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Internal error reading assignable disks
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: Assignable disks source (devs.ini) unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: List assignable disks
       tags:
       - Disks
   /docker:

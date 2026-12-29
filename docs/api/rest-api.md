@@ -1302,6 +1302,62 @@ Get parity check history.
 
 ---
 
+### PUT /array/slots/{slot}
+
+Assign an assignable drive from Unraid's native `devs.ini` to a canonical stopped-array Data or Parity slot (`disk1`, `parity`, `parity2`, etc.) via `emhttpd`.
+
+- **Authentication**: Requires a **verified bearer API token** even when `ALLOW_UNAUTHENTICATED_WRITES=true`; unauthenticated callers and read-only mode are rejected with `403 Forbidden` (`Cache-Control: no-store`).
+- **Scope**: Strictly limited to `Data` and `Parity` array slots while `mdState == "STOPPED"`. Non-array slots (`Flash`, `Boot`, `Cache`) and running arrays return `409 Conflict`. Unknown slots return `404 Not Found`.
+- **Guardrails**: Occupied slots require `"force": true`; `Parity` slots require `"allow_parity": true`; `disk_id` must match an entry in live `devs.ini` verbatim.
+- **REST-only**: Intentionally excluded from MCP.
+
+**Request Body**:
+
+```json
+{
+  "disk_id": "WDC_WD120EFBX-68B0EN0_WD-ABC123",
+  "force": false,
+  "allow_parity": false
+}
+```
+
+**Response (`200 OK`)**:
+
+```json
+{
+  "slot": "disk1",
+  "idx": 1,
+  "role": "data",
+  "disk_id": "WDC_WD120EFBX-68B0EN0_WD-ABC123",
+  "device": "sde",
+  "timestamp": "2026-12-29T12:00:00Z"
+}
+```
+
+---
+
+### DELETE /array/slots/{slot}
+
+Unassign (clear) a canonical stopped-array Data or Parity slot via `emhttpd`.
+
+- **Authentication & Scope**: Same verified-bearer `403 Forbidden` (`Cache-Control: no-store`) and stopped-array `Data`/`Parity` guardrails as `PUT /array/slots/{slot}`.
+- **Request Body (optional)**: Omit or send `{}` for Data slots; send `{"allow_parity": true}` for Parity slots.
+
+**Response (`200 OK`)**:
+
+```json
+{
+  "slot": "disk2",
+  "idx": 2,
+  "role": "data",
+  "disk_id": "",
+  "device": "",
+  "timestamp": "2026-12-29T12:00:00Z"
+}
+```
+
+---
+
 ## Disks
 
 ### GET /disks
@@ -1374,6 +1430,10 @@ List all disks in the system.
   Prometheus disk temperature metrics label flash as `type="Flash"` (cache/pool remain `SSD`).
 - `spin_state`: From `disks.ini` `spundown`: `0` → `active`, `1` → `standby`, missing/other → `unknown`.
   Omitted for empty slots. Temperature and device probes do not determine spin state.
+- `firmware_revision`: Drive firmware revision from kernel-only `lsblk -J` (optional, zero spin-up)
+- `interface_type`: Normalized drive transport (`sata`, `sas`, `nvme`, `usb`, `unknown`) from `lsblk -J` with `disks.ini` `transport` fallback (optional)
+- `bytes_per_sector`: Logical sector size in bytes from `lsblk -J` (e.g., `512` or `4096`, optional)
+- `partitions`: Kernel partition list from `lsblk -J` (`name`, `size_bytes`, optional `fs_type` omitted for raw/unformatted partitions, optional `part_label`, optional `part_type`)
 - `smart_attributes`: SMART attribute details (optional)
 - `power_on_hours`: Total power-on hours (optional)
 - `power_cycle_count`: Number of power cycles (optional)
@@ -1381,7 +1441,45 @@ List all disks in the system.
 - `usage_percent`: `fsUsed / fsSize × 100` when source capacity is present and `fsSize > 0` (optional).
   `fsSize` is filesystem capacity (KiB × 1024).
 
-**Note**: An unavailable temperature does not establish standby state. Reading these INI fields does not wake disks.
+**Note**: An unavailable temperature does not establish standby state. Reading these INI fields and running kernel-only `lsblk` does not wake standby disks.
+
+---
+
+### GET /disks/assignable
+
+List physical drives reported in Unraid's native `/var/local/emhttp/devs.ini` as unassigned and eligible for array or pool slot assignment, enriched with a single kernel-only `lsblk -J` call without waking standby disks. Works independently of whether the Unassigned Devices plugin is installed.
+
+- Returns `200 OK` with `{"disks": [], "count": 0, "timestamp": "..."}` when `devs.ini` is readable with no entries.
+- Returns `503 Service Unavailable` when `devs.ini` is missing or unreadable.
+
+**Response (`200 OK`)**:
+
+```json
+{
+  "disks": [
+    {
+      "id": "WDC_WD120EFBX-68B0EN0_WD-WMC4N0123456",
+      "name": "dev1",
+      "device": "sde",
+      "model": "WDC WD120EFBX-68B0EN0",
+      "serial_number": "WD-WMC4N0123456",
+      "size_bytes": 12000138625024,
+      "interface_type": "sata",
+      "bytes_per_sector": 512,
+      "firmware_revision": "83.00A83",
+      "partitions": [
+        {
+          "name": "sde1",
+          "size_bytes": 12000137576448,
+          "part_type": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        }
+      ]
+    }
+  ],
+  "count": 1,
+  "timestamp": "2026-12-29T12:00:00Z"
+}
+```
 
 ---
 
