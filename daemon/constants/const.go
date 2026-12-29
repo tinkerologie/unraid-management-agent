@@ -153,6 +153,12 @@ const (
 	// ApcupsdPluginCfg is Unraid's UPS settings file (SERVICE="enable" when the
 	// built-in apcupsd is turned on).
 	ApcupsdPluginCfg = "/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg"
+	// ApcupsdConfPath is the path to the native apcupsd daemon configuration file.
+	ApcupsdConfPath = "/etc/apcupsd/apcupsd.conf"
+	// ApcupsdRcScript is the path to Unraid's apcupsd init script.
+	ApcupsdRcScript = "/etc/rc.d/rc.apcupsd"
+	// Rc6ShutdownScript is the path to Unraid's shutdown script patched for UPS killpower.
+	Rc6ShutdownScript = "/etc/rc.d/rc.6"
 
 	// Collection intervals optimized for power efficiency (Issue #8)
 	// Higher intervals reduce CPU wake-ups and allow deeper C-states
