@@ -54,7 +54,10 @@ type ContainerInfo struct {
 	UpdateStatus    string     `json:"update_status" example:"up_to_date"` // see UpdateStatus* constants
 	UpdateAvailable *bool      `json:"update_available,omitempty"`         // null when not yet checked / registry unreachable (field omitted in JSON)
 	UpdateChecked   *time.Time `json:"update_checked,omitempty"`
-	Timestamp       time.Time  `json:"timestamp"`
+	// Tailscale-in-Docker telemetry — local-only status from Unraid 7.x Tailscale integration.
+	TailscaleEnabled bool                      `json:"tailscale_enabled"`
+	Tailscale        *ContainerTailscaleStatus `json:"tailscale,omitempty"`
+	Timestamp        time.Time                 `json:"timestamp"`
 
 	SourceStatus *SourceStatus `json:"source_status,omitempty"`
 }

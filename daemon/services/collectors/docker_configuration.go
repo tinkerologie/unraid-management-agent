@@ -59,6 +59,9 @@ func dockerImageVersion(image string) string {
 func populateDockerConfiguration(info *dto.ContainerInfo, inspected container.InspectResponse) {
 	if inspected.Config != nil {
 		lib.ApplyComposeMetadata(info, inspected.Config.Labels)
+		if isTailscaleEnabled(inspected.Config.Labels, inspected.Config.Env) {
+			info.TailscaleEnabled = true
+		}
 	}
 	if inspected.HostConfig != nil {
 		info.NetworkMode = string(inspected.HostConfig.NetworkMode)
