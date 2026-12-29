@@ -1,0 +1,35 @@
+{
+  "disks": [
+    {
+      "id": "WDC_WD120EFBX-68B0EN0_WD-WMC4N0123456",
+      "name": "dev1",
+      "device": "sde",
+      "model": "WDC WD120EFBX-68B0EN0",
+      "serial_number": "WD-WMC4N0123456",
+      "size_bytes": 12000138625024,
+      "interface_type": "sata",
+      "bytes_per_sector": 512,
+      "firmware_revision": "83.00A83",
+      "partitions": [
+        {
+          "name": "sde1",
+          "size_bytes": 12000137576448,
+          "part_type": "0fc63daf-8483-4772-8e79-3d69d8477de4"
+        }
+      ]
+    },
+    {
+      "id": "Samsung_SSD_980_PRO_2TB_S5GXNX0R999999",
+      "name": "dev2",
+      "device": "nvme1n1",
+      "model": "Samsung SSD 980 PRO 2TB",
+      "serial_number": "S5GXNX0R999999",
+      "size_bytes": 2000398934016,
+      "interface_type": "nvme",
+      "bytes_per_sector": 4096,
+      "firmware_revision": "5B2QGXA7"
+    }
+  ],
+  "count": 2,
+  "timestamp": "2026-01-01T00:00:00Z"
+}

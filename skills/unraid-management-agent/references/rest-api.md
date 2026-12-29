@@ -18,7 +18,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/health/report` | Aggregated health report |
 | `/system` | System info (CPU, RAM, uptime, temps) |
 | `/array` | Array status |
-| `/disks`, `/disks/{id}` | All disks / one disk (SMART) |
+| `/disks`, `/disks/{id}`, `/disks/assignable` | All disks / one disk (SMART + kernel partitions/hardware metadata) / native `devs.ini` assignable drives |
 | `/shares` | Network shares |
 | `/docker`, `/docker/{id}` | Containers / one container |
 | `/docker/{id}/logs`, `/docker/{id}/size`, `/docker/{id}/icon` | Container logs / size / local icon image |
@@ -44,6 +44,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/vm/{name}/snapshot`, `/vm/{name}/clone` | Create snapshot / clone VM |
 | `/vm/{name}/snapshots/{snapshot_name}/restore` (POST), `…/{snapshot_name}` (DELETE) | Restore / delete snapshot ⚠️ |
 | `/array/start`, `/array/stop` ⚠️ | Start / stop array |
+| `/array/slots/{slot}` (PUT / DELETE) ⚠️ | Assign / unassign stopped-array Data or Parity slot via `emhttpd` (verified bearer token required; REST-only) |
 | `/array/parity-check/start` `/stop` `/pause` `/resume` | Parity check control |
 | `/system/reboot` ⚠️, `/system/shutdown` ⚠️ | Reboot / power off |
 | `/user-scripts/{name}/execute` ⚠️ | Run a user script |

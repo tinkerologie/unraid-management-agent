@@ -23,6 +23,54 @@
       "sha256": "8f0bde4781604ba45e0c692d9657c5455ffdc67c0caf1bf3a1fcf7becd733c3b"
     },
     {
+      "id": "array-slot-assign",
+      "transport": "rest",
+      "method": "PUT",
+      "path": "/api/v1/array/slots/disk1",
+      "status": 200,
+      "model": "dto.ArraySlotAssignmentResponse",
+      "case": "Assign an assignable drive to an empty stopped-array Data slot",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "array-slot-assign.json",
+      "sha256": "d0a1c2a533c0c79a807f185a54fe3bfd34b554e869e949af0988c60864d59dac"
+    },
+    {
+      "id": "array-slot-parity-conflict",
+      "transport": "rest",
+      "method": "PUT",
+      "path": "/api/v1/array/slots/parity2",
+      "status": 409,
+      "model": "dto.Response",
+      "case": "Parity slot assignment rejected without explicit allow_parity=true",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "array-slot-parity-conflict.json",
+      "sha256": "40aaf3a7a7f8d5a639977430f51df064aedcd509024e0e35070836bc56cc15e4",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "array-slot-unassign",
+      "transport": "rest",
+      "method": "DELETE",
+      "path": "/api/v1/array/slots/disk2",
+      "status": 200,
+      "model": "dto.ArraySlotAssignmentResponse",
+      "case": "Unassign a drive from a stopped-array Data slot",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "array-slot-unassign.json",
+      "sha256": "ebd35466d87d7207aa94c3a0860dc540e62cf2513a29d1b750772056006afce8"
+    },
+    {
       "id": "capabilities",
       "transport": "rest",
       "method": "GET",
@@ -87,6 +135,91 @@
       "origin": "producer-reachable",
       "fixture": "collector-status-list.json",
       "sha256": "53c2af02a63134ed1adf084a42847a311a781bbecef36f73255fe3c2a95ec184"
+    },
+    {
+      "id": "disks-assignable",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/disks/assignable",
+      "status": 200,
+      "model": "dto.AssignableDiskList",
+      "case": "Assignable drives from native devs.ini enriched with kernel-only lsblk metadata",
+      "semantics": [
+        "object",
+        "list",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "disks-assignable.json",
+      "sha256": "f6ae02ac2cceac2ead334e73ac780269576a801cfec3fdc07eb01aea6a7fe431"
+    },
+    {
+      "id": "disks-assignable-empty",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/disks/assignable",
+      "status": 200,
+      "model": "dto.AssignableDiskList",
+      "case": "Empty assignable drives list when devs.ini is readable with zero entries",
+      "semantics": [
+        "object",
+        "list",
+        "zero"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "disks-assignable-empty.json",
+      "sha256": "873088a4dc3f66fb312e04e9d9f66295b6954c086a634c68b7ba464117ae8e49"
+    },
+    {
+      "id": "disks-assignable-unavailable",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/disks/assignable",
+      "status": 503,
+      "model": "dto.Response",
+      "case": "Service unavailable when native devs.ini cannot be read",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "disks-assignable-unavailable.json",
+      "sha256": "501c77a0e4cdc2cd2e1e49b3de62fbdd7e58f9d9c9364997680e97b95327ddc0",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "disks-metadata",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/disks",
+      "status": 200,
+      "model": "[]dto.DiskInfo",
+      "case": "Disk list with kernel-only firmware, interface, sector size, and raw/formatted partitions",
+      "semantics": [
+        "list",
+        "omitted",
+        "null"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "disks-metadata.json",
+      "sha256": "61e93c6593a35d0f444827fc27c9904441f47ce951e510a39c4b3760a035bb4d"
+    },
+    {
+      "id": "disks-metadata-event",
+      "transport": "websocket",
+      "event": "disk_list_update",
+      "envelope": "dto.WSEvent",
+      "model": "[]dto.DiskInfo",
+      "case": "Disk list update event with kernel-only hardware and partition metadata",
+      "semantics": [
+        "list",
+        "omitted",
+        "null"
+      ],
+      "origin": "dto-constructed",
+      "fixture": "disks-metadata-event.json",
+      "sha256": "faf458e3099ce6f8a17bfcc1a9c547bcd85355517ffe62ff8e02c2ccd59a1d60"
     },
     {
       "id": "docker-configuration",

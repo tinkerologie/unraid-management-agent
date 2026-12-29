@@ -154,7 +154,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 
 The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
 
-## Available Tools (158 total)
+## Available Tools (159 total)
 
 ### System Monitoring Tools
 
@@ -191,14 +191,17 @@ Thus, the sum of the counts can be less than the number of disk entries.
 
 ### Disk & Storage Tools
 
-| Tool                     | Description                                                |
-| ------------------------ | ---------------------------------------------------------- |
-| `list_disks`             | All disks with health status, optionally with SMART data   |
-| `get_disk_info`          | Detailed information about a specific disk including SMART |
-| `list_shares`            | All network shares with settings and usage                 |
-| `get_share_config`       | Detailed configuration for a specific share                |
-| `get_unassigned_devices` | Unassigned devices (non-array disks, USB drives)           |
-| `get_disk_settings`      | Disk configuration settings                                |
+| Tool                     | Description                                                                                                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `list_disks`             | All disks with health status, SMART data, and kernel-only metadata (`firmware_revision`, `interface_type`, `bytes_per_sector`, `partitions`)                                   |
+| `get_disk_info`          | Detailed information about a specific disk including SMART data and kernel-only hardware/partition metadata                                                                    |
+| `get_assignable_disks`   | Physical drives reported in Unraid's native `devs.ini` as eligible for array or pool slot assignment (enriched with kernel-only `lsblk` metadata without waking standby disks) |
+| `list_shares`            | All network shares with settings and usage                                                                                                                                     |
+| `get_share_config`       | Detailed configuration for a specific share                                                                                                                                    |
+| `get_unassigned_devices` | Unassigned devices (non-array disks, USB drives)                                                                                                                               |
+| `get_disk_settings`      | Disk configuration settings                                                                                                                                                    |
+
+> **Note:** Array slot assignment (`PUT`/`DELETE /api/v1/array/slots/{slot}`) is intentionally guarded and **REST-only** (requiring a verified bearer API token even when `ALLOW_UNAUTHENTICATED_WRITES=true`); no array slot-assignment write tool is exposed over MCP.
 
 ### ZFS Tools
 

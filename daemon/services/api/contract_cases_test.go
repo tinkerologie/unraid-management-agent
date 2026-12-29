@@ -18,6 +18,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/platform"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/collectors"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
@@ -59,7 +60,135 @@ func restMethodContract(id, method, path, body, model, description string, statu
 }
 
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts())
+}
+
+func diskAndArraySlotContracts() []contractCapture {
+	temp35 := 35.0
+	temp41 := 41.0
+	disks := []dto.DiskInfo{
+		{
+			ID:               "WDC_WD160EDGZ-11B2DA0_PARITY0",
+			Device:           "sdb",
+			Name:             "parity",
+			Status:           "DISK_OK",
+			Size:             16000900661248,
+			Temperature:      &temp35,
+			SMARTStatus:      "PASSED",
+			Role:             "parity",
+			SpinState:        "active",
+			FirmwareRevision: "85.00A85",
+			InterfaceType:    "sata",
+			BytesPerSector:   512,
+			Partitions: []dto.DiskPartition{
+				{
+					Name:     "sdb1",
+					Size:     16000900611584,
+					PartType: "0fc63daf-8483-4772-8e79-3d69d8477de4",
+				},
+			},
+			Timestamp: contractTime,
+		},
+		{
+			ID:               "Samsung_SSD_980_PRO_2TB_CACHE0",
+			Device:           "nvme0n1",
+			Name:             "cache",
+			Status:           "DISK_OK",
+			Size:             2000398934016,
+			Used:             500000000000,
+			Free:             1500398934016,
+			Temperature:      &temp41,
+			SMARTStatus:      "PASSED",
+			FileSystem:       "btrfs",
+			Role:             "cache",
+			SpinState:        "active",
+			FirmwareRevision: "5B2QGXA7",
+			InterfaceType:    "nvme",
+			BytesPerSector:   4096,
+			Partitions: []dto.DiskPartition{
+				{
+					Name:       "nvme0n1p1",
+					FileSystem: "btrfs",
+					Size:       2000397885440,
+					PartLabel:  "cache_pool",
+					PartType:   "0fc63daf-8483-4772-8e79-3d69d8477de4",
+				},
+			},
+			Timestamp: contractTime,
+		},
+		{
+			Name:      "disk3",
+			Status:    "DISK_NP",
+			Role:      "data",
+			Timestamp: contractTime,
+		},
+	}
+	configureAssignable := func(content *string) func(*testing.T, *Server) {
+		return func(t *testing.T, s *Server) {
+			t.Helper()
+			dir := t.TempDir()
+			devsPath := filepath.Join(dir, "devs.ini")
+			if content != nil {
+				if err := os.WriteFile(devsPath, []byte(*content), 0o600); err != nil {
+					t.Fatalf("write devs.ini: %v", err)
+				}
+			}
+			s.SetAssignableDisksProvider(collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{
+				DevsIniPath: devsPath,
+				RunLSBLK: func(_ context.Context) (string, error) {
+					return apiSampleAssignableLSBLK, nil
+				},
+				Now: func() time.Time { return contractTime },
+			}))
+		}
+	}
+
+	configureArraySlot := func(t *testing.T, s *Server) {
+		t.Helper()
+		h := newAPIFakeArraySlotEmhttpd(t, apiSampleStoppedVarIni, apiSampleDisksIni, apiSampleDevsIni)
+		s.SetArraySlotController(controllers.NewArraySlotController(controllers.ArraySlotOptions{
+			VarIniPath:        h.varIniPath,
+			DisksIniPath:      h.disksIniPath,
+			DevsIniPath:       h.devsIniPath,
+			EmhttpdSocketPath: h.sockPath,
+			Now:               func() time.Time { return contractTime },
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			OnUpdated:         func() {},
+		}))
+	}
+
+	populatedDevs := apiSampleAssignableDevsIni
+	emptyDevs := ""
+
+	return []contractCapture{
+		syntheticContract(restContract("disks-metadata", "/disks", "[]dto.DiskInfo",
+			"Disk list with kernel-only firmware, interface, sector size, and raw/formatted partitions", 200,
+			func(s *Server) { s.disksCache.Store(&disks) }, "list", "omitted", "null")),
+		syntheticContract(eventContract("disks-metadata-event", "disk_list_update", "[]dto.DiskInfo",
+			"Disk list update event with kernel-only hardware and partition metadata",
+			constants.TopicDiskListUpdate, disks, "list", "omitted", "null")),
+		restMethodContract("disks-assignable", http.MethodGet, "/disks/assignable", "", "dto.AssignableDiskList",
+			"Assignable drives from native devs.ini enriched with kernel-only lsblk metadata", 200,
+			configureAssignable(&populatedDevs), "object", "list", "omitted"),
+		restMethodContract("disks-assignable-empty", http.MethodGet, "/disks/assignable", "", "dto.AssignableDiskList",
+			"Empty assignable drives list when devs.ini is readable with zero entries", 200,
+			configureAssignable(&emptyDevs), "object", "list", "zero"),
+		normalizeTimestamp(restMethodContract("disks-assignable-unavailable", http.MethodGet, "/disks/assignable", "", "dto.Response",
+			"Service unavailable when native devs.ini cannot be read", 503,
+			configureAssignable(nil), "object")),
+		restMethodContract("array-slot-assign", http.MethodPut, "/array/slots/disk1",
+			`{"disk_id":"WDC_WD120EFBX-68B0EN0_ASSIGN1"}`,
+			"dto.ArraySlotAssignmentResponse", "Assign an assignable drive to an empty stopped-array Data slot", 200,
+			configureArraySlot, "object"),
+		restMethodContract("array-slot-unassign", http.MethodDelete, "/array/slots/disk2", "",
+			"dto.ArraySlotAssignmentResponse", "Unassign a drive from a stopped-array Data slot", 200,
+			configureArraySlot, "object"),
+		normalizeTimestamp(restMethodContract("array-slot-parity-conflict", http.MethodPut, "/array/slots/parity2",
+			`{"disk_id":"WDC_WD120EFBX-68B0EN0_ASSIGN1"}`,
+			"dto.Response", "Parity slot assignment rejected without explicit allow_parity=true", 409,
+			configureArraySlot, "object")),
+	}
 }
 
 func systemSettingsContracts() []contractCapture {

@@ -1,0 +1,5 @@
+{
+  "success": false,
+  "message": "conflict: modifying parity slot \"parity2\" requires allow_parity=true",
+  "timestamp": "2000-01-01T00:00:00Z"
+}
