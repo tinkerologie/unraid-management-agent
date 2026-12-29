@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"time"
@@ -12,6 +13,48 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
+
+const (
+	flashBackupChunkWriteTimeout       = 60 * time.Second
+	flashBackupDeadlineRefreshInterval = time.Second
+)
+
+// rollingDeadlineWriter wraps an io.Writer and periodically extends the
+// underlying HTTP response write deadline during streaming writes so a stalled
+// reader cannot hold the single-flight backup lock indefinitely while healthy
+// slow downloads continue uninterrupted.
+type rollingDeadlineWriter struct {
+	w           io.Writer
+	setDeadline func(time.Time) error
+	now         func() time.Time
+	timeout     time.Duration
+	minInterval time.Duration
+	lastSet     time.Time
+}
+
+func newRollingDeadlineWriter(w io.Writer, rc *http.ResponseController) *rollingDeadlineWriter {
+	return &rollingDeadlineWriter{
+		w:           w,
+		setDeadline: rc.SetWriteDeadline,
+		now:         time.Now,
+		timeout:     flashBackupChunkWriteTimeout,
+		minInterval: flashBackupDeadlineRefreshInterval,
+	}
+}
+
+func (rw *rollingDeadlineWriter) extendDeadline() {
+	now := rw.now()
+	if !rw.lastSet.IsZero() && now.Sub(rw.lastSet) < rw.minInterval {
+		return
+	}
+	rw.lastSet = now
+	_ = rw.setDeadline(now.Add(rw.timeout))
+}
+
+func (rw *rollingDeadlineWriter) Write(p []byte) (int, error) {
+	rw.extendDeadline()
+	return rw.w.Write(p)
+}
 
 // requireFlashBackupDownloadCredential enforces strict verified-bearer
 // authentication on GET /api/v1/system/flash/backup. Unauthenticated callers
@@ -79,11 +122,12 @@ func (s *Server) handleFlashBackupDownload(w http.ResponseWriter, r *http.Reques
 	logger.Info("API: Streaming flash drive backup (compression level %d)", level)
 
 	headersWritten := false
-	err := s.GetFlashBackupController().StreamBackup(r.Context(), w, level, func(filename string) error {
+	rw := newRollingDeadlineWriter(w, http.NewResponseController(w))
+	err := s.GetFlashBackupController().StreamBackup(r.Context(), rw, level, func(filename string) error {
 		// Extend write deadline only after auth, validation, single-flight lock,
-		// and /boot readability preflight succeed.
-		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Time{})
+		// and /boot readability preflight succeed; keep it bounded with a
+		// rolling per-chunk deadline instead of disabling it permanently.
+		rw.extendDeadline()
 
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
@@ -97,7 +141,7 @@ func (s *Server) handleFlashBackupDownload(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		if headersWritten {
 			logger.Warning("API: Flash backup stream interrupted after headers were sent: %v", err)
-			return
+			panic(http.ErrAbortHandler)
 		}
 		respondFlashBackupError(w, err)
 	}

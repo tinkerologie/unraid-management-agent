@@ -300,6 +300,80 @@ func TestFlashBackupCompressionLevels(t *testing.T) {
 	}
 }
 
+func TestFlashBackupMultipleFilesAllCompressionLevels(t *testing.T) {
+	bootDir := t.TempDir()
+	incompressible := make([]byte, 4096)
+	for i := range incompressible {
+		incompressible[i] = byte((i*73 + 19) ^ (i >> 3))
+	}
+	wantFiles := map[string][]byte{
+		"empty.txt":             {},
+		"bzimage":               bytes.Repeat([]byte("kernel-chunk-"), 1500),
+		"config/ident.cfg":      []byte("NAME=\"Tower\"\nCOMMENT=\"Media server\"\n"),
+		"config/network.cfg":    bytes.Repeat([]byte("IFNAME[0]=\"br0\"\n"), 300),
+		"config/plugins/a.plg":  incompressible,
+		"config/plugins/b.plg":  []byte("short"),
+		"config/ssh/host_key":   bytes.Repeat([]byte{0x01, 0x02, 0xfe, 0xff}, 512),
+		"syslinux/syslinux.cfg": []byte("default menu.c32\nmenu title Lime Technology\n"),
+	}
+	for rel, content := range wantFiles {
+		createTestFile(t, bootDir, rel, content)
+	}
+
+	ctrl := NewFlashBackupController(FlashBackupOptions{BootDir: bootDir})
+
+	for _, level := range []int{0, 1, 6, 9} {
+		t.Run("level_"+string(rune('0'+level)), func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := ctrl.StreamBackup(context.Background(), &buf, level, nil); err != nil {
+				t.Fatalf("StreamBackup(level=%d) failed: %v", level, err)
+			}
+
+			zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+			if err != nil {
+				t.Fatalf("zip.NewReader(level=%d) failed: %v", level, err)
+			}
+			if len(zr.File) != len(wantFiles) {
+				t.Fatalf("level=%d: got %d entries, want %d", level, len(zr.File), len(wantFiles))
+			}
+
+			wantMethod := zip.Deflate
+			if level == 0 {
+				wantMethod = zip.Store
+			}
+
+			seen := make(map[string]bool, len(wantFiles))
+			for _, f := range zr.File {
+				if f.Method != wantMethod {
+					t.Errorf("level=%d file %q method = %d, want %d", level, f.Name, f.Method, wantMethod)
+				}
+				rc, err := f.Open()
+				if err != nil {
+					t.Fatalf("level=%d open %q: %v", level, f.Name, err)
+				}
+				got, err := io.ReadAll(rc)
+				_ = rc.Close()
+				if err != nil {
+					t.Fatalf("level=%d read %q: %v", level, f.Name, err)
+				}
+				want, ok := wantFiles[f.Name]
+				if !ok {
+					t.Fatalf("level=%d unexpected zip entry %q", level, f.Name)
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("level=%d file %q content mismatch (got %d bytes, want %d bytes)", level, f.Name, len(got), len(want))
+				}
+				seen[f.Name] = true
+			}
+			for name := range wantFiles {
+				if !seen[name] {
+					t.Errorf("level=%d missing file %q", level, name)
+				}
+			}
+		})
+	}
+}
+
 func TestFlashBackupPreflightUnavailable(t *testing.T) {
 	t.Run("missing boot dir", func(t *testing.T) {
 		ctrl := NewFlashBackupController(FlashBackupOptions{
@@ -313,6 +387,9 @@ func TestFlashBackupPreflightUnavailable(t *testing.T) {
 		})
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("got err %v, want ErrUnavailable", err)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("got err %v, want wrapped os.ErrNotExist", err)
 		}
 		if onReadyCalled {
 			t.Fatalf("onReady must not be called when /boot preflight fails")
@@ -354,6 +431,9 @@ func TestFlashBackupPreflightUnavailable(t *testing.T) {
 		})
 		if !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("got err %v, want ErrUnavailable", err)
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("got err %v, want wrapped os.ErrPermission", err)
 		}
 		if onReadyCalled {
 			t.Fatalf("onReady must not be called when /boot is unreadable")
@@ -715,4 +795,74 @@ func TestFlashBackupSaveCancellationCleansTempAndCrossLocks(t *testing.T) {
 	if _, err := ctrl.SaveBackup(context.Background(), &dto.FlashBackupRequest{DestinationDir: destDir}); err != nil {
 		t.Fatalf("SaveBackup after cancelled SaveBackup failed: %v", err)
 	}
+}
+
+type cancelAfterFirstWriteWriter struct {
+	buf      bytes.Buffer
+	cancel   context.CancelFunc
+	canceled bool
+}
+
+func (w *cancelAfterFirstWriteWriter) Write(p []byte) (int, error) {
+	n, err := w.buf.Write(p)
+	if !w.canceled && w.buf.Len() > 0 {
+		w.canceled = true
+		w.cancel()
+	}
+	return n, err
+}
+
+func TestFlashBackupMidStreamErrorDoesNotFinalizeZip(t *testing.T) {
+	t.Run("mid-stream context cancellation leaves archive unfinalized", func(t *testing.T) {
+		bootDir := t.TempDir()
+		createTestFile(t, bootDir, "a_first.bin", bytes.Repeat([]byte("A"), 64*1024))
+		createTestFile(t, bootDir, "z_second.bin", bytes.Repeat([]byte("Z"), 64*1024))
+
+		ctrl := NewFlashBackupController(FlashBackupOptions{BootDir: bootDir})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w := &cancelAfterFirstWriteWriter{cancel: cancel}
+		err := ctrl.StreamBackup(ctx, w, 0, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("StreamBackup err = %v, want context.Canceled", err)
+		}
+		if w.buf.Len() == 0 {
+			t.Fatal("expected partial bytes to have been written before cancellation")
+		}
+		if _, zipErr := zip.NewReader(bytes.NewReader(w.buf.Bytes()), int64(w.buf.Len())); zipErr == nil {
+			t.Fatal("truncated archive after mid-stream error must not be a valid readable ZIP")
+		}
+	})
+
+	t.Run("mid-stream unreadable file leaves archive unfinalized", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 0000")
+		}
+		bootDir := t.TempDir()
+		// Exceed zip.Writer's internal 4 KiB buffer so partial ZIP bytes are
+		// flushed to the output stream before the second file fails to open.
+		createTestFile(t, bootDir, "a_readable.bin", bytes.Repeat([]byte("first-file-content-"), 512))
+		unreadable := filepath.Join(bootDir, "z_unreadable.txt")
+		if err := os.WriteFile(unreadable, []byte("secret"), 0o600); err != nil {
+			t.Fatalf("write unreadable: %v", err)
+		}
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatalf("chmod unreadable: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o600) })
+
+		ctrl := NewFlashBackupController(FlashBackupOptions{BootDir: bootDir})
+		var buf bytes.Buffer
+		err := ctrl.StreamBackup(context.Background(), &buf, 0, nil)
+		if err == nil {
+			t.Fatal("expected error reading chmod 0000 file")
+		}
+		if buf.Len() == 0 {
+			t.Fatal("expected first file bytes to have been streamed before failure")
+		}
+		if _, zipErr := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); zipErr == nil {
+			t.Fatal("partial archive after unreadable file error must not be a valid readable ZIP")
+		}
+	})
 }

@@ -90,10 +90,10 @@
         (umask 077; grep -v '^[[:space:]]*COLLECTION_MODE=' "{{ config_dir }}/config.cfg" > "$tmp") || rc=$?
         [ "$rc" -le 1 ] || { rm -f "$tmp"; exit "$rc"; }
         if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then
-          printf '\n' >> "$tmp"
+          printf '\n' >> "$tmp" || { rm -f "$tmp"; exit 1; }
         fi
-        printf 'COLLECTION_MODE="%s"\n' '{{ collection_mode }}' >> "$tmp"
-        mv "$tmp" "{{ config_dir }}/config.cfg"
+        printf 'COLLECTION_MODE="%s"\n' '{{ collection_mode }}' >> "$tmp" &&
+          mv "$tmp" "{{ config_dir }}/config.cfg" || { rm -f "$tmp"; exit 1; }
         touch "{{ config_dir }}/.collection-mode-migrated"
       changed_when: true
 
