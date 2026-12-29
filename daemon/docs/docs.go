@@ -5290,6 +5290,105 @@ const docTemplate = `{
                 }
             }
         },
+        "/settings/ssh": {
+            "get": {
+                "description": "Read persistent SSH enabled state, configured port, and live sshd daemon status from runtime state with boot config fallback",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Get persistent SSH configuration",
+                "responses": {
+                    "200": {
+                        "description": "Persistent SSH configuration and sshd status",
+                        "schema": {
+                            "$ref": "#/definitions/dto.SSHSettings"
+                        }
+                    },
+                    "503": {
+                        "description": "SSH configuration unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Apply a partial persistent update to SSH enabled state or listening port via emhttpd while preserving Management Access settings",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Update persistent SSH configuration",
+                "parameters": [
+                    {
+                        "description": "Partial SSH configuration update payload",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.SSHSettingsUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Updated SSH configuration and sshd status",
+                        "schema": {
+                            "$ref": "#/definitions/dto.SSHSettings"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network writes locked",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "SSH port collides with active Management Access or Management Agent port",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "emhttpd rejected or failed to confirm update",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "emhttpd or Management Access runtime baseline unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/settings/system": {
             "get": {
                 "description": "Read Unraid system settings",
@@ -5353,6 +5452,125 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Failed to update",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/settings/time": {
+            "get": {
+                "description": "Read current UTC time, configured Unraid timezone, NTP enabled/running state, and four positional NTP server slots",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Get system time and NTP configuration",
+                "responses": {
+                    "200": {
+                        "description": "System time and NTP settings",
+                        "schema": {
+                            "$ref": "#/definitions/dto.SystemTime"
+                        }
+                    },
+                    "503": {
+                        "description": "System time state unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Apply a partial persistent update to timezone, NTP synchronization, NTP server slots, or manual date/time via emhttpd",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "Update persistent system time and NTP configuration",
+                "parameters": [
+                    {
+                        "description": "Partial system time update payload",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.SystemTimeUpdateRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Updated system time and NTP settings",
+                        "schema": {
+                            "$ref": "#/definitions/dto.SystemTime"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid request payload",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Network writes locked",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "502": {
+                        "description": "emhttpd rejected or failed to confirm update",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "emhttpd or runtime state unavailable",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/settings/timezones": {
+            "get": {
+                "description": "Parse Unraid's system timezone table into IANA identifiers and display labels",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Configuration"
+                ],
+                "summary": "List selectable Unraid timezones",
+                "responses": {
+                    "200": {
+                        "description": "Selectable Unraid timezones",
+                        "schema": {
+                            "$ref": "#/definitions/dto.TimezoneList"
+                        }
+                    },
+                    "503": {
+                        "description": "Timezone table unavailable",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -13397,6 +13615,46 @@ const docTemplate = `{
                 }
             }
         },
+        "dto.SSHSettings": {
+            "description": "Persistent SSH configuration and runtime sshd status",
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "description": "Whether SSH is persistently enabled (USE_SSH=\"yes\")",
+                    "type": "boolean",
+                    "example": true
+                },
+                "port": {
+                    "description": "Configured SSH listening port (PORTSSH, defaults to 22)",
+                    "type": "integer",
+                    "example": 22
+                },
+                "running": {
+                    "description": "Whether sshd is currently running",
+                    "type": "boolean",
+                    "example": true
+                },
+                "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.SSHSettingsUpdateRequest": {
+            "description": "Partial update payload for persistent SSH configuration",
+            "type": "object",
+            "properties": {
+                "enabled": {
+                    "description": "Persistently enable or disable SSH",
+                    "type": "boolean",
+                    "example": true
+                },
+                "port": {
+                    "description": "Target SSH port (1..65535)",
+                    "type": "integer",
+                    "example": 2222
+                }
+            }
+        },
         "dto.ServiceStatus": {
             "description": "Docker and VM Manager service enabled status",
             "type": "object",
@@ -14644,6 +14902,70 @@ const docTemplate = `{
                 }
             }
         },
+        "dto.SystemTime": {
+            "description": "System time, timezone, and NTP synchronization status",
+            "type": "object",
+            "properties": {
+                "current_time": {
+                    "description": "Current server time in UTC RFC 3339 format",
+                    "type": "string",
+                    "example": "2026-04-12T10:30:00Z"
+                },
+                "ntp_running": {
+                    "description": "Whether ntpd or chronyd is currently running",
+                    "type": "boolean",
+                    "example": true
+                },
+                "ntp_servers": {
+                    "description": "Configured NTP servers (4 positional slots; \"\" for unused slots)",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "time_zone": {
+                    "description": "Configured Unraid timezone (IANA identifier or \"custom\")",
+                    "type": "string",
+                    "example": "UTC"
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "use_ntp": {
+                    "description": "Whether NTP synchronization is enabled",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
+        "dto.SystemTimeUpdateRequest": {
+            "description": "Partial update payload for persistent system time and NTP configuration",
+            "type": "object",
+            "properties": {
+                "manual_date_time": {
+                    "description": "Manual local date/time (YYYY-MM-DD HH:mm:ss) when use_ntp is false",
+                    "type": "string",
+                    "example": "2026-04-12 10:30:00"
+                },
+                "ntp_servers": {
+                    "description": "Up to 4 NTP server hostnames or IP addresses",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "time_zone": {
+                    "description": "Target IANA timezone identifier",
+                    "type": "string",
+                    "example": "America/New_York"
+                },
+                "use_ntp": {
+                    "description": "Enable or disable NTP synchronization",
+                    "type": "boolean",
+                    "example": true
+                }
+            }
+        },
         "dto.TPMInfo": {
             "type": "object",
             "properties": {
@@ -14689,6 +15011,41 @@ const docTemplate = `{
                 "value_celsius": {
                     "type": "number",
                     "example": 45
+                }
+            }
+        },
+        "dto.TimezoneList": {
+            "description": "List of selectable Unraid timezones",
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "example": 418
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "timezones": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.TimezoneOption"
+                    }
+                }
+            }
+        },
+        "dto.TimezoneOption": {
+            "description": "Selectable Unraid timezone option",
+            "type": "object",
+            "properties": {
+                "label": {
+                    "description": "Human-readable display label",
+                    "type": "string",
+                    "example": "(UTC-05:00) Eastern Time"
+                },
+                "value": {
+                    "description": "IANA timezone identifier",
+                    "type": "string",
+                    "example": "America/New_York"
                 }
             }
         },

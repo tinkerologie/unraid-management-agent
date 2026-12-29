@@ -4723,6 +4723,36 @@ definitions:
         example: 100
         type: integer
     type: object
+  dto.SSHSettings:
+    description: Persistent SSH configuration and runtime sshd status
+    properties:
+      enabled:
+        description: Whether SSH is persistently enabled (USE_SSH="yes")
+        example: true
+        type: boolean
+      port:
+        description: Configured SSH listening port (PORTSSH, defaults to 22)
+        example: 22
+        type: integer
+      running:
+        description: Whether sshd is currently running
+        example: true
+        type: boolean
+      timestamp:
+        type: string
+    type: object
+  dto.SSHSettingsUpdateRequest:
+    description: Partial update payload for persistent SSH configuration
+    properties:
+      enabled:
+        description: Persistently enable or disable SSH
+        example: true
+        type: boolean
+      port:
+        description: Target SSH port (1..65535)
+        example: 2222
+        type: integer
+    type: object
   dto.ServiceStatus:
     description: Docker and VM Manager service enabled status
     properties:
@@ -5751,6 +5781,55 @@ definitions:
       timezone:
         type: string
     type: object
+  dto.SystemTime:
+    description: System time, timezone, and NTP synchronization status
+    properties:
+      current_time:
+        description: Current server time in UTC RFC 3339 format
+        example: "2026-04-12T10:30:00Z"
+        type: string
+      ntp_running:
+        description: Whether ntpd or chronyd is currently running
+        example: true
+        type: boolean
+      ntp_servers:
+        description: Configured NTP servers (4 positional slots; "" for unused slots)
+        items:
+          type: string
+        type: array
+      time_zone:
+        description: Configured Unraid timezone (IANA identifier or "custom")
+        example: UTC
+        type: string
+      timestamp:
+        type: string
+      use_ntp:
+        description: Whether NTP synchronization is enabled
+        example: true
+        type: boolean
+    type: object
+  dto.SystemTimeUpdateRequest:
+    description: Partial update payload for persistent system time and NTP configuration
+    properties:
+      manual_date_time:
+        description: Manual local date/time (YYYY-MM-DD HH:mm:ss) when use_ntp is
+          false
+        example: "2026-04-12 10:30:00"
+        type: string
+      ntp_servers:
+        description: Up to 4 NTP server hostnames or IP addresses
+        items:
+          type: string
+        type: array
+      time_zone:
+        description: Target IANA timezone identifier
+        example: America/New_York
+        type: string
+      use_ntp:
+        description: Enable or disable NTP synchronization
+        example: true
+        type: boolean
+    type: object
   dto.TPMInfo:
     properties:
       manufacturer:
@@ -5789,6 +5868,31 @@ definitions:
       value_celsius:
         example: 45
         type: number
+    type: object
+  dto.TimezoneList:
+    description: List of selectable Unraid timezones
+    properties:
+      count:
+        example: 418
+        type: integer
+      timestamp:
+        type: string
+      timezones:
+        items:
+          $ref: '#/definitions/dto.TimezoneOption'
+        type: array
+    type: object
+  dto.TimezoneOption:
+    description: Selectable Unraid timezone option
+    properties:
+      label:
+        description: Human-readable display label
+        example: (UTC-05:00) Eastern Time
+        type: string
+      value:
+        description: IANA timezone identifier
+        example: America/New_York
+        type: string
     type: object
   dto.TuningInfo:
     properties:
@@ -10382,6 +10486,73 @@ paths:
       summary: Get Docker and VM service enabled status
       tags:
       - Configuration
+  /settings/ssh:
+    get:
+      description: Read persistent SSH enabled state, configured port, and live sshd
+        daemon status from runtime state with boot config fallback
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Persistent SSH configuration and sshd status
+          schema:
+            $ref: '#/definitions/dto.SSHSettings'
+        "503":
+          description: SSH configuration unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get persistent SSH configuration
+      tags:
+      - Configuration
+    put:
+      consumes:
+      - application/json
+      description: Apply a partial persistent update to SSH enabled state or listening
+        port via emhttpd while preserving Management Access settings
+      parameters:
+      - description: Partial SSH configuration update payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.SSHSettingsUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Updated SSH configuration and sshd status
+          schema:
+            $ref: '#/definitions/dto.SSHSettings'
+        "400":
+          description: Invalid request payload
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network writes locked
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "409":
+          description: SSH port collides with active Management Access or Management
+            Agent port
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "502":
+          description: emhttpd rejected or failed to confirm update
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: emhttpd or Management Access runtime baseline unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Update persistent SSH configuration
+      tags:
+      - Configuration
   /settings/system:
     get:
       description: Read Unraid system settings
@@ -10426,6 +10597,86 @@ paths:
           schema:
             $ref: '#/definitions/dto.Response'
       summary: Update system settings
+      tags:
+      - Configuration
+  /settings/time:
+    get:
+      description: Read current UTC time, configured Unraid timezone, NTP enabled/running
+        state, and four positional NTP server slots
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: System time and NTP settings
+          schema:
+            $ref: '#/definitions/dto.SystemTime'
+        "503":
+          description: System time state unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: Get system time and NTP configuration
+      tags:
+      - Configuration
+    put:
+      consumes:
+      - application/json
+      description: Apply a partial persistent update to timezone, NTP synchronization,
+        NTP server slots, or manual date/time via emhttpd
+      parameters:
+      - description: Partial system time update payload
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.SystemTimeUpdateRequest'
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Updated system time and NTP settings
+          schema:
+            $ref: '#/definitions/dto.SystemTime'
+        "400":
+          description: Invalid request payload
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Network writes locked
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "502":
+          description: emhttpd rejected or failed to confirm update
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: emhttpd or runtime state unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Update persistent system time and NTP configuration
+      tags:
+      - Configuration
+  /settings/timezones:
+    get:
+      description: Parse Unraid's system timezone table into IANA identifiers and
+        display labels
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Selectable Unraid timezones
+          schema:
+            $ref: '#/definitions/dto.TimezoneList'
+        "503":
+          description: Timezone table unavailable
+          schema:
+            $ref: '#/definitions/dto.Response'
+      summary: List selectable Unraid timezones
       tags:
       - Configuration
   /settings/vm:

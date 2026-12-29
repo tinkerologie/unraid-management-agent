@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/platform"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/controllers"
 )
 
 func restContract(id, path, model, description string, status int, configure func(*Server), semantics ...string) contractCapture {
@@ -43,8 +45,72 @@ func syntheticContract(c contractCapture) contractCapture {
 	return c
 }
 
+func restMethodContract(id, method, path, body, model, description string, status int, configure func(*testing.T, *Server), semantics ...string) contractCapture {
+	return contractCapture{
+		contractCase: contractCase{ID: id, Transport: "rest", Method: method,
+			Path: "/api/v1" + path, Status: status, Model: model, Case: description,
+			Semantics: semantics, Origin: "producer-reachable"},
+		body:           body,
+		configureWithT: configure,
+	}
+}
+
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), unraidCompatibilityContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts())
+}
+
+func systemSettingsContracts() []contractCapture {
+	timeVarIni := "csrf_token=\"CONTRACT_CSRF\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
+	tzTable := "UTC|(UTC+00:00) Coordinated Universal Time\nAmerica/New_York|(UTC-05:00) Eastern Time (US & Canada)\n"
+
+	configureTime := func(t *testing.T, s *Server) {
+		t.Helper()
+		h := newAPIFakeEmhttpd(t, timeVarIni, "", tzTable)
+		s.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			IdentCfgPath:      h.identCfgPath,
+			TimezonesKeyPath:  h.timezonesKeyPath,
+			EmhttpdSocketPath: h.sockPath,
+			AgentPort:         8043,
+			Now:               func() time.Time { return contractTime },
+			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"ntpd": {}} },
+			ResetTZ:           func(context.Context) error { return nil },
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			OnSettingsUpdated: func() {},
+		}))
+	}
+
+	configureSSH := func(t *testing.T, s *Server) {
+		t.Helper()
+		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
+		s.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			VarIniPath:        h.varIniPath,
+			IdentCfgPath:      h.identCfgPath,
+			EmhttpdSocketPath: h.sockPath,
+			AgentPort:         8043,
+			Now:               func() time.Time { return contractTime },
+			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"sshd": {}} },
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       500 * time.Millisecond,
+			OnSettingsUpdated: func() {},
+		}))
+	}
+
+	return []contractCapture{
+		restMethodContract("settings-time", http.MethodGet, "/settings/time", "", "dto.SystemTime",
+			"Current UTC time, configured timezone, NTP status, and 4-slot NTP servers", 200, configureTime, "object", "list"),
+		restMethodContract("settings-time-update", http.MethodPut, "/settings/time",
+			`{"time_zone":"America/New_York","use_ntp":true,"ntp_servers":["time1.google.com","time2.google.com"]}`,
+			"dto.SystemTime", "Partial persistent system time and NTP update via emhttpd", 200, configureTime, "object", "list"),
+		restMethodContract("settings-timezones", http.MethodGet, "/settings/timezones", "", "dto.TimezoneList",
+			"Selectable Unraid timezones parsed from timezones.key", 200, configureTime, "object", "list"),
+		restMethodContract("settings-ssh", http.MethodGet, "/settings/ssh", "", "dto.SSHSettings",
+			"Persistent SSH configuration and live sshd daemon status", 200, configureSSH, "object"),
+		restMethodContract("settings-ssh-update", http.MethodPut, "/settings/ssh",
+			`{"enabled":true,"port":2222}`,
+			"dto.SSHSettings", "Partial persistent SSH port update via emhttpd", 200, configureSSH, "object"),
+	}
 }
 
 func unraidCompatibilityContracts() []contractCapture {

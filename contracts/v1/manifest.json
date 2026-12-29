@@ -536,6 +536,84 @@
       "sha256": "8b27d9a121ad397f35d621d3ae0d0dcb4f0689b88768c3baef804b9e693f2d48"
     },
     {
+      "id": "settings-ssh",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/settings/ssh",
+      "status": 200,
+      "model": "dto.SSHSettings",
+      "case": "Persistent SSH configuration and live sshd daemon status",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-ssh.json",
+      "sha256": "8f70baa6e44628cf38213ed3085035b07b6ef632486efceb0fbe0fcb6823f00f"
+    },
+    {
+      "id": "settings-ssh-update",
+      "transport": "rest",
+      "method": "PUT",
+      "path": "/api/v1/settings/ssh",
+      "status": 200,
+      "model": "dto.SSHSettings",
+      "case": "Partial persistent SSH port update via emhttpd",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-ssh-update.json",
+      "sha256": "9123fe02145a5c7530d3b6602b4fc8b5a0f3a0a3fa258473d0022fe97b8bf54d"
+    },
+    {
+      "id": "settings-time",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/settings/time",
+      "status": 200,
+      "model": "dto.SystemTime",
+      "case": "Current UTC time, configured timezone, NTP status, and 4-slot NTP servers",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-time.json",
+      "sha256": "52ff230d20c4b9b324255a3079b57d2dc79b6565fa670d276d56741b3e14377a"
+    },
+    {
+      "id": "settings-time-update",
+      "transport": "rest",
+      "method": "PUT",
+      "path": "/api/v1/settings/time",
+      "status": 200,
+      "model": "dto.SystemTime",
+      "case": "Partial persistent system time and NTP update via emhttpd",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-time-update.json",
+      "sha256": "2f2bb0b7e618706bdfd1054f27d25351cda3c7aaa57f407470ad9dc8f15ca524"
+    },
+    {
+      "id": "settings-timezones",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/settings/timezones",
+      "status": 200,
+      "model": "dto.TimezoneList",
+      "case": "Selectable Unraid timezones parsed from timezones.key",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "settings-timezones.json",
+      "sha256": "5fddc1bbd1e33d6f5f8c32a2f7ae34ba664f5e9f495779c0503f17e2a75aa9d3"
+    },
+    {
       "id": "shares-empty",
       "transport": "rest",
       "method": "GET",

@@ -1,0 +1,13 @@
+{
+  "current_time": "2026-01-01T00:00:00Z",
+  "time_zone": "America/New_York",
+  "use_ntp": true,
+  "ntp_running": true,
+  "ntp_servers": [
+    "time1.google.com",
+    "time2.google.com",
+    "",
+    ""
+  ],
+  "timestamp": "2026-01-01T00:00:00Z"
+}
