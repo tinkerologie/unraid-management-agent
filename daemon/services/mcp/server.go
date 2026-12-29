@@ -127,6 +127,8 @@ type Server struct {
 	systemSettingsController *controllers.SystemSettingsController
 	upsConfigMu              sync.RWMutex
 	upsConfigController      *controllers.UPSConfigController
+	flashBackupMu            sync.RWMutex
+	flashBackupController    *controllers.FlashBackupController
 	assignableDisksMu        sync.RWMutex
 	assignableDisksProvider  *collectors.AssignableDisksProvider
 	toolsListLoggedSessions  sync.Map
@@ -151,6 +153,7 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 		s.pluginLifecycleService = apiServer.PluginLifecycle()
 		s.systemSettingsController = apiServer.GetSystemSettingsController()
 		s.upsConfigController = apiServer.GetUPSConfigController()
+		s.flashBackupController = apiServer.GetFlashBackupController()
 		s.assignableDisksProvider = apiServer.GetAssignableDisksProvider()
 	} else {
 		s.communityAppsCatalog = communityapps.NewHostCatalog()
@@ -168,6 +171,13 @@ func NewServer(ctx *domain.Context, cacheProvider CacheProvider) *Server {
 			AgentPort: port,
 		})
 		s.upsConfigController = controllers.NewUPSConfigController(controllers.UPSConfigOptions{})
+		var sysFn func() *dto.SystemInfo
+		if cacheProvider != nil {
+			sysFn = cacheProvider.GetSystemCache
+		}
+		s.flashBackupController = controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			SystemInfoFn: sysFn,
+		})
 		s.assignableDisksProvider = collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{})
 	}
 	return s
@@ -373,6 +383,7 @@ func (s *Server) Initialize() error {
 	s.registerTuningTools()
 	s.registerSystemSettingsTools()
 	s.registerUPSConfigTools()
+	s.registerFlashBackupTools()
 	s.registerAssignableDisksTools()
 	s.registerNotificationTools()
 
@@ -479,15 +490,30 @@ func (s *Server) GetHTTPHandler() http.Handler {
 // finish well within it.
 var mcpPostWriteTimeout = controllers.PluginRefreshWriteTimeout
 
-// extendPostWriteDeadline gives POST requests a bounded, longer write deadline.
+type writeDeadlineControllerKey struct{}
+
+// extendPostWriteDeadline gives POST requests a bounded, longer write deadline
+// and attaches the http.ResponseController to the request context so
+// long-running tools (such as local flash backups) can clear the write deadline
+// after auth, confirmation, validation, and preflight succeed.
 // Writers without deadline support keep the server default.
 func extendPostWriteDeadline(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(mcpPostWriteTimeout))
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(mcpPostWriteTimeout))
+			r = r.WithContext(context.WithValue(r.Context(), writeDeadlineControllerKey{}, rc))
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// clearHTTPWriteDeadline removes the HTTP response write deadline attached to
+// ctx by extendPostWriteDeadline, if present.
+func clearHTTPWriteDeadline(ctx context.Context) {
+	if rc, ok := ctx.Value(writeDeadlineControllerKey{}).(*http.ResponseController); ok && rc != nil {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
 }
 
 // GetStatelessHTTPHandler returns the sessionless Streamable HTTP handler.

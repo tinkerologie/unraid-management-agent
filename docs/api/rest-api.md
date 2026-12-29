@@ -4031,6 +4031,108 @@ Get USB flash boot drive health information.
 
 ---
 
+### GET /system/flash/backup
+
+Stream a freshly built pure-Go ZIP archive of the Unraid USB flash drive (`/boot`) directly to the caller without staging temporary files in RAM or on disk. Works even while the array is stopped.
+
+> **Security:** Because `/boot` contains unredacted host secrets (`shadow`, SSH/SSL/WireGuard private keys, API tokens, and license `.key` files), this endpoint **strictly requires a verified bearer `API_TOKEN`**. When no API token is configured, it returns `403 Forbidden` with `Cache-Control: no-store` even if `ALLOW_UNAUTHENTICATED_WRITES=true`. Authenticated reads remain permitted when `READ_ONLY=true`.
+
+**Query Parameters**:
+
+| Parameter | Type    | Required | Description                                               | Default |
+| --------- | ------- | -------- | --------------------------------------------------------- | ------- |
+| `level`   | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate) | `6`     |
+
+**Excluded Entries**:
+
+- Top-level entries matching Unraid's native `flash_backup` skip list (`prev`, `previous`, `System Volume Information`, `.Trash-0`, `.Trashes`, `.Spotlight-V100`, `.fseventsd`, `.TemporaryItems`, case-insensitive) and top-level `*-boot-backup-*.zip` files.
+- All symlinks and non-regular files (FIFOs, sockets, device nodes).
+
+**Response Headers (200 OK)**:
+
+- `Content-Type: application/zip`
+- `Content-Disposition: attachment; filename="<server>-v<version>-boot-backup-<YYYYMMDD-HHMMSS>.zip"`
+- `X-Content-Type-Options: nosniff`
+- `Cache-Control: no-store`
+- `X-Accel-Buffering: no`
+
+**Status Codes**:
+
+| Code  | Meaning                                                        |
+| ----- | -------------------------------------------------------------- |
+| `200` | Binary ZIP stream of `/boot`                                   |
+| `400` | Invalid `level` query parameter                                |
+| `401` | Missing or invalid bearer token when `API_TOKEN` is configured |
+| `403` | No verified bearer `API_TOKEN` configured                      |
+| `409` | Another flash backup is already in progress                    |
+| `503` | `/boot` is missing or unreadable (returned before ZIP headers) |
+
+**Example**:
+
+```bash
+curl -H "Authorization: Bearer $API_TOKEN" \
+  -J -O "http://192.168.20.21:8043/api/v1/system/flash/backup?level=6"
+```
+
+---
+
+### POST /system/flash/backup
+
+Create a pure-Go ZIP archive of `/boot` and atomically save it with `0600` permissions inside a validated existing directory strictly under `/mnt/`, returning archive metadata and a SHA-256 digest.
+
+> **Security:** Strictly requires a verified bearer `API_TOKEN` (returns `403 Forbidden` with `Cache-Control: no-store` when no token is configured, even if `ALLOW_UNAUTHENTICATED_WRITES=true`) and is disabled when `READ_ONLY=true`.
+
+**Request Body**:
+
+```json
+{
+  "destination_dir": "/mnt/user/backups/flash",
+  "compression_level": 6
+}
+```
+
+| Field               | Type    | Required | Description                                                                           |
+| ------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
+| `destination_dir`   | string  | Yes      | Existing directory whose symlink-resolved canonical path lies strictly inside `/mnt/` |
+| `compression_level` | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate; defaults to `6`)            |
+
+**Response (200 OK)**:
+
+```json
+{
+  "filename": "tower-v7-2-0-boot-backup-20260101-000000.zip",
+  "path": "/mnt/user/backups/flash/tower-v7-2-0-boot-backup-20260101-000000.zip",
+  "size_bytes": 177,
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "duration_ms": 142,
+  "timestamp": "2026-01-01T00:00:00Z"
+}
+```
+
+**Status Codes**:
+
+| Code  | Meaning                                                                         |
+| ----- | ------------------------------------------------------------------------------- |
+| `200` | Backup archive saved atomically and verified; returns metadata JSON             |
+| `400` | Invalid JSON, invalid `compression_level`, or `destination_dir` outside `/mnt/` |
+| `401` | Missing or invalid bearer token when `API_TOKEN` is configured                  |
+| `403` | No verified bearer `API_TOKEN` configured or agent is in read-only mode         |
+| `409` | Another flash backup is already in progress (shared single-flight lock)         |
+| `413` | Request body exceeds maximum size                                               |
+| `503` | `/boot` is missing or unreadable                                                |
+| `507` | Destination available space (`statfs`) is below 1.5x the included `/boot` size  |
+
+**Example**:
+
+```bash
+curl -X POST http://192.168.20.21:8043/api/v1/system/flash/backup \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"destination_dir":"/mnt/user/backups/flash","compression_level":6}'
+```
+
+---
+
 ### GET /network/{interface}/config
 
 Get network interface configuration.

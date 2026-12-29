@@ -27,8 +27,12 @@ for path in (root / 'ansible').rglob('*'):
         assert not re.search(pattern, text, re.M), f'Unsafe SSH configuration in {path}'
 deploy = (root / 'ansible/roles/deploy/tasks/main.yml').read_text()
 policy = (root / 'ansible/group_vars/all.yml').read_text()
+verify_collectors = (root / 'ansible/roles/verify/tasks/notifications_collectors.yml').read_text()
 assert 'uma_scp_argv' in deploy
 assert all(value in policy for value in ('ansible_ssh_private_key_file', "'-P'", 'uma_ssh_option_argv'))
+assert 'collection_mode:' in policy and "default('dynamic')" in policy
+assert 'COLLECTION_MODE=' in deploy
+assert 'all_collectors.json.mode == collection_mode' in verify_collectors
 PY
 
 # Ansible selects its YAML inventory parser by extension; .example is not YAML.
@@ -189,7 +193,7 @@ host = {'ansible_host': '192.0.2.15', 'ansible_user': 'root', 'ansible_port': 22
 (base / 'inventory.json').write_text(json.dumps({'all': {'hosts': {'unraid': host}}}))
 (base / 'bundle with spaces.tgz').write_text('transport fixture')
 (base / 'group_vars').symlink_to(root / 'ansible/group_vars', target_is_directory=True)
-extract = "{{ ((lookup('file', '" + str(root / 'ansible/roles/deploy/tasks/main.yml') + "') | from_yaml)[0].block | selectattr('name', 'equalto', 'Upload plugin bundle via SCP') | list) | to_nice_yaml }}"
+extract = "{{ (((lookup('file', '" + str(root / 'ansible/roles/deploy/tasks/main.yml') + "') | from_yaml) | selectattr('block', 'defined') | first).block | selectattr('name', 'equalto', 'Upload plugin bundle via SCP') | list) | to_nice_yaml }}"
 play = [{'hosts': 'unraid', 'gather_facts': False,
          'tasks': [{'name': 'Extract the real deployment upload task', 'delegate_to': 'localhost',
                     'ansible.builtin.copy': {'dest': str(base / 'upload.yml'), 'content': extract, 'mode': '0600'}},
@@ -216,5 +220,108 @@ assert records[0][-1] == remote and ' ' in records[0][-2], records[0]
 assert records[1][-2] == remote and ' ' in records[1][-1], records[1]
 assert records[2][-2:] == [host['plugin_bundle'], 'root@192.0.2.15:/tmp/unraid-management-agent.tgz'], records[2]
 print('PASS: rendered SCP upload, download and deployment argv preserve key, port and spaced paths')
+PY
+
+# Exercise collection_mode default, validation, and config.cfg deployment (#459)
+# without contacting any remote host.
+python3 - "$ROOT" "$SANDBOX" <<'PY'
+import json, pathlib, subprocess, sys
+root, base = map(pathlib.Path, sys.argv[1:3])
+mode_dir = base / 'collection-mode'
+mode_dir.mkdir()
+(mode_dir / 'group_vars').symlink_to(root / 'ansible/group_vars', target_is_directory=True)
+inv_host = {
+    'ansible_connection': 'local',
+    'ansible_host': '192.0.2.15',
+    'ansible_user': 'root',
+    'ansible_port': 2222,
+    'ansible_ssh_private_key_file': str(base / 'key'),
+    'uma_known_hosts_file': str(base / 'known_hosts'),
+    'uma_ssh_control_dir': str(base / 'sockets'),
+}
+(mode_dir / 'inv.json').write_text(json.dumps({'all': {'hosts': {'unraid': inv_host}}}))
+
+# Extract Validate collection_mode + config tasks directly from deploy/tasks/main.yml
+# and run them locally against a temp config_dir (turning raw into local shell).
+extract_play = [{
+    'hosts': 'unraid',
+    'gather_facts': False,
+    'tasks': [
+        {
+            'name': 'Load deploy tasks',
+            'ansible.builtin.set_fact': {
+                'deploy_doc': "{{ lookup('file', '" + str(root / 'ansible/roles/deploy/tasks/main.yml') + "') | from_yaml }}",
+            },
+        },
+        {
+            'name': 'Extract validation and config tasks',
+            'ansible.builtin.copy': {
+                'dest': str(mode_dir / 'mode_tasks.yml'),
+                'mode': '0600',
+                'content': (
+                    "{{ ("
+                    "(deploy_doc | selectattr('name', 'equalto', 'Validate collection_mode') | list) + "
+                    "((deploy_doc | selectattr('block', 'defined') | first).block "
+                    "| selectattr('name', 'in', ['Create config directory', 'Create default configuration', 'Ensure collection mode configuration']) | list)"
+                    ") | to_nice_yaml }}"
+                ),
+            },
+        },
+    ],
+}]
+(mode_dir / 'extract.json').write_text(json.dumps(extract_play))
+r = subprocess.run(['ansible-playbook', '-i', str(mode_dir / 'inv.json'), str(mode_dir / 'extract.json')],
+                   capture_output=True, text=True)
+assert r.returncode == 0, r.stdout + r.stderr
+
+tasks_text = (mode_dir / 'mode_tasks.yml').read_text()
+assert 'Validate collection_mode' in tasks_text, tasks_text
+assert 'Ensure collection mode configuration' in tasks_text, tasks_text
+# Run extracted tasks locally (replacing raw with shell for local execution).
+(mode_dir / 'local_mode_tasks.yml').write_text(tasks_text.replace('ansible.builtin.raw:', 'ansible.builtin.shell:'))
+run_play = [{
+    'hosts': 'unraid',
+    'gather_facts': False,
+    'tasks': [{'name': 'Run extracted collection_mode tasks', 'ansible.builtin.include_tasks': str(mode_dir / 'local_mode_tasks.yml')}],
+}]
+(mode_dir / 'run.json').write_text(json.dumps(run_play))
+
+# 1) Fresh deploy: defaults to dynamic, creates config.cfg + .collection-mode-migrated.
+fresh_cfg_dir = mode_dir / 'fresh'
+r = subprocess.run(['ansible-playbook', '-i', str(mode_dir / 'inv.json'), str(mode_dir / 'run.json'),
+                    '-e', f'config_dir={fresh_cfg_dir}'], capture_output=True, text=True)
+assert r.returncode == 0, r.stdout + r.stderr
+fresh_cfg = (fresh_cfg_dir / 'config.cfg').read_text().splitlines()
+assert 'PORT="8043"' in fresh_cfg, fresh_cfg
+assert fresh_cfg.count('COLLECTION_MODE="dynamic"') == 1, fresh_cfg
+assert (fresh_cfg_dir / '.collection-mode-migrated').exists()
+
+# 2) Existing config without COLLECTION_MODE and without trailing newline -> upgraded to dynamic.
+existing_dir = mode_dir / 'existing'
+existing_dir.mkdir()
+(existing_dir / 'config.cfg').write_text('PORT="9000"\nINTERVAL_SYSTEM="15"')
+r = subprocess.run(['ansible-playbook', '-i', str(mode_dir / 'inv.json'), str(mode_dir / 'run.json'),
+                    '-e', f'config_dir={existing_dir}'], capture_output=True, text=True)
+assert r.returncode == 0, r.stdout + r.stderr
+existing_lines = (existing_dir / 'config.cfg').read_text().splitlines()
+assert existing_lines == ['PORT="9000"', 'INTERVAL_SYSTEM="15"', 'COLLECTION_MODE="dynamic"'], existing_lines
+assert (existing_dir / '.collection-mode-migrated').exists()
+
+# 3) Explicit manual override via extra-vars replaces prior COLLECTION_MODE cleanly.
+r = subprocess.run(['ansible-playbook', '-i', str(mode_dir / 'inv.json'), str(mode_dir / 'run.json'),
+                    '-e', f'config_dir={existing_dir}', '-e', 'collection_mode=manual'],
+                   capture_output=True, text=True)
+assert r.returncode == 0, r.stdout + r.stderr
+manual_lines = (existing_dir / 'config.cfg').read_text().splitlines()
+assert manual_lines == ['PORT="9000"', 'INTERVAL_SYSTEM="15"', 'COLLECTION_MODE="manual"'], manual_lines
+
+# 4) Invalid collection_mode is rejected before touching config_dir.
+invalid_dir = mode_dir / 'invalid'
+r = subprocess.run(['ansible-playbook', '-i', str(mode_dir / 'inv.json'), str(mode_dir / 'run.json'),
+                    '-e', f'config_dir={invalid_dir}', '-e', 'collection_mode=dynamic;rm -rf /'],
+                   capture_output=True, text=True)
+assert r.returncode != 0, 'Invalid collection_mode should fail validation'
+assert not invalid_dir.exists(), 'Invalid collection_mode should fail before creating config_dir'
+print('PASS: collection_mode defaults to dynamic, supports manual override, and rejects invalid values')
 PY
 echo 'All Ansible SSH authentication checks passed.'

@@ -93,6 +93,8 @@ type Server struct {
 	upsConfigController      *controllers.UPSConfigController
 	arraySlotMu              sync.RWMutex
 	arraySlotController      *controllers.ArraySlotController
+	flashBackupMu            sync.RWMutex
+	flashBackupController    *controllers.FlashBackupController
 	assignableDisksMu        sync.RWMutex
 	assignableDisksProvider  *collectors.AssignableDisksProvider
 	agentSvc                 *agent.Service
@@ -183,6 +185,9 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 	})
 	s.arraySlotController = controllers.NewArraySlotController(controllers.ArraySlotOptions{
 		OnUpdated: s.TriggerDiskAndArrayRefresh,
+	})
+	s.flashBackupController = controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+		SystemInfoFn: s.GetSystemCache,
 	})
 
 	if !ctx.WebSocketDisabled {
@@ -286,6 +291,8 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/system/reboot", s.handleSystemReboot).Methods("POST")
 	api.HandleFunc("/system/shutdown", s.handleSystemShutdown).Methods("POST")
 	api.HandleFunc("/system/flash", s.handleFlashHealth).Methods("GET") // Issue #51
+	api.HandleFunc("/system/flash/backup", s.handleFlashBackupDownload).Methods("GET")
+	api.HandleFunc("/system/flash/backup", s.handleFlashBackupCreate).Methods("POST")
 	api.HandleFunc("/network", s.handleNetwork).Methods("GET")
 	api.HandleFunc("/network/access-urls", s.handleNetworkAccessURLs).Methods("GET")
 	api.HandleFunc("/network/cards", s.handleNetworkCards).Methods("GET")
@@ -1328,6 +1335,37 @@ func (s *Server) GetArraySlotController() *controllers.ArraySlotController {
 		})
 	}
 	return s.arraySlotController
+}
+
+// SetFlashBackupController injects the controller used by flash drive backup
+// REST endpoints and MCP tools.
+func (s *Server) SetFlashBackupController(ctrl *controllers.FlashBackupController) {
+	if ctrl != nil {
+		ctrl.SetSystemInfoFnIfNil(s.GetSystemCache)
+	}
+	s.flashBackupMu.Lock()
+	s.flashBackupController = ctrl
+	s.flashBackupMu.Unlock()
+}
+
+// GetFlashBackupController returns the shared flash backup controller, lazily
+// initializing a single instance if none is currently set.
+func (s *Server) GetFlashBackupController() *controllers.FlashBackupController {
+	s.flashBackupMu.RLock()
+	ctrl := s.flashBackupController
+	s.flashBackupMu.RUnlock()
+	if ctrl != nil {
+		return ctrl
+	}
+
+	s.flashBackupMu.Lock()
+	defer s.flashBackupMu.Unlock()
+	if s.flashBackupController == nil {
+		s.flashBackupController = controllers.NewFlashBackupController(controllers.FlashBackupOptions{
+			SystemInfoFn: s.GetSystemCache,
+		})
+	}
+	return s.flashBackupController
 }
 
 // SetAgent wires the agent service into the API server.

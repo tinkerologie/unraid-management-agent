@@ -1479,3 +1479,87 @@ func TestValidateArraySlotDiskID(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateFlashBackupCompressionLevel(t *testing.T) {
+	tests := []struct {
+		name    string
+		level   int
+		wantErr bool
+		errMsg  string
+	}{
+		{name: "min store level 0", level: 0, wantErr: false},
+		{name: "fast level 1", level: 1, wantErr: false},
+		{name: "default level 6", level: 6, wantErr: false},
+		{name: "max level 9", level: 9, wantErr: false},
+		{name: "negative -1", level: -1, wantErr: true, errMsg: "between 0 and 9"},
+		{name: "negative -100", level: -100, wantErr: true, errMsg: "between 0 and 9"},
+		{name: "above max 10", level: 10, wantErr: true, errMsg: "between 0 and 9"},
+		{name: "far above max 99", level: 99, wantErr: true, errMsg: "between 0 and 9"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateFlashBackupCompressionLevel(tt.level)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateFlashBackupCompressionLevel(%d) error = %v, wantErr %v", tt.level, err, tt.wantErr)
+				return
+			}
+			if tt.wantErr && tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
+				t.Errorf("ValidateFlashBackupCompressionLevel(%d) error = %q, want substring %q", tt.level, err.Error(), tt.errMsg)
+			}
+		})
+	}
+}
+
+func TestValidateFlashBackupDestinationPath(t *testing.T) {
+	tests := []struct {
+		name      string
+		rawDest   string
+		mountRoot string
+		wantErr   bool
+		errMsg    string
+	}{
+		// Valid paths
+		{name: "valid user share", rawDest: "/mnt/user/backups/flash", mountRoot: "/mnt", wantErr: false},
+		{name: "valid cache share with spaces", rawDest: "/mnt/cache/My Backups/flash_2026", mountRoot: "/mnt", wantErr: false},
+		{name: "valid double dots inside filename", rawDest: "/mnt/user/archive..old/flash", mountRoot: "/mnt", wantErr: false},
+		{name: "valid with empty mountRoot hint", rawDest: "/mnt/disks/usb-backup", mountRoot: "", wantErr: false},
+
+		// Invalid: empty / whitespace
+		{name: "empty path", rawDest: "", mountRoot: "/mnt", wantErr: true, errMsg: "destination_dir is required"},
+		{name: "whitespace only", rawDest: "   \t  ", mountRoot: "/mnt", wantErr: true, errMsg: "destination_dir is required"},
+
+		// Invalid: null byte and control characters / command injection
+		{name: "null byte injection", rawDest: "/mnt/user/backups\x00", mountRoot: "/mnt", wantErr: true, errMsg: "null byte"},
+		{name: "null byte with shell command", rawDest: "/mnt/user/backups\x00; rm -rf /", mountRoot: "/mnt", wantErr: true, errMsg: "null byte"},
+		{name: "newline command injection", rawDest: "/mnt/user/backups\nrm -rf /", mountRoot: "/mnt", wantErr: true, errMsg: "control characters"},
+		{name: "carriage return injection", rawDest: "/mnt/user/backups\r;id", mountRoot: "/mnt", wantErr: true, errMsg: "control characters"},
+		{name: "tab control char", rawDest: "/mnt/user/backups\tdir", mountRoot: "/mnt", wantErr: true, errMsg: "control characters"},
+		{name: "del control char", rawDest: "/mnt/user/backups\x7f", mountRoot: "/mnt", wantErr: true, errMsg: "control characters"},
+
+		// Invalid: relative paths & relative command-injection payloads
+		{name: "relative path with mountRoot", rawDest: "user/backups", mountRoot: "/mnt", wantErr: true, errMsg: "must be an absolute path under /mnt/"},
+		{name: "relative path without mountRoot", rawDest: "user/backups", mountRoot: "", wantErr: true, errMsg: "must be an absolute path"},
+		{name: "command injection semicolon", rawDest: "; rm -rf /", mountRoot: "/mnt", wantErr: true, errMsg: "must be an absolute path"},
+		{name: "command injection subshell", rawDest: "$(id)", mountRoot: "/mnt", wantErr: true, errMsg: "must be an absolute path"},
+		{name: "command injection backtick", rawDest: "`whoami`", mountRoot: "/mnt", wantErr: true, errMsg: "must be an absolute path"},
+
+		// Invalid: path traversal (CWE-22)
+		{name: "traversal out of mnt", rawDest: "/mnt/../etc", mountRoot: "/mnt", wantErr: true, errMsg: "path traversal segments"},
+		{name: "traversal nested", rawDest: "/mnt/user/../user/backups", mountRoot: "/mnt", wantErr: true, errMsg: "path traversal segments"},
+		{name: "trailing traversal", rawDest: "/mnt/user/..", mountRoot: "/mnt", wantErr: true, errMsg: "path traversal segments"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateFlashBackupDestinationPath(tt.rawDest, tt.mountRoot)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateFlashBackupDestinationPath(%q, %q) error = %v, wantErr %v", tt.rawDest, tt.mountRoot, err, tt.wantErr)
+				return
+			}
+			if tt.wantErr && tt.errMsg != "" && !strings.Contains(err.Error(), tt.errMsg) {
+				t.Errorf("ValidateFlashBackupDestinationPath(%q, %q) error = %q, want substring %q", tt.rawDest, tt.mountRoot, err.Error(), tt.errMsg)
+			}
+		})
+	}
+}

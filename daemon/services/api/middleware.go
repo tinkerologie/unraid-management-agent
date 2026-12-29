@@ -240,6 +240,9 @@ func recoveryMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if err := recover(); err != nil {
+				if err == http.ErrAbortHandler {
+					panic(http.ErrAbortHandler)
+				}
 				logger.LogPanicWithStack("HTTP handler", err)
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}

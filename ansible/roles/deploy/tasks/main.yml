@@ -2,6 +2,14 @@
 # Deploy plugin to Unraid
 # Uses 'raw' module — Unraid has no Python interpreter
 
+- name: Validate collection_mode
+  delegate_to: localhost
+  ansible.builtin.assert:
+    that:
+      - collection_mode in ['dynamic', 'manual']
+    fail_msg: "Invalid collection_mode '{{ collection_mode }}'; must be 'dynamic' or 'manual'."
+    quiet: true
+
 - name: Deploy plugin
   block:
     - name: Check server connectivity
@@ -69,7 +77,24 @@
       changed_when: true
 
     - name: Create default configuration
-      ansible.builtin.raw: "test -f {{ config_dir }}/config.cfg || echo 'PORT={{ api_port }}' > {{ config_dir }}/config.cfg"
+      ansible.builtin.raw: |
+        if [ ! -f "{{ config_dir }}/config.cfg" ]; then
+          (umask 077; printf 'PORT="%s"\nCOLLECTION_MODE="%s"\n' '{{ api_port }}' '{{ collection_mode }}' > "{{ config_dir }}/config.cfg")
+        fi
+      changed_when: true
+
+    - name: Ensure collection mode configuration
+      ansible.builtin.raw: |
+        tmp="{{ config_dir }}/config.cfg.tmp"
+        rc=0
+        (umask 077; grep -v '^[[:space:]]*COLLECTION_MODE=' "{{ config_dir }}/config.cfg" > "$tmp") || rc=$?
+        [ "$rc" -le 1 ] || { rm -f "$tmp"; exit "$rc"; }
+        if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then
+          printf '\n' >> "$tmp" || { rm -f "$tmp"; exit 1; }
+        fi
+        printf 'COLLECTION_MODE="%s"\n' '{{ collection_mode }}' >> "$tmp" &&
+          mv "$tmp" "{{ config_dir }}/config.cfg" || { rm -f "$tmp"; exit 1; }
+        touch "{{ config_dir }}/.collection-mode-migrated"
       changed_when: true
 
     # Without a token the agent refuses network writes (#245), so the verify
