@@ -723,6 +723,7 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/settings/network-services":   true,
 	"/api/v1/settings/time":               true,
 	"/api/v1/settings/timezones":          true,
+	"/api/v1/settings/ssh":                true,
 	"/api/v1/plugins":                     true,
 	"/api/v1/plugins/operations":          true,
 	"/api/v1/plugins/operations/{id}":     true,
