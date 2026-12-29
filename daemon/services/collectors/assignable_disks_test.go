@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
 
@@ -439,6 +440,196 @@ func TestAssignableDisksProvider_NonRegularAndOversizedDevsIni(t *testing.T) {
 		})
 		if _, err := provider.List(context.Background()); !errors.Is(err, ErrAssignableDisksUnavailable) {
 			t.Fatalf("List(oversized) err = %v, want ErrAssignableDisksUnavailable", err)
+		}
+	})
+}
+
+type failingReader struct {
+	err error
+}
+
+func (r failingReader) Read([]byte) (int, error) {
+	return 0, r.err
+}
+
+func TestNewAssignableDisksProvider_DefaultsAndNilContext(t *testing.T) {
+	t.Run("zero options apply production defaults", func(t *testing.T) {
+		p := NewAssignableDisksProvider(AssignableDisksOptions{})
+		if p.devsIniPath != constants.DevsIni {
+			t.Errorf("devsIniPath = %q, want %q", p.devsIniPath, constants.DevsIni)
+		}
+		if p.runLSBLK == nil {
+			t.Error("runLSBLK is nil, want defaultRunLSBLK")
+		}
+		if p.now == nil {
+			t.Error("now is nil, want time.Now")
+		}
+	})
+
+	t.Run("List with nil context defaults to Background", func(t *testing.T) {
+		dir := t.TempDir()
+		devsIniPath := filepath.Join(dir, "devs.ini")
+		devsContent := `["dev1"]
+name="dev1"
+device="sde"
+id="WDC_WD120EFBX-68B0EN0_WD-WMC4N0123456"
+sectors="2000"
+`
+		if err := os.WriteFile(devsIniPath, []byte(devsContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(_ context.Context) (string, error) {
+				return sampleAssignableLSBLKJSON, nil
+			},
+		})
+
+		var nilCtx context.Context
+		list, err := provider.List(nilCtx)
+		if err != nil {
+			t.Fatalf("List(nil) error = %v", err)
+		}
+		if list.Count != 1 || len(list.Disks) != 1 || list.Disks[0].Device != "sde" {
+			t.Fatalf("List(nil) unexpected result: %+v", list)
+		}
+	})
+}
+
+func TestAssignableDisksProvider_DevsIniAndModelSerialEdgeCases(t *testing.T) {
+	t.Run("devs.ini ignores preamble lines, comments, non-kv lines, empty sections, and handles size vs sectors fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		devsIniPath := filepath.Join(dir, "devs.ini")
+		devsContent := `# Leading hash comment
+; Leading semicolon comment
+orphan_key="ignored_before_first_section"
+malformed_preamble_without_equals
+
+["empty_section"]
+# Comment inside empty section
+line_without_equals
+
+["dev_kib_and_sectors"]
+; Both size (KiB) and sectors present; size KiB takes precedence
+not_a_key_value_line
+device="/dev/sdx"
+id="Model_One_ABCD1234"
+size="2048"
+sectors="100"
+sector_size="4096"
+transport="sata"
+
+["dev_sectors_only"]
+name="custom_name"
+device="sdy"
+id="Model_Two_EFGH5678"
+sectors="4000"
+sector_size="512"
+transport="sas"
+`
+		if err := os.WriteFile(devsIniPath, []byte(devsContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(_ context.Context) (string, error) {
+				return "", errors.New("lsblk disabled for fallback verification")
+			},
+		})
+
+		list, err := provider.List(context.Background())
+		if err != nil {
+			t.Fatalf("List() error = %v", err)
+		}
+		if list.Count != 2 || len(list.Disks) != 2 {
+			t.Fatalf("got %d disks, want 2: %+v", len(list.Disks), list)
+		}
+
+		d0 := list.Disks[0]
+		if d0.Name != "dev_kib_and_sectors" || d0.Device != "sdx" || d0.Size != 2048*1024 || d0.BytesPerSector != 4096 || d0.InterfaceType != "sata" {
+			t.Errorf("d0 mismatch: %+v", d0)
+		}
+		d1 := list.Disks[1]
+		if d1.Name != "custom_name" || d1.Device != "sdy" || d1.Size != 4000*512 || d1.BytesPerSector != 512 || d1.InterfaceType != "sas" {
+			t.Errorf("d1 mismatch: %+v", d1)
+		}
+	})
+
+	t.Run("parseModelSerialFromDiskID edge cases via List", func(t *testing.T) {
+		longSerial := strings.Repeat("A", 31)
+		dir := t.TempDir()
+		devsIniPath := filepath.Join(dir, "devs.ini")
+		devsContent := `["no_underscore"]
+device="sda1"
+id="NOUNDERSCORE"
+
+["leading_underscore"]
+device="sda2"
+id="_ABCD1234"
+
+["trailing_underscore"]
+device="sda3"
+id="MODEL_"
+
+["short_serial"]
+device="sda4"
+id="WDC_MODEL_123"
+
+["long_serial"]
+device="sda5"
+id="WDC_MODEL_` + longSerial + `"
+
+["dot_in_serial"]
+device="sda6"
+id="WDC_MODEL_SN.1234"
+
+["space_in_serial"]
+device="sda7"
+id="WDC_MODEL_SN 1234"
+
+["valid_id"]
+device="sda8"
+id="WDC_WD120_WD-1234"
+`
+		if err := os.WriteFile(devsIniPath, []byte(devsContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		provider := NewAssignableDisksProvider(AssignableDisksOptions{
+			DevsIniPath: devsIniPath,
+			RunLSBLK: func(_ context.Context) (string, error) {
+				return "", errors.New("lsblk unavailable")
+			},
+		})
+
+		list, err := provider.List(context.Background())
+		if err != nil {
+			t.Fatalf("List() error = %v", err)
+		}
+		if len(list.Disks) != 8 {
+			t.Fatalf("got %d disks, want 8", len(list.Disks))
+		}
+
+		for i := range 7 {
+			d := list.Disks[i]
+			if d.Model != "" || d.SerialNumber != "" {
+				t.Errorf("disk[%d] (%s) expected empty model/serial for invalid ID %q, got model=%q serial=%q",
+					i, d.Name, d.ID, d.Model, d.SerialNumber)
+			}
+		}
+
+		valid := list.Disks[7]
+		if valid.Model != "WDC WD120" || valid.SerialNumber != "WD-1234" {
+			t.Errorf("valid disk mismatch: model=%q serial=%q", valid.Model, valid.SerialNumber)
+		}
+	})
+
+	t.Run("parseDevsINI propagates scanner read error", func(t *testing.T) {
+		wantErr := errors.New("boom read error")
+		if _, err := parseDevsINI(failingReader{err: wantErr}); !errors.Is(err, wantErr) {
+			t.Fatalf("parseDevsINI(failingReader) err = %v, want %v", err, wantErr)
 		}
 	})
 }

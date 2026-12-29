@@ -14,6 +14,7 @@ import (
 	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/platform"
 )
 
 const sampleUnraidLSBLKJSON = `{
@@ -715,6 +716,325 @@ spundown="0"
 		case ev := <-sub:
 			t.Fatalf("unexpected publish after lsblk subprocess cancellation: %+v", ev)
 		default:
+		}
+	})
+}
+
+func TestLSBLKNumericUnmarshalAndParseEdgeCases(t *testing.T) {
+	t.Run("lsblkUint64 and lsblkInt handle null, empty, non-numeric, negative, boolean, and object JSON values", func(t *testing.T) {
+		raw := `{
+			"blockdevices": [
+				{"name": "sdnull", "type": "disk", "size": null, "log-sec": null},
+				{"name": "sdempty", "type": "disk", "size": "", "log-sec": "   "},
+				{"name": "sdalpha", "type": "disk", "size": "abc", "log-sec": "xyz"},
+				{"name": "sdnegstr", "type": "disk", "size": "-5", "log-sec": "-5"},
+				{"name": "sdnegnum", "type": "disk", "size": -5, "log-sec": -5},
+				{"name": "sdbool", "type": "disk", "size": true, "log-sec": false},
+				{"name": "sdobj", "type": "disk", "size": {"nested": 1}, "log-sec": {"nested": 2}},
+				{"name": "", "type": "disk", "size": 1024, "log-sec": 512},
+				{"name": "/dev/", "type": "disk", "size": 1024, "log-sec": 512},
+				{
+					"name": "/dev/sdparts",
+					"type": "disk",
+					"size": 4096,
+					"log-sec": 512,
+					"children": [
+						{"name": "vg0-lv0", "type": "lvm", "size": 2048},
+						{"name": "", "type": "part", "size": 1024},
+						{"name": "/dev/", "type": "part", "size": 1024},
+						{"name": "/dev/sdparts1", "type": "part", "size": 2048, "fstype": "xfs"}
+					]
+				}
+			]
+		}`
+
+		got, err := parseLSBLKMetadata(raw)
+		if err != nil {
+			t.Fatalf("parseLSBLKMetadata() error = %v", err)
+		}
+
+		for _, name := range []string{"sdnull", "sdempty", "sdalpha", "sdnegstr", "sdnegnum", "sdbool", "sdobj"} {
+			meta, ok := got[name]
+			if !ok {
+				t.Fatalf("missing expected disk %q", name)
+			}
+			if meta.Size != 0 || meta.BytesPerSector != 0 {
+				t.Errorf("%s: got size=%d log-sec=%d, want 0/0", name, meta.Size, meta.BytesPerSector)
+			}
+		}
+
+		if _, exists := got[""]; exists {
+			t.Errorf("empty disk name should not be indexed")
+		}
+
+		sdparts, ok := got["sdparts"]
+		if !ok {
+			t.Fatal("missing sdparts")
+		}
+		if len(sdparts.Partitions) != 1 || sdparts.Partitions[0].Name != "sdparts1" || sdparts.Partitions[0].FileSystem != "xfs" {
+			t.Errorf("sdparts partitions = %+v, want single sdparts1 partition", sdparts.Partitions)
+		}
+	})
+
+	t.Run("direct UnmarshalJSON handles empty bytes and malformed quoted strings", func(t *testing.T) {
+		var u lsblkUint64 = 99
+		if err := u.UnmarshalJSON([]byte("   ")); err != nil || u != 0 {
+			t.Errorf("lsblkUint64 empty bytes: val=%d err=%v, want 0/nil", u, err)
+		}
+		if err := u.UnmarshalJSON([]byte(`"unterminated`)); err == nil {
+			t.Errorf("lsblkUint64 malformed quoted string: expected error, got nil")
+		}
+
+		var n lsblkInt = 99
+		if err := n.UnmarshalJSON([]byte("   ")); err != nil || n != 0 {
+			t.Errorf("lsblkInt empty bytes: val=%d err=%v, want 0/nil", n, err)
+		}
+		if err := n.UnmarshalJSON([]byte(`"unterminated`)); err == nil {
+			t.Errorf("lsblkInt malformed quoted string: expected error, got nil")
+		}
+	})
+
+	t.Run("parseLSBLKMetadata rejects whitespace-only input and loadLSBLKMetadata degrades on bad JSON", func(t *testing.T) {
+		if _, err := parseLSBLKMetadata("   \n\t  "); err == nil {
+			t.Fatal("expected error for whitespace-only input, got nil")
+		}
+
+		meta := loadLSBLKMetadata(context.Background(), func(context.Context) (string, error) {
+			return "{invalid-json", nil
+		})
+		if meta != nil {
+			t.Errorf("loadLSBLKMetadata with bad JSON = %+v, want nil", meta)
+		}
+	})
+
+	t.Run("cloneDiskPartitions handles nil, empty, and non-empty slices", func(t *testing.T) {
+		if got := cloneDiskPartitions(nil); got != nil {
+			t.Errorf("cloneDiskPartitions(nil) = %+v, want nil", got)
+		}
+		if got := cloneDiskPartitions([]dto.DiskPartition{}); got != nil {
+			t.Errorf("cloneDiskPartitions(empty) = %+v, want nil", got)
+		}
+		orig := []dto.DiskPartition{{Name: "sdb1", Size: 1024}}
+		cloned := cloneDiskPartitions(orig)
+		if !reflect.DeepEqual(cloned, orig) {
+			t.Fatalf("cloned = %+v, want %+v", cloned, orig)
+		}
+		cloned[0].Name = "mutated"
+		if orig[0].Name != "sdb1" {
+			t.Errorf("mutating clone modified original: %+v", orig)
+		}
+	})
+}
+
+func TestDefaultRunLSBLK_NilAndCanceledContext(t *testing.T) {
+	t.Run("nil context defaults to Background", func(t *testing.T) {
+		binDir := t.TempDir()
+		scriptPath := filepath.Join(binDir, "lsblk")
+		script := "#!/bin/sh\nprintf '%s\\n' '{\"blockdevices\":[{\"name\":\"sdb\",\"type\":\"disk\",\"size\":2048,\"log-sec\":512}]}'\n"
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake lsblk: %v", err)
+		}
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+		var nilCtx context.Context
+		out, err := defaultRunLSBLK(nilCtx)
+		if err != nil {
+			t.Fatalf("defaultRunLSBLK(nil) error = %v", err)
+		}
+		meta, err := parseLSBLKMetadata(out)
+		if err != nil || meta["sdb"].Size != 2048 {
+			t.Fatalf("unexpected parsed metadata: %+v err=%v", meta, err)
+		}
+	})
+
+	t.Run("already-canceled context returns error and loadLSBLKMetadata degrades to nil", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if _, err := defaultRunLSBLK(ctx); err == nil {
+			t.Fatal("defaultRunLSBLK(canceled) expected error, got nil")
+		}
+		if meta := loadLSBLKMetadata(ctx, nil); meta != nil {
+			t.Errorf("loadLSBLKMetadata(canceled, nil) = %+v, want nil", meta)
+		}
+	})
+}
+
+func TestDiskCollector_UnreadableDisksIniPlatformAndCancellation(t *testing.T) {
+	t.Run("unreadable disks.ini with Platform reports SourceUnavailable and does not publish", func(t *testing.T) {
+		hub := domain.NewEventBus(8)
+		sub := hub.Sub(constants.TopicDiskListUpdate.Name)
+		t.Cleanup(func() { hub.Unsub(sub) })
+
+		registry := platform.NewRegistry()
+		c := NewDiskCollector(&domain.Context{Hub: hub, Platform: registry})
+		c.disksIni = filepath.Join(t.TempDir(), "missing-disks.ini")
+		c.varIni = filepath.Join(t.TempDir(), "missing-var.ini")
+		c.probeSMART = func(*dto.DiskInfo) {}
+		c.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		c.runLSBLK = func(context.Context) (string, error) { return "", nil }
+
+		c.CollectWithContext(context.Background())
+
+		st := registry.StatusFor("disk")
+		if st == nil || st.State != dto.SourceUnavailable {
+			t.Fatalf("Platform status = %+v, want SourceUnavailable", st)
+		}
+		select {
+		case ev := <-sub:
+			t.Fatalf("unexpected publish when disks.ini unreadable: %+v", ev)
+		default:
+		}
+	})
+
+	t.Run("unreadable disks.ini with nil Platform returns cleanly without publishing", func(t *testing.T) {
+		hub := domain.NewEventBus(8)
+		sub := hub.Sub(constants.TopicDiskListUpdate.Name)
+		t.Cleanup(func() { hub.Unsub(sub) })
+
+		c := NewDiskCollector(&domain.Context{Hub: hub})
+		c.disksIni = filepath.Join(t.TempDir(), "missing-disks.ini")
+		c.varIni = filepath.Join(t.TempDir(), "missing-var.ini")
+		c.probeSMART = func(*dto.DiskInfo) {}
+		c.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		c.runLSBLK = func(context.Context) (string, error) { return "", nil }
+
+		c.CollectWithContext(context.Background())
+
+		select {
+		case ev := <-sub:
+			t.Fatalf("unexpected publish when disks.ini unreadable: %+v", ev)
+		default:
+		}
+	})
+
+	t.Run("Platform reports SourceDegraded for empty disks.ini and healthy when disks present", func(t *testing.T) {
+		hub := domain.NewEventBus(8)
+		sub := hub.Sub(constants.TopicDiskListUpdate.Name)
+		t.Cleanup(func() { hub.Unsub(sub) })
+
+		dir := t.TempDir()
+		disksIniPath := filepath.Join(dir, "disks.ini")
+		varIniPath := filepath.Join(dir, "var.ini")
+		if err := os.WriteFile(disksIniPath, []byte(""), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(varIniPath, []byte("mdResync=0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		registry := platform.NewRegistry()
+		c := NewDiskCollector(&domain.Context{Hub: hub, Platform: registry})
+		c.disksIni = disksIniPath
+		c.varIni = varIniPath
+		c.probeSMART = func(*dto.DiskInfo) {}
+		c.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		c.runLSBLK = func(context.Context) (string, error) { return sampleUnraidLSBLKJSON, nil }
+		mockDiskMounts(t, "", nil)
+
+		c.CollectWithContext(context.Background())
+		select {
+		case <-sub:
+		case <-time.After(time.Second):
+			t.Fatal("expected publish for empty disks.ini")
+		}
+
+		// Write a disk and re-collect to verify Healthy reporting and nil Hub safety.
+		diskContent := "[\"disk1\"]\nname=\"disk1\"\ndevice=\"sdb\"\nid=\"WDC_WD160_2CGV0URP\"\ntype=\"Data\"\nstatus=\"DISK_OK\"\n"
+		if err := os.WriteFile(disksIniPath, []byte(diskContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.CollectWithContext(context.Background())
+		select {
+		case <-sub:
+		case <-time.After(time.Second):
+			t.Fatal("expected publish for populated disks.ini")
+		}
+		if st := registry.StatusFor("disk"); st != nil {
+			t.Errorf("expected healthy (nil status) after populated collect, got %+v", st)
+		}
+
+		// Nil Hub should complete cleanly without panicking.
+		cNoHub := NewDiskCollector(&domain.Context{})
+		cNoHub.disksIni = disksIniPath
+		cNoHub.varIni = varIniPath
+		cNoHub.probeSMART = func(*dto.DiskInfo) {}
+		cNoHub.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		cNoHub.runLSBLK = func(context.Context) (string, error) { return sampleUnraidLSBLKJSON, nil }
+		cNoHub.CollectWithContext(context.Background())
+	})
+
+	t.Run("collectDisks and enrichDisks stop promptly on mid-run cancellation", func(t *testing.T) {
+		dir := t.TempDir()
+		disksIniPath := filepath.Join(dir, "disks.ini")
+		varIniPath := filepath.Join(dir, "var.ini")
+		disksContent := `["disk1"]
+name="disk1"
+device="sdb"
+id="WDC_WD160EDGZ_2CGV0URP"
+type="Data"
+status="DISK_OK"
+spundown="0"
+
+["disk2"]
+name="disk2"
+device="sdc"
+id="ST12000NM0008_ZHZ12345"
+type="Data"
+status="DISK_OK"
+spundown="0"
+`
+		if err := os.WriteFile(disksIniPath, []byte(disksContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(varIniPath, []byte("mdResync=0\nmdResyncPos=0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mockDiskMounts(t, "", nil)
+
+		// Pre-canceled collectDisks and enrichDisks return immediately.
+		canceledCtx, cancelNow := context.WithCancel(context.Background())
+		cancelNow()
+
+		c := NewDiskCollector(&domain.Context{})
+		c.disksIni = disksIniPath
+		c.varIni = varIniPath
+		var smartCalls atomic.Int32
+		c.probeSMART = func(*dto.DiskInfo) { smartCalls.Add(1) }
+		c.probeDockerDisk = func() *dto.DiskInfo { return nil }
+		c.runLSBLK = func(context.Context) (string, error) { return sampleUnraidLSBLKJSON, nil }
+
+		if _, err := c.collectDisks(canceledCtx); !errors.Is(err, context.Canceled) {
+			t.Errorf("collectDisks(canceled) err = %v, want context.Canceled", err)
+		}
+		c.enrichDisks(canceledCtx, []dto.DiskInfo{{Name: "disk1", Device: "sdb"}}, true)
+		if smartCalls.Load() != 0 {
+			t.Errorf("enrichDisks(canceled) invoked probeSMART %d times, want 0", smartCalls.Load())
+		}
+
+		// Cancel during first disk's SMART probe: second disk is skipped.
+		ctxSmart, cancelSmart := context.WithCancel(context.Background())
+		var probed int
+		c.probeSMART = func(*dto.DiskInfo) {
+			probed++
+			cancelSmart()
+		}
+		if _, err := c.collectDisks(ctxSmart); !errors.Is(err, context.Canceled) {
+			t.Errorf("collectDisks canceled during SMART err = %v, want context.Canceled", err)
+		}
+		if probed != 1 {
+			t.Errorf("probed %d disks before cancel, want 1", probed)
+		}
+
+		// Cancel during probeDockerDisk: collectDisks returns context.Canceled.
+		ctxDocker, cancelDocker := context.WithCancel(context.Background())
+		c.probeSMART = func(*dto.DiskInfo) {}
+		c.probeDockerDisk = func() *dto.DiskInfo {
+			cancelDocker()
+			return nil
+		}
+		if _, err := c.collectDisks(ctxDocker); !errors.Is(err, context.Canceled) {
+			t.Errorf("collectDisks canceled during probeDockerDisk err = %v, want context.Canceled", err)
 		}
 	})
 }

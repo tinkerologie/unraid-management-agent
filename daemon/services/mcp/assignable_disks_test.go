@@ -324,6 +324,51 @@ func TestMCPAssignableDisks_ExecutionAndErrors(t *testing.T) {
 			t.Errorf("degraded result mismatch: %+v", list)
 		}
 	})
+
+	t.Run("returns IsError with generic message when request context is canceled", func(t *testing.T) {
+		dir := t.TempDir()
+		devsPath := filepath.Join(dir, "devs.ini")
+		if err := os.WriteFile(devsPath, []byte(mcpSampleAssignableDevsIni), 0o600); err != nil {
+			t.Fatalf("write devs.ini: %v", err)
+		}
+
+		provider := collectors.NewAssignableDisksProvider(collectors.AssignableDisksOptions{
+			DevsIniPath: devsPath,
+			RunLSBLK: func(_ context.Context) (string, error) {
+				return mcpSampleAssignableLSBLK, nil
+			},
+		})
+
+		server := NewServer(&domain.Context{
+			Hub:    domain.NewEventBus(8),
+			Config: domain.Config{Version: "test-1.0.0", Port: 8043},
+		}, newMockCacheProvider())
+		server.SetAssignableDisksProvider(provider)
+		if err := server.Initialize(); err != nil {
+			t.Fatalf("Initialize MCP server: %v", err)
+		}
+		server.mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/call" {
+					canceledCtx, cancel := context.WithCancel(ctx)
+					cancel()
+					return next(canceledCtx, method, req)
+				}
+				return next(ctx, method, req)
+			}
+		})
+
+		cs, cleanup := connectClientToServer(t, server)
+		t.Cleanup(cleanup)
+
+		res, text := callToolJSON(t, cs, "get_assignable_disks", nil)
+		if !res.IsError {
+			t.Fatalf("expected IsError=true when context canceled, got: %s", text)
+		}
+		if text != "Failed to list assignable disks" {
+			t.Errorf("error text = %q, want %q", text, "Failed to list assignable disks")
+		}
+	})
 }
 
 func TestMCPAssignableDisks_PoliciesReadOnlyAndWriteLock(t *testing.T) {
@@ -423,6 +468,17 @@ func TestMCPAssignableDisks_ProviderSharingAndRaceSafe(t *testing.T) {
 			if results[i] != results[0] {
 				t.Fatalf("goroutine %d got different provider pointer %p, want %p", i, results[i], results[0])
 			}
+		}
+	})
+
+	t.Run("non-api cache provider lazily creates default provider on first GetAssignableDisksProvider call", func(t *testing.T) {
+		server := NewServer(&domain.Context{Config: domain.Config{Version: "test", Port: 8043}}, newMockCacheProvider())
+		server.SetAssignableDisksProvider(nil)
+
+		first := server.GetAssignableDisksProvider()
+		second := server.GetAssignableDisksProvider()
+		if first == nil || first != second {
+			t.Fatalf("expected stable lazily created default provider, got %p and %p", first, second)
 		}
 	})
 }

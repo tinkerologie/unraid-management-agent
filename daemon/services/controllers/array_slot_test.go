@@ -1060,3 +1060,170 @@ func TestArraySlotController_NonRegularAndOversizedIniFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestArraySlotController_NilContextDefaultsToBackground(t *testing.T) {
+	h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, sampleDevsIni)
+	ctrl := h.newController(nil)
+
+	var nilCtx context.Context
+	assignResp, err := ctrl.AssignSlot(nilCtx, "disk1", &dto.ArraySlotAssignRequest{
+		DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+	})
+	if err != nil {
+		t.Fatalf("AssignSlot(nil) error = %v", err)
+	}
+	if assignResp.Slot != "disk1" || assignResp.DiskID != "WDC_WD120EFBX-68B0EN0_ASSIGN1" {
+		t.Errorf("AssignSlot(nil) unexpected response: %+v", assignResp)
+	}
+
+	unassignResp, err := ctrl.UnassignSlot(nilCtx, "disk1", nil)
+	if err != nil {
+		t.Fatalf("UnassignSlot(nil) error = %v", err)
+	}
+	if unassignResp.Slot != "disk1" || unassignResp.DiskID != "" {
+		t.Errorf("UnassignSlot(nil) unexpected response: %+v", unassignResp)
+	}
+}
+
+func TestArraySlotController_IniParsingEdgeCases(t *testing.T) {
+	t.Run("var.ini, disks.ini, and devs.ini tolerate comments, preamble lines, lines without '=', and empty sections", func(t *testing.T) {
+		varIni := `# hash comment
+; semicolon comment
+
+malformed_line_without_equals
+NAME="Tower"
+mdState="STOPPED"
+csrf_token="TEST_SLOT_CSRF_SECRET_1234"
+`
+		disksIni := `# disks.ini comment
+; another comment
+preamble_before_section="ignored"
+preamble_without_equals
+
+[]
+name=""
+
+["disk_bad_idx"]
+idx="notanumber"
+name="disk_bad_idx"
+type="Data"
+line_without_equals
+
+["disk1"]
+# inside section comment
+; semicolon inside section
+not_a_kv_pair
+idx="1"
+name="disk1"
+device=""
+id=""
+status="DISK_NP"
+type="Data"
+`
+		devsIni := `# devs.ini comment
+; semicolon comment
+orphan_before_section="ignored"
+orphan_no_equals
+
+[]
+name=""
+
+["empty_no_id"]
+name="empty_no_id"
+device="sdz"
+no_equals_line
+
+["dev1"]
+# inside dev1
+; semicolon inside dev1
+not_a_kv_pair
+name="dev1"
+device="sde"
+id="WDC_WD120EFBX-68B0EN0_ASSIGN1"
+`
+		h := newFakeArraySlotEmhttpd(t, varIni, disksIni, devsIni)
+		ctrl := h.newController(nil)
+
+		// Non-numeric idx fails closed with ErrUnavailable.
+		if _, err := ctrl.AssignSlot(context.Background(), "disk_bad_idx", &dto.ArraySlotAssignRequest{
+			DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+		}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("AssignSlot(disk_bad_idx) err = %v, want ErrUnavailable", err)
+		}
+
+		// Valid slot succeeds even with noisy INI files.
+		resp, err := ctrl.AssignSlot(context.Background(), "disk1", &dto.ArraySlotAssignRequest{
+			DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1",
+		})
+		if err != nil {
+			t.Fatalf("AssignSlot(disk1) error = %v", err)
+		}
+		if resp.Slot != "disk1" || resp.Idx != 1 || resp.DiskID != "WDC_WD120EFBX-68B0EN0_ASSIGN1" {
+			t.Errorf("unexpected response: %+v", resp)
+		}
+	})
+
+	t.Run("empty mdState in var.ini fails closed with ErrUnavailable", func(t *testing.T) {
+		varIni := "mdState=\"\"\ncsrf_token=\"ABC\"\n"
+		h := newFakeArraySlotEmhttpd(t, varIni, sampleDisksIni, sampleDevsIni)
+		ctrl := h.newController(nil)
+
+		if _, err := ctrl.UnassignSlot(context.Background(), "disk2", nil); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("empty mdState err = %v, want ErrUnavailable", err)
+		}
+	})
+}
+
+func TestArraySlotController_PollDisksIniUnreadableAndExplicitCancel(t *testing.T) {
+	t.Run("recovers when disks.ini is temporarily unreadable during polling", func(t *testing.T) {
+		dir := t.TempDir()
+		disksIniPath := filepath.Join(dir, "disks.ini")
+		ctrl := NewArraySlotController(ArraySlotOptions{
+			DisksIniPath: disksIniPath,
+			PollInterval: 10 * time.Millisecond,
+			PollTimeout:  500 * time.Millisecond,
+		})
+
+		// disks.ini does not exist initially, so first poll encounters read error.
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			content := "[\"disk1\"]\nidx=\"1\"\nname=\"disk1\"\ndevice=\"sde\"\nid=\"WDC_RECOVERED_1\"\ntype=\"Data\"\n"
+			_ = os.WriteFile(disksIniPath, []byte(content), 0o600)
+		}()
+
+		rec, err := ctrl.pollDisksIni(context.Background(), "disk1", "WDC_RECOVERED_1")
+		if err != nil {
+			t.Fatalf("pollDisksIni() error = %v", err)
+		}
+		if rec == nil || rec.ID != "WDC_RECOVERED_1" || rec.Device != "sde" {
+			t.Fatalf("pollDisksIni() = %+v, want recovered disk1 record", rec)
+		}
+	})
+
+	t.Run("returns context.Canceled when context is explicitly canceled while polling", func(t *testing.T) {
+		dir := t.TempDir()
+		disksIniPath := filepath.Join(dir, "disks.ini")
+		if err := os.WriteFile(disksIniPath, []byte(sampleDisksIni), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := NewArraySlotController(ArraySlotOptions{
+			DisksIniPath: disksIniPath,
+			PollInterval: 10 * time.Millisecond,
+			PollTimeout:  2 * time.Second,
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			cancel()
+		}()
+
+		rec, err := ctrl.pollDisksIni(ctx, "disk1", "NEVER_WRITTEN_ID")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("pollDisksIni() err = %v, want context.Canceled", err)
+		}
+		if rec != nil {
+			t.Errorf("pollDisksIni() returned non-nil record on cancel: %+v", rec)
+		}
+	})
+}
