@@ -5,17 +5,54 @@ import (
 	"net/http"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 )
 
-// verifiedCredential is set by authMiddlewareWithMCPSecret only after a
-// configured bearer or connect secret passes constant-time comparison.
+// verifiedCredential is set by the HTTP auth middleware only after a configured
+// bearer token or connect secret passes constant-time verification.
 type verifiedCredential struct{}
 
-func markVerifiedCredential(r *http.Request) *http.Request {
-	return r.WithContext(context.WithValue(r.Context(), verifiedCredential{}, true))
+// authPrincipalKey stores the authenticated *domain.AuthPrincipal on the request context.
+type authPrincipalKey struct{}
+
+// mcpPrincipalProof wraps *domain.AuthPrincipal in an unexported package-private
+// type so caller-controlled headers or JSON can never forge TokenInfo.Extra["principal"].
+type mcpPrincipalProof struct {
+	principal *domain.AuthPrincipal
+}
+
+func withAuthPrincipal(r *http.Request, principal *domain.AuthPrincipal) *http.Request {
+	if principal == nil {
+		return r
+	}
+	ctx := context.WithValue(r.Context(), authPrincipalKey{}, principal.Clone())
+	if principal.IsAuthenticated() {
+		ctx = context.WithValue(ctx, verifiedCredential{}, true)
+	}
+	return r.WithContext(ctx)
+}
+
+// AuthPrincipalFromContext returns a clone of the authenticated principal
+// attached to ctx, or nil when the request is unauthenticated.
+func AuthPrincipalFromContext(ctx context.Context) *domain.AuthPrincipal {
+	if ctx == nil {
+		return nil
+	}
+	p, ok := ctx.Value(authPrincipalKey{}).(*domain.AuthPrincipal)
+	if !ok || p == nil {
+		return nil
+	}
+	return p.Clone()
 }
 
 func hasVerifiedCredential(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if p := AuthPrincipalFromContext(ctx); p != nil {
+		return p.IsAuthenticated()
+	}
 	verified, _ := ctx.Value(verifiedCredential{}).(bool)
 	return verified
 }
@@ -24,7 +61,13 @@ func verifyMCPRequestCredential(ctx context.Context, _ string, _ *http.Request) 
 	if !hasVerifiedCredential(ctx) {
 		return nil, auth.ErrInvalidToken
 	}
-	return &auth.TokenInfo{Extra: map[string]any{"verified": verifiedCredential{}}}, nil
+	extra := map[string]any{
+		"verified": verifiedCredential{},
+	}
+	if principal := AuthPrincipalFromContext(ctx); principal != nil {
+		extra["principal"] = mcpPrincipalProof{principal: principal}
+	}
+	return &auth.TokenInfo{Extra: extra}, nil
 }
 
 // withMCPRequestCredential bridges our HTTP middleware into the SDK's
@@ -56,4 +99,17 @@ func HasMCPRequestCredential(token *auth.TokenInfo) bool {
 	}
 	_, verified := token.Extra["verified"].(verifiedCredential)
 	return verified
+}
+
+// MCPRequestPrincipal returns a clone of the API-issued authenticated principal
+// attached to an individual MCP message, or nil if absent or untrusted.
+func MCPRequestPrincipal(token *auth.TokenInfo) *domain.AuthPrincipal {
+	if token == nil {
+		return nil
+	}
+	proof, ok := token.Extra["principal"].(mcpPrincipalProof)
+	if !ok || proof.principal == nil {
+		return nil
+	}
+	return proof.principal.Clone()
 }
