@@ -72,7 +72,10 @@ func (s *Server) listLogFiles() []dto.LogFile {
 	}
 
 	// Check plugin logs
-	pluginLogsDir := "/boot/config/plugins"
+	pluginLogsDir := s.pluginLogsDir
+	if pluginLogsDir == "" {
+		pluginLogsDir = "/boot/config/plugins"
+	}
 	if entries, err := os.ReadDir(pluginLogsDir); err == nil {
 		for _, entry := range entries {
 			if entry.IsDir() {

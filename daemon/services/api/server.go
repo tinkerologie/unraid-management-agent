@@ -6,12 +6,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/gorilla/mux"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 	"golang.org/x/time/rate"
@@ -149,6 +151,18 @@ type Server struct {
 	// notification snapshots out of order.
 	notificationsPublishMu sync.Mutex
 
+	// Shared SSE log-streaming concurrency limiter and test-injectable defaults.
+	sseLimiterMu            sync.Mutex
+	sseLimiter              *sseStreamLimiter
+	sseMaxLineBytes         int
+	sseHeartbeatInterval    time.Duration
+	sseWriteTimeout         time.Duration
+	sseRotationPollInterval time.Duration
+	pluginLogsDir           string
+	newLogWatcherFn         func() (*fsnotify.Watcher, error)
+	openLogFileFn           func(path string) (*os.File, os.FileInfo, error)
+	dockerLogStreamFn       func(ctx context.Context, containerRef string, opts controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error)
+
 	// Embedded cache store for lock-free atomic access to collector data
 	*CacheStore
 }
@@ -178,6 +192,7 @@ func NewServerWithCollectorManager(ctx *domain.Context, cm CollectorManagerInter
 		pluginLifecycleService: controllers.NewPluginLifecycleService(controllers.PluginLifecycleOptions{
 			Hub: ctx.Hub,
 		}),
+		sseLimiter: newSSEStreamLimiter(defaultSSEMaxStreams),
 	}
 
 	s.systemSettingsController = controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
@@ -278,6 +293,7 @@ func (s *Server) setupRoutes() {
 	api.HandleFunc("/docker/{id}", s.handleDockerInfo).Methods("GET")
 	api.HandleFunc("/docker/{id}/check-update", s.handleDockerCheckUpdate).Methods("GET")
 	api.HandleFunc("/docker/{id}/size", s.handleDockerSize).Methods("GET")
+	api.HandleFunc("/docker/{id}/logs/stream", s.handleDockerLogStream).Methods("GET")
 	api.HandleFunc("/docker/{id}/logs", s.handleDockerLogs).Methods("GET")
 	api.HandleFunc("/docker/{id}/icon", s.handleDockerIcon).Methods("GET")
 	api.HandleFunc("/docker/{id}/update", s.handleDockerUpdate).Methods("POST")
@@ -416,6 +432,7 @@ func (s *Server) setupRoutes() {
 
 	// Log file endpoints
 	api.HandleFunc("/logs", s.handleLogs).Methods("GET")
+	api.HandleFunc("/logs/{filename:.+}/stream", s.handleLogStream).Methods("GET")
 	api.HandleFunc("/logs/{filename}", s.handleLogFile).Methods("GET")
 
 	// Notification endpoints (monitoring)
