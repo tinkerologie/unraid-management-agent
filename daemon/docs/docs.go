@@ -1014,7 +1014,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Array is not STOPPED, slot is non-array (Flash/Boot/Cache), slot is occupied without force=true, or Parity slot requires allow_parity=true",
+                        "description": "Array is not STOPPED, slot is non-array (Flash/Boot/Cache), slot is occupied without force=true, Parity slot requires allow_parity=true, or a parity disk would be smaller than a data disk",
                         "schema": {
                             "$ref": "#/definitions/dto.Response"
                         }
@@ -2282,7 +2282,7 @@ const docTemplate = `{
         },
         "/docker/autostart": {
             "put": {
-                "description": "Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart) in the exact requested order with optional per-container wait delays (0..3600s). Removes the autostart file cleanly when zero entries have auto_start=true. Does not modify WebGUI userprefs.cfg.",
+                "description": "Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart) in the exact requested order with optional per-container wait delays (0..3600s; an omitted wait_seconds preserves the existing delay). The list replaces the whole autostart configuration: containers it does not name stop autostarting and are returned in removed. Removes the autostart file cleanly when zero entries have auto_start=true. Does not modify WebGUI userprefs.cfg.",
                 "consumes": [
                     "application/json"
                 ],
@@ -4631,6 +4631,12 @@ const docTemplate = `{
                             "$ref": "#/definitions/dto.Response"
                         }
                     },
+                    "403": {
+                        "description": "Command topics require the admin role",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Failed to publish",
                         "schema": {
@@ -5437,6 +5443,12 @@ const docTemplate = `{
                             }
                         }
                     },
+                    "409": {
+                        "description": "Unread notification already exists",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
                     "500": {
                         "description": "Failed to unarchive",
                         "schema": {
@@ -5657,7 +5669,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Cancel an active plugin operation and terminate its child process group cleanly. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "description": "Cancel an active plugin operation and terminate its child process group. A removal can only be cancelled while it is queued; once it is running the request returns 409 Conflict. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
                 "produces": [
                     "application/json"
                 ],
@@ -5700,7 +5712,7 @@ const docTemplate = `{
                         }
                     },
                     "409": {
-                        "description": "Operation is not running",
+                        "description": "Operation is not running or is a removal already in progress",
                         "schema": {
                             "$ref": "#/definitions/dto.PluginOperationErrorResponse"
                         }
@@ -5790,7 +5802,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal. Protected plugins return 409 Conflict directing the operator to Unraid's Plugin Manager. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal, which cannot be cancelled once it is running. Protected plugins return 409 Conflict directing the operator to Unraid's Plugin Manager. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
                 "produces": [
                     "application/json"
                 ],
@@ -5854,7 +5866,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Protected plugins return 409 Conflict; plugins with update_incompatible or validation_failed status return 409 Conflict unless force is true. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
+                "description": "Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Runs a plugin check first when no newer version is cached; a plugin that is already up to date finishes as succeeded. Protected plugins and plugins with update_incompatible status return 409 Conflict; plugins with validation_failed status return 409 Conflict unless force is true. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.",
                 "consumes": [
                     "application/json"
                 ],
@@ -17357,7 +17369,7 @@ const docTemplate = `{
                     "example": "940-0625A"
                 },
                 "device": {
-                    "description": "UPS device path or network target (required when ups_type != \"usb\", cleared when ups_type == \"usb\")",
+                    "description": "UPS device path or network target (required unless ups_type is \"usb\" or \"modbus\", cleared when ups_type == \"usb\")",
                     "type": "string",
                     "example": ""
                 },
