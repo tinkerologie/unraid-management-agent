@@ -69,7 +69,7 @@ type UPSConfigUpdateRequest struct {
 	UPSCable            *string     `json:"ups_cable,omitempty" example:"usb" enums:"usb,simple,smart,ether,custom"`                     // UPS cable type
 	CustomUPSCable      *string     `json:"custom_ups_cable,omitempty" example:"940-0625A"`                                              // Custom cable string (required when ups_cable is "custom", max 40 chars)
 	UPSType             *string     `json:"ups_type,omitempty" example:"usb" enums:"usb,apcsmart,net,snmp,dumb,pcnet,modbus"`            // UPS protocol/driver type
-	Device              *string     `json:"device,omitempty" example:""`                                                                 // UPS device path or network target (required when ups_type != "usb", cleared when ups_type == "usb")
+	Device              *string     `json:"device,omitempty" example:""`                                                                 // UPS device path or network target (required unless ups_type is "usb" or "modbus", cleared when ups_type == "usb")
 	OverrideUPSCapacity NullableInt `json:"override_ups_capacity,omitzero" swaggertype:"integer" example:"1000" extensions:"x-nullable"` // Override nominal UPS capacity in watts (>= 0); explicit null clears override; omit to preserve
 	BatteryLevel        *int        `json:"battery_level,omitempty" example:"10"`                                                        // Battery charge percent threshold (0-100)
 	Minutes             *int        `json:"minutes,omitempty" example:"10"`                                                              // Remaining runtime minutes threshold (>= 0)

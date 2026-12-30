@@ -33,6 +33,7 @@ type fakeEmhttpdHarness struct {
 	responseBody  string
 	dropConn      bool
 	skipVarWrite  bool
+	onApply       func(form url.Values)
 }
 
 func newFakeEmhttpdHarness(t *testing.T, varIni, identCfg, timezonesKey string) *fakeEmhttpdHarness {
@@ -105,6 +106,7 @@ func (h *fakeEmhttpdHarness) handleHTTP(w http.ResponseWriter, r *http.Request) 
 	code := h.responseCode
 	body := h.responseBody
 	skipWrite := h.skipVarWrite
+	onApply := h.onApply
 	h.mu.Unlock()
 
 	if drop {
@@ -129,6 +131,9 @@ func (h *fakeEmhttpdHarness) handleHTTP(w http.ResponseWriter, r *http.Request) 
 				cloned.Get("NTP_SERVER4"),
 			)
 			_ = os.WriteFile(h.varIniPath, []byte(content), 0o600)
+			if onApply != nil {
+				onApply(cloned)
+			}
 		}
 		if delay > 0 {
 			go func() {
@@ -378,14 +383,16 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		varIni := "csrf_token=\"TOK3\"\ntimeZone=\"UTC\"\nUSE_NTP=\"yes\"\nNTP_SERVER1=\"pool.ntp.org\"\n"
 		h := newFakeEmhttpdHarness(t, varIni, "", defaultTZTable)
 
+		var clock atomic.Pointer[time.Time]
 		fixedNow := time.Date(2026, 5, 1, 14, 22, 33, 0, time.UTC)
+		clock.Store(&fixedNow)
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
 			VarIniPath:        h.varIniPath,
 			TimezonesKeyPath:  h.timezonesKeyPath,
 			EmhttpdSocketPath: h.sockPath,
 			PollInterval:      5 * time.Millisecond,
 			PollTimeout:       200 * time.Millisecond,
-			Now:               func() time.Time { return fixedNow },
+			Now:               func() time.Time { return *clock.Load() },
 			ListProcessNames:  func() map[string]struct{} { return nil },
 			ResetTZ:           func(_ context.Context) error { return nil },
 		})
@@ -402,6 +409,8 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 
 		// Transition true -> false with valid manual_date_time succeeds
 		manualDT := "2026-05-01 12:00:00"
+		manualNow := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+		h.onApply = func(url.Values) { clock.Store(&manualNow) }
 		got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{
 			UseNTP:         &useNTPFalse,
 			ManualDateTime: &manualDT,
@@ -415,6 +424,8 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		if form := h.lastForm(); form.Get("newDateTime") != manualDT {
 			t.Errorf("newDateTime = %q, want %q", form.Get("newDateTime"), manualDT)
 		}
+		h.onApply = nil
+		clock.Store(&fixedNow)
 
 		// Already in manual mode: timezone-only update omits manual_date_time and formats in target effectiveTZ
 		// 2026-05-01 14:22:33 UTC is 2026-05-01 15:22:33 in Europe/London (BST, UTC+1).
@@ -441,6 +452,55 @@ func TestSystemSettingsController_UpdateSystemTime(t *testing.T) {
 		}
 		if form := h.lastForm(); form.Get("newDateTime") != "2026-05-01 10:22:33" {
 			t.Errorf("newDateTime = %q, want 2026-05-01 10:22:33 (America/New_York EDT)", form.Get("newDateTime"))
+		}
+	})
+
+	t.Run("manual_date_time is confirmed against the system clock", func(t *testing.T) {
+		start := time.Date(2026, 5, 1, 14, 22, 33, 0, time.UTC)
+		tests := []struct {
+			name    string
+			applied time.Time // clock after emhttpd applies the form
+			delay   time.Duration
+			wantErr bool
+		}{
+			{name: "clock set", applied: time.Date(2026, 1, 15, 17, 0, 1, 0, time.UTC)},
+			{name: "clock set after var.ini is written", applied: time.Date(2026, 1, 15, 17, 0, 1, 0, time.UTC), delay: 30 * time.Millisecond},
+			{name: "clock left unchanged", applied: start, wantErr: true},
+			{name: "clock set in the wrong timezone", applied: time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), wantErr: true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				h := newFakeEmhttpdHarness(t, "csrf_token=\"TOK\"\ntimeZone=\"America/New_York\"\nUSE_NTP=\"no\"\n", "", defaultTZTable)
+				var clock atomic.Pointer[time.Time]
+				clock.Store(&start)
+				h.onApply = func(url.Values) {
+					time.AfterFunc(tt.delay, func() { clock.Store(&tt.applied) })
+				}
+				ctrl := NewSystemSettingsController(SystemSettingsOptions{
+					VarIniPath:        h.varIniPath,
+					TimezonesKeyPath:  h.timezonesKeyPath,
+					EmhttpdSocketPath: h.sockPath,
+					PollInterval:      5 * time.Millisecond,
+					PollTimeout:       200 * time.Millisecond,
+					Now:               func() time.Time { return *clock.Load() },
+					ListProcessNames:  func() map[string]struct{} { return nil },
+				})
+
+				manualDT := "2026-01-15 12:00:00" // 17:00:00 UTC
+				got, err := ctrl.UpdateSystemTime(context.Background(), &dto.SystemTimeUpdateRequest{ManualDateTime: &manualDT})
+				if tt.wantErr {
+					if !errors.Is(err, ErrUpstream) {
+						t.Fatalf("got %+v, err = %v, want ErrUpstream", got, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("UpdateSystemTime() error: %v", err)
+				}
+				if got.CurrentTime != "2026-01-15T17:00:01Z" {
+					t.Errorf("CurrentTime = %q, want 2026-01-15T17:00:01Z", got.CurrentTime)
+				}
+			})
 		}
 	})
 

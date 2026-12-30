@@ -1303,6 +1303,25 @@ func TestUPSConfigController_RollbackGivesEachCommandIndependentTimeout(t *testi
 	}
 }
 
+func TestUPSConfigController_ModbusAllowsEmptyDevice(t *testing.T) {
+	env := newUPSTestEnv(t, true, false, true, true)
+	ctrl := env.controller(nil)
+
+	upsType, device, enabled := "modbus", "", false
+	for _, req := range []*dto.UPSConfigUpdateRequest{
+		{UPSType: &upsType, Device: &device},
+		{Enabled: &enabled},
+	} {
+		got, err := ctrl.UpdateUPSConfig(context.Background(), req)
+		if err != nil {
+			t.Fatalf("UpdateUPSConfig(%+v) error = %v", req, err)
+		}
+		if got.UPSType != "modbus" || got.Device != "" {
+			t.Errorf("got ups_type=%q device=%q, want modbus with an empty device", got.UPSType, got.Device)
+		}
+	}
+}
+
 func TestMaskUPSDevice(t *testing.T) {
 	tests := []struct {
 		name    string

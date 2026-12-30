@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"cmp"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,14 +33,21 @@ const (
 var (
 	notificationsDir        = defaultNotificationsBase + "/unread"
 	notificationsArchiveDir = defaultNotificationsBase + "/archive"
+	dynamixDefaultCfg       = constants.DynamixDefaultCfg
 )
 
 // ResolveNotificationDirs reads the notification base path from the [notify] section of
-// dynamix.cfg. Falls back to the default flash path if the file cannot be read or path= is empty.
+// dynamix.cfg, then from the stock default.cfg that dynamix.cfg overrides. Falls back to the
+// default flash path if neither file sets a path.
 // Exported so the controllers package can use the same resolved paths.
 func ResolveNotificationDirs(cfgPath string) (unread, archive string) {
-	base := defaultNotificationsBase
-	f, err := os.Open(cfgPath) // #nosec G304 -- cfgPath is constants.DynamixCfg (compile-time constant) or test-injected
+	base := cmp.Or(notifyPathFromCfg(cfgPath), notifyPathFromCfg(dynamixDefaultCfg), defaultNotificationsBase)
+	return base + "/unread", base + "/archive"
+}
+
+// notifyPathFromCfg returns the path= value of the [notify] section, or "" when it is not set.
+func notifyPathFromCfg(cfgPath string) string {
+	f, err := os.Open(cfgPath) // #nosec G304 -- cfgPath is a compile-time constant or test-injected
 	if err == nil {
 		defer f.Close() //nolint:errcheck
 		inNotify := false
@@ -54,17 +62,14 @@ func ResolveNotificationDirs(cfgPath string) (unread, archive string) {
 				continue
 			}
 			if key, val, ok := strings.Cut(line, "="); ok && strings.TrimSpace(key) == "path" {
-				if v := strings.Trim(strings.TrimSpace(val), `"`); v != "" {
-					base = v
-				}
-				break
+				return strings.Trim(strings.TrimSpace(val), `"`)
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			logger.Debug("Error reading dynamix.cfg: %v", err)
+			logger.Debug("Error reading %s: %v", cfgPath, err)
 		}
 	}
-	return base + "/unread", base + "/archive"
+	return ""
 }
 
 // NotificationCollector collects Unraid notifications

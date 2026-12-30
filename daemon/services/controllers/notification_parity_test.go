@@ -858,6 +858,19 @@ func TestNotificationControllers_ErrorAndEdgePaths(t *testing.T) {
 		if err := UnarchiveNotification("dir_dst.notify"); !errors.Is(err, ErrInvalidNotificationInput) {
 			t.Errorf("UnarchiveNotification(dir dst) = %v, want ErrInvalidNotificationInput", err)
 		}
+
+		// 4. UnarchiveNotification when an unread copy exists -> ErrConflict, both files untouched.
+		writeTestNotifyFile(t, notificationsArchiveDir, "live.notify", "warning", "Archived", "S", "D", "", 1751500004)
+		writeTestNotifyFile(t, notificationsDir, "live.notify", "warning", "Unread", "S", "D", "/link", 1751500004)
+		if err := UnarchiveNotification("live.notify"); !errors.Is(err, ErrConflict) {
+			t.Errorf("UnarchiveNotification(existing unread) = %v, want ErrConflict", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(notificationsDir, "live.notify")); err != nil || !strings.Contains(string(data), "/link") {
+			t.Errorf("unread copy overwritten: %q (err=%v)", data, err)
+		}
+		if _, err := os.Stat(filepath.Join(notificationsArchiveDir, "live.notify")); err != nil {
+			t.Errorf("archived copy missing after refused unarchive: %v", err)
+		}
 	})
 
 	t.Run("directory-is-file error paths for archive and unread dirs", func(t *testing.T) {

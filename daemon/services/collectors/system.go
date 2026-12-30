@@ -1256,7 +1256,7 @@ func parityCheckSpeedFromVarIni(section *ini.Section) string {
 }
 
 // populateBootConfigHealthFromVarIni parses boot and configuration health flags from var.ini.
-// Pointer fields remain nil when var.ini is missing/unreadable or keys are absent/invalid,
+// Pointer fields remain nil when var.ini is missing/unreadable or keys are absent/empty,
 // so absent runtime state never fabricates a false config_valid=false alarm.
 func populateBootConfigHealthFromVarIni(info *dto.SystemInfo, section *ini.Section) {
 	if section == nil {
@@ -1271,13 +1271,17 @@ func populateBootConfigHealthFromVarIni(info *dto.SystemInfo, section *ini.Secti
 	if section.HasKey("startMode") {
 		info.StartMode = strings.TrimSpace(strings.Trim(section.Key("startMode").String(), `"`))
 	}
-	if section.HasKey("configValid") {
-		if val, ok := parseVarIniBool(section.Key("configValid").String()); ok {
-			info.ConfigValid = new(val)
-		}
-	}
 	if section.HasKey("configError") {
 		info.ConfigError = strings.TrimSpace(strings.Trim(section.Key("configError").String(), `"`))
+	}
+	// emhttpd reports "yes" or the reason the configuration is invalid (such as "error",
+	// "invalid", "ineligible", "nokeyserver" or "withdrawn"), not a yes/no flag.
+	if raw := strings.TrimSpace(strings.Trim(section.Key("configValid").String(), `"`)); raw != "" {
+		valid := strings.EqualFold(raw, "yes")
+		info.ConfigValid = new(valid)
+		if !valid && info.ConfigError == "" {
+			info.ConfigError = raw
+		}
 	}
 }
 

@@ -4060,7 +4060,7 @@ Read Unraid's built-in `apcupsd` UPS configuration by merging `/boot/config/plug
 Apply a partial persistent update to Unraid's built-in `apcupsd` configuration (`/etc/apcupsd/apcupsd.conf`, `/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg`, `/etc/rc.d/rc.6` killpower hook, and `/etc/rc.d/rc.apcupsd` daemon lifecycle) with automatic transactional rollback on any write or daemon start failure.
 
 - Requires `Authorization: Bearer <API_TOKEN>` (when `API_TOKEN` is set) and enforces ADR 0005 write lock (`403 Forbidden` when network writes are locked).
-- Rejects empty `{}` payloads, unknown JSON fields, cross-field violations (`custom_ups_cable` required when `ups_cable == "custom"`, `device` required when `ups_type != "usb"`), and directive injection with `400 Bad Request`.
+- Rejects empty `{}` payloads, unknown JSON fields, cross-field violations (`custom_ups_cable` required when `ups_cable == "custom"`, `device` required unless `ups_type` is `usb` or `modbus`), and directive injection with `400 Bad Request`.
 - Supports tri-state `override_ups_capacity`: omit to preserve current value, pass an integer `>= 0` to set, or pass explicit `null` to clear.
 - Returns `503 Service Unavailable` if `/etc/apcupsd/apcupsd.conf` or `/etc/rc.d/rc.apcupsd` is absent.
 
@@ -5108,8 +5108,8 @@ Prometheus exposition format endpoint for native Grafana integration.
 |              | `unraid_parity_valid`                            | Gauge   | -                                | Parity validity (1=valid, 0=invalid)                                                 |
 |              | `unraid_parity_check_running`                    | Gauge   | -                                | 1 for a non-empty check status except `IDLE` or `idle`, else 0                       |
 |              | `unraid_parity_check_progress`                   | Gauge   | -                                | Parity check progress (0-100)                                                        |
-|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array                                                |
-|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array                                                 |
+|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array, excluding unassigned parity slots             |
+|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array, excluding unassigned parity slots              |
 |              | `unraid_array_missing_disks`                     | Gauge   | -                                | Number of missing disks in the array                                                 |
 |              | `unraid_array_unmountable_disks`                 | Gauge   | -                                | Number of unmountable disks in the array                                             |
 | **Disks**    | `unraid_disk_temperature_celsius`                | Gauge   | disk, device, type               | Disk temperature; `type` is `Flash`, `SSD` (cache or pool) or `HDD`                  |

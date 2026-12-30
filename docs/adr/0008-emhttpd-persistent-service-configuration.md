@@ -27,18 +27,20 @@ validated hostnames/IPs up to 40 characters (with `pool.ntp.org` fallback in slo
 all empty slots), and manual timestamps require exact `YYYY-MM-DD HH:mm:ss` calendar values. When a
 timezone changes, Unraid's `ResetTZ.php` watcher hook runs best-effort without failing the update. For SSH
 updates, the controller additionally requires a complete Management Access baseline from `var.ini`
-(failing closed with `503` rather than fabricating defaults), rejects collisions against active Management
-Access ports and the Management Agent's own port (`409 Conflict`), and recovers from mid-apply socket
-disconnects only when post-apply `var.ini` polling confirms the requested `USE_SSH` and `PORTSSH` took
-effect (`502 Bad Gateway` otherwise).
+(failing closed with `503` rather than fabricating defaults), rejects collisions against the HTTP and
+HTTPS ports (whatever `USE_SSL` says), an enabled Telnet port, the Management Agent's own port, and, when
+the port changes or SSH is being enabled, any port another service already listens on (`409 Conflict`),
+and recovers from mid-apply socket disconnects only when post-apply `var.ini` polling confirms the
+requested `USE_SSH` and `PORTSSH` took effect (`502 Bad Gateway` otherwise).
 
 After `emhttpd` accepts an update, the controller briefly polls `var.ini` (up to ~2.5s) to confirm runtime
-state convergence and immediately invalidates and refreshes the cached network services snapshot so
-monitoring endpoints and metrics reflect the new state without waiting for the 30-second cache TTL. REST
-write endpoints enforce ADR 0005 network write lock and API token middleware, while MCP write tools require
-explicit `confirm=true` and respect MCP read-only mode and per-tool policies (with SSH updates additionally
-marked destructive). Transient service actions (`POST /api/v1/services/{name}/{action}`) remain separate
-from persistent service configuration.
+state convergence. `var.ini` does not show whether the clock was set, so a requested manual time is also
+checked against the system clock (`502 Bad Gateway` if it did not change). The controller then immediately
+invalidates and refreshes the cached network services snapshot so monitoring endpoints and metrics reflect
+the new state without waiting for the 30-second cache TTL. REST write endpoints enforce ADR 0005 network
+write lock and API token middleware, while MCP write tools require explicit `confirm=true` and respect MCP
+read-only mode and per-tool policies (with SSH updates additionally marked destructive). Transient service
+actions (`POST /api/v1/services/{name}/{action}`) remain separate from persistent service configuration.
 
 ## Consequences
 

@@ -119,7 +119,8 @@ func (c *ArrayCollector) collectArrayStatus(section *ini.Section, operation stri
 	}
 
 	// Count parity disks from disks.ini
-	status.NumParityDisks = c.countParityDisks()
+	var unassignedParity int
+	status.NumParityDisks, unassignedParity = c.countParityDisks()
 
 	// Calculate data disks: total disks minus parity disks
 	// mdNumDisks includes all array disks (data + parity), excluding cache/flash
@@ -127,9 +128,10 @@ func (c *ArrayCollector) collectArrayStatus(section *ini.Section, operation stri
 	logger.Debug("Array: Calculated NumDataDisks=%d (total=%d - parity=%d)",
 		status.NumDataDisks, status.NumDisks, status.NumParityDisks)
 
-	// Array degradation and filesystem mount counters from var.ini
-	status.NumDisabledDisks = parseNonNegativeINIKey(section, "mdNumDisabled")
-	status.NumInvalidDisks = parseNonNegativeINIKey(section, "mdNumInvalid")
+	// Array degradation and filesystem mount counters from var.ini.
+	// The md driver counts every unassigned parity slot as disabled and invalid, even on a healthy array.
+	status.NumDisabledDisks = max(parseNonNegativeINIKey(section, "mdNumDisabled")-unassignedParity, 0)
+	status.NumInvalidDisks = max(parseNonNegativeINIKey(section, "mdNumInvalid")-unassignedParity, 0)
 	status.NumMissingDisks = parseNonNegativeINIKey(section, "mdNumMissing")
 	status.NumNewDisks = parseNonNegativeINIKey(section, "mdNumNew")
 	status.NumMountedDisks = parseNonNegativeINIKey(section, "fsNumMounted")
@@ -141,8 +143,8 @@ func (c *ArrayCollector) collectArrayStatus(section *ini.Section, operation stri
 	// Parity validity — determine whether the array's parity data is intact.
 	// Primary signal: sbSynced holds a Unix timestamp of the last successful parity sync;
 	// a non-zero value means parity was synced at least once.
-	// Fallback: mdNumInvalid counts disabled/missing disks in the array; if it is 0 and
-	// parity disks exist, the array is in a healthy state even when sbSynced is absent
+	// Fallback: mdNumInvalid counts disabled/missing disks in the array; if it is 0 (after
+	// discounting unassigned parity slots) and parity disks exist, the array is in a healthy state even when sbSynced is absent
 	// or zero (e.g. freshly cleared parity, or Unraid versions that omit the field).
 	parityValid := false
 	if section.HasKey("sbSynced") {
@@ -158,7 +160,7 @@ func (c *ArrayCollector) collectArrayStatus(section *ini.Section, operation stri
 	if !parityValid && section.HasKey("mdNumInvalid") {
 		mdNumInvalid := strings.Trim(section.Key("mdNumInvalid").String(), `"`)
 		logger.Debug("Array: mdNumInvalid=%q (fallback parity check)", mdNumInvalid)
-		if n, err := strconv.Atoi(mdNumInvalid); err == nil && n == 0 && status.NumParityDisks > 0 {
+		if n, err := strconv.Atoi(mdNumInvalid); err == nil && n >= 0 && status.NumInvalidDisks == 0 && status.NumParityDisks > 0 {
 			parityValid = true
 		}
 	}
@@ -248,16 +250,15 @@ func (c *ArrayCollector) enrichWithArraySize(status *dto.ArrayStatus, operation 
 	}
 }
 
-// countParityDisks counts the number of parity disks from disks.ini
-func (c *ArrayCollector) countParityDisks() int {
+// countParityDisks counts the active parity disks and the unassigned parity slots in disks.ini
+func (c *ArrayCollector) countParityDisks() (active, unassigned int) {
 	// Parse disks.ini to count active parity disks
 	cfg, err := ini.Load(c.disksIni)
 	if err != nil {
 		logger.Debug("Array: Failed to load disks.ini: %v", err)
-		return 0
+		return 0, 0
 	}
 
-	parityCount := 0
 	// Iterate through all sections in disks.ini
 	for _, section := range cfg.Sections() {
 		// Check if this section has type="Parity" and is active
@@ -268,16 +269,22 @@ func (c *ArrayCollector) countParityDisks() int {
 			// Only count parity disks that are active (not disabled)
 			// DISK_NP_DSBL = Not Present/Disabled, DISK_NP = Not Present, DISK_DSBL = Disabled
 			if diskType == "Parity" && diskStatus != "DISK_NP_DSBL" && diskStatus != "DISK_NP" && diskStatus != "DISK_DSBL" {
-				parityCount++
+				active++
 				logger.Debug("Array: Found active parity disk in section [%s] with status=%s", section.Name(), diskStatus)
 			} else if diskType == "Parity" {
 				logger.Debug("Array: Skipping disabled/missing parity disk in section [%s] with status=%s", section.Name(), diskStatus)
+				// idSb is the disk recorded in the array superblock: a removed disk keeps it, an unassigned slot has none.
+				if diskStatus == "DISK_NP_DSBL" &&
+					strings.Trim(section.Key("id").String(), `"`) == "" &&
+					strings.Trim(section.Key("idSb").String(), `"`) == "" {
+					unassigned++
+				}
 			}
 		}
 	}
 
-	logger.Debug("Array: Counted %d active parity disk(s) from disks.ini", parityCount)
-	return parityCount
+	logger.Debug("Array: Counted %d active parity disk(s) from disks.ini", active)
+	return active, unassigned
 }
 
 func parseNonNegativeINIKey(section *ini.Section, key string) int {

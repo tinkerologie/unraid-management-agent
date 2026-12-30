@@ -1233,3 +1233,73 @@ mdResyncPos="0"
 		})
 	}
 }
+
+func TestArrayCollectorIgnoresUnassignedParitySlots(t *testing.T) {
+	const (
+		parityOK           = "[parity]\ntype=\"Parity\"\nid=\"WDC_1\"\nidSb=\"WDC_1\"\nstatus=\"DISK_OK\"\n"
+		parityUnassigned   = "[parity]\ntype=\"Parity\"\nid=\"\"\nidSb=\"\"\nstatus=\"DISK_NP_DSBL\"\n"
+		parity2Unassigned  = "[parity2]\ntype=\"Parity\"\nid=\"\"\nidSb=\"\"\nstatus=\"DISK_NP_DSBL\"\n"
+		parity2Disabled    = "[parity2]\ntype=\"Parity\"\nid=\"WDC_2\"\nidSb=\"WDC_2\"\nstatus=\"DISK_DSBL\"\n"
+		parity2NotAttached = "[parity2]\ntype=\"Parity\"\nid=\"\"\nidSb=\"WDC_2\"\nstatus=\"DISK_NP_DSBL\"\n"
+		dataDisabled       = "[disk1]\ntype=\"Data\"\nid=\"\"\nidSb=\"WDC_3\"\nstatus=\"DISK_NP_DSBL\"\n"
+	)
+	tests := []struct {
+		name            string
+		disksIni        string
+		mdNumDisabled   string
+		mdNumInvalid    string
+		wantDisabled    int
+		wantInvalid     int
+		wantParityValid bool
+	}{
+		{"healthy single parity", parityOK + parity2Unassigned, "1", "1", 0, 0, true},
+		{"no parity assigned", parityUnassigned + parity2Unassigned, "2", "2", 0, 0, false},
+		{"disabled second parity stays counted", parityOK + parity2Disabled, "1", "1", 1, 1, false},
+		{"disabled and detached second parity stays counted", parityOK + parity2NotAttached, "1", "1", 1, 1, false},
+		{"disabled data disk stays counted", parityOK + parity2Unassigned + dataDisabled, "2", "2", 1, 1, false},
+		{"never below zero", parityOK + parity2Unassigned, "0", "0", 0, 0, true},
+		{"unparseable counts do not prove parity", parityOK + parity2Unassigned, "x", "x", 0, 0, false},
+		{"negative counts do not prove parity", parityOK + parity2Unassigned, "-3", "-3", 0, 0, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hub := domain.NewEventBus(4)
+			sub := hub.Sub(constants.TopicArrayStatusUpdate.Name)
+			t.Cleanup(func() { hub.Unsub(sub) })
+
+			dir := t.TempDir()
+			c := NewArrayCollectorWithPaths(&domain.Context{Hub: hub}, filepath.Join(dir, "var.ini"), filepath.Join(dir, "disks.ini"))
+			c.statfs = func(string, *syscall.Statfs_t) error { return os.ErrNotExist }
+			// sbSynced="0" forces the mdNumInvalid parity fallback.
+			varIni := "mdState=\"STARTED\"\nsbSynced=\"0\"\nmdNumDisabled=\"" + tt.mdNumDisabled + "\"\nmdNumInvalid=\"" + tt.mdNumInvalid + "\"\n"
+			if err := os.WriteFile(c.varIni, []byte(varIni), 0o600); err != nil {
+				t.Fatalf("write var.ini: %v", err)
+			}
+			if err := os.WriteFile(c.disksIni, []byte(tt.disksIni), 0o600); err != nil {
+				t.Fatalf("write disks.ini: %v", err)
+			}
+
+			c.Collect()
+
+			select {
+			case event := <-sub:
+				status, ok := event.(*dto.ArrayStatus)
+				if !ok {
+					t.Fatalf("expected *dto.ArrayStatus, got %T", event)
+				}
+				if status.NumDisabledDisks != tt.wantDisabled {
+					t.Errorf("NumDisabledDisks = %d, want %d", status.NumDisabledDisks, tt.wantDisabled)
+				}
+				if status.NumInvalidDisks != tt.wantInvalid {
+					t.Errorf("NumInvalidDisks = %d, want %d", status.NumInvalidDisks, tt.wantInvalid)
+				}
+				if status.ParityValid != tt.wantParityValid {
+					t.Errorf("ParityValid = %v, want %v", status.ParityValid, tt.wantParityValid)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for array_status_update event")
+			}
+		})
+	}
+}

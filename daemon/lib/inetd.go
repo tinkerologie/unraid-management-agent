@@ -54,13 +54,18 @@ func TCPPortListening(port int, tables ...[]byte) bool {
 // FTP port, which is how the webGUI's FTP Server page decides that the
 // server is enabled (it runs lsof -i:21 and looks for LISTEN). vsftpd itself
 // only runs while a session is open, so a process check cannot tell.
-// readFile reads the socket tables; tables that cannot be read are skipped.
 func FTPServerListening(readFile func(name string) ([]byte, error)) bool {
+	return ServerListening(FTPPort, readFile)
+}
+
+// ServerListening reports whether any local process listens on the TCP port.
+// readFile reads the socket tables; tables that cannot be read are skipped.
+func ServerListening(port int, readFile func(name string) ([]byte, error)) bool {
 	var tables [][]byte
 	for _, path := range []string{constants.ProcNetTCP, constants.ProcNetTCP6} {
 		if data, err := readFile(path); err == nil {
 			tables = append(tables, data)
 		}
 	}
-	return TCPPortListening(FTPPort, tables...)
+	return TCPPortListening(port, tables...)
 }
