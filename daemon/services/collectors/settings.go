@@ -946,7 +946,7 @@ func (c *SettingsCollector) parseIdentCfgForNetworkServices() map[string]string 
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 		settings[key] = value
 	}
 

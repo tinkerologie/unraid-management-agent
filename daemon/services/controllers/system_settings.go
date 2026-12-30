@@ -540,7 +540,7 @@ func parseKeyValueFile(path string) (map[string]string, error) {
 			continue
 		}
 		key = strings.TrimSpace(key)
-		val = strings.Trim(strings.TrimSpace(val), `"`)
+		val = lib.ConfigValue(val)
 		if key != "" {
 			values[key] = val
 		}

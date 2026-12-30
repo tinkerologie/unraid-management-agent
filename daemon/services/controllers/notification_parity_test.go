@@ -227,6 +227,9 @@ func TestUnarchiveAllNotificationsFiltered_ProtectsUnreadCreationCopies(t *testi
 	if res.AffectedCount != 1 || res.SkippedCount != 1 {
 		t.Fatalf("counts = (%d, %d), want (1, 1)", res.AffectedCount, res.SkippedCount)
 	}
+	if want := "Processed 1 notification(s), skipped 1"; res.Message != want {
+		t.Errorf("message = %q, want %q", res.Message, want)
+	}
 
 	// Live unread file MUST still contain its link metadata (not overwritten by creation copy).
 	unreadBytes, err := os.ReadFile(filepath.Join(notificationsDir, live.ID))
@@ -968,4 +971,14 @@ func TestNotificationControllers_ErrorAndEdgePaths(t *testing.T) {
 			t.Errorf("PurgeArchivedNotifications(ro archive) = (%+v, %v), want skipped=1", purgeRes, err)
 		}
 	})
+}
+
+func TestBulkNotificationMessage(t *testing.T) {
+	const success = "All notifications archived successfully"
+	if got := bulkNotificationMessage(success, 3, 0); got != success {
+		t.Errorf("message = %q, want %q", got, success)
+	}
+	if got, want := bulkNotificationMessage(success, 3, 2), "Processed 3 notification(s), skipped 2"; got != want {
+		t.Errorf("message = %q, want %q", got, want)
+	}
 }

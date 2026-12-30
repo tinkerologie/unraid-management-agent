@@ -216,10 +216,14 @@ func extractManagementAccessBaseline(varIni map[string]string) (*managementAcces
 		return val, nil
 	}
 
+	// An empty port means Unraid's default, reported as 0.
 	requireValidPort := func(key string) (string, int, error) {
-		raw, err := requireNonEmpty(key)
-		if err != nil {
-			return "", 0, err
+		raw, ok := varIni[key]
+		if !ok {
+			return "", 0, fmt.Errorf("%w: required Management Access baseline key %s is missing in var.ini", ErrUnavailable, key)
+		}
+		if strings.TrimSpace(raw) == "" {
+			return raw, 0, nil
 		}
 		parsed, convErr := strconv.Atoi(raw)
 		if convErr != nil || lib.ValidatePort(parsed) != nil {

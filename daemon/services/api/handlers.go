@@ -2942,6 +2942,11 @@ func (s *Server) handleMQTTPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.QoS != nil && (*req.QoS < 0 || *req.QoS > 2) {
+		respondWithError(w, http.StatusBadRequest, "qos must be 0, 1, or 2")
+		return
+	}
+
 	// The agent executes cmd/* itself, without knowing who published it, so a
 	// scoped token could otherwise act outside its domains.
 	if p := AuthPrincipalFromContext(r.Context()); strings.HasPrefix(req.Topic, "cmd/") && p.IsAuthenticated() && !p.IsAdmin() {
@@ -2949,7 +2954,7 @@ func (s *Server) handleMQTTPublish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := s.mqttClient.PublishCustom(req.Topic, req.Payload, req.Retained)
+	err := s.mqttClient.PublishCustom(req.Topic, req.Payload, req.QoS, req.Retained)
 	if err != nil {
 		logger.Error("API: Failed to publish MQTT message: %v", err)
 		respondJSON(w, http.StatusInternalServerError, dto.Response{

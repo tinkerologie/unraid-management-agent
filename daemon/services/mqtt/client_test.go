@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+
+	pahomqtt "github.com/eclipse/paho.mqtt.golang"
 )
 
 func TestNormalizeQoS(t *testing.T) {
@@ -528,7 +530,7 @@ func TestPublishCustomWithoutConnection(t *testing.T) {
 	client := NewClient(config, "test", "1.0.0", nil)
 	// Not connected
 
-	err := client.PublishCustom("test/topic", map[string]string{"key": "value"}, false)
+	err := client.PublishCustom("test/topic", map[string]string{"key": "value"}, nil, nil)
 	if err == nil {
 		t.Error("PublishCustom() should return error when not connected")
 	}
@@ -777,6 +779,53 @@ func TestConnectSendsResolvedClientID(t *testing.T) {
 			opts := client.client.OptionsReader()
 			if got := opts.ClientID(); got != tt.want {
 				t.Errorf("client ID sent to the broker = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+type publishOptionsClient struct {
+	connectedClient
+	qos      byte
+	retained bool
+}
+
+func (c *publishOptionsClient) Publish(topic string, qos byte, retained bool, payload any) pahomqtt.Token {
+	c.qos, c.retained = qos, retained
+	return c.connectedClient.Publish(topic, qos, retained, payload)
+}
+
+func TestPublishCustomHonoursQoSAndRetained(t *testing.T) {
+	tests := []struct {
+		name         string
+		qos          *int
+		retained     *bool
+		wantQoS      byte
+		wantRetained bool
+	}{
+		{"omitted fields use the configured defaults", nil, nil, 1, true},
+		{"explicit values win", new(2), new(false), 2, false},
+		{"explicit QoS 0", new(0), nil, 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config := DefaultConfig()
+			config.Enabled = true
+			config.QoS = 1
+			config.RetainMessages = true
+			broker := &publishOptionsClient{connectedClient: connectedClient{capturingClient{published: map[string]string{}}}}
+			client := NewClient(config, "test", "1.0.0", nil)
+			client.client = broker
+			client.connected.Store(true)
+
+			if err := client.PublishCustom("custom", "hello", tt.qos, tt.retained); err != nil {
+				t.Fatal(err)
+			}
+			if broker.qos != tt.wantQoS || broker.retained != tt.wantRetained {
+				t.Errorf("qos=%d retained=%v, want %d %v", broker.qos, broker.retained, tt.wantQoS, tt.wantRetained)
+			}
+			if len(broker.published) != 1 {
+				t.Errorf("published = %v", broker.published)
 			}
 		})
 	}

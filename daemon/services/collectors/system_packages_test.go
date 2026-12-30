@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -465,4 +466,48 @@ func TestSystemCollectorCPUPackagesIgnoresPsysAndNonCPUHwmon(t *testing.T) {
 			t.Errorf("full path CPUPackages on non-CPU chips = %+v, want empty", infoNone.CPUPackages)
 		}
 	})
+}
+
+func TestMapDieTempsToPackages(t *testing.T) {
+	tests := []struct {
+		name string
+		cpus [][2]int // physical_package_id, die_id
+		in   map[int]float64
+		want map[int]float64
+	}{
+		{"one package with two dies", [][2]int{{0, 0}, {0, 1}}, map[int]float64{0: 50, 1: 61}, map[int]float64{0: 61}},
+		{"two packages with two dies each", [][2]int{{0, 0}, {0, 1}, {1, 0}, {1, 1}}, map[int]float64{0: 50, 1: 51, 2: 72, 3: 60}, map[int]float64{0: 51, 1: 72}},
+		{"two packages with one die each", [][2]int{{0, 0}, {1, 0}}, map[int]float64{0: 50, 1: 60}, map[int]float64{0: 50, 1: 60}},
+		{"one die without a reading", [][2]int{{0, 0}, {0, 1}}, map[int]float64{1: 60}, map[int]float64{0: 60}},
+		{"die missing from the topology", [][2]int{{0, 0}, {0, 1}}, map[int]float64{0: 50, 2: 60}, map[int]float64{0: 50, 2: 60}},
+		{"no topology", nil, map[int]float64{0: 50, 1: 60}, map[int]float64{0: 50, 1: 60}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := NewSystemCollector(nil)
+			c.sysfsRoot = t.TempDir()
+			for i, cpu := range tt.cpus {
+				dir := filepath.Join(c.sysfsRoot, "devices", "system", "cpu", fmt.Sprintf("cpu%d", i), "topology")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for file, id := range map[string]int{"physical_package_id": cpu[0], "die_id": cpu[1]} {
+					if err := os.WriteFile(filepath.Join(dir, file), fmt.Appendln(nil, id), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if got := c.extractCPUPackageTemps(coretempReadings(tt.in)); !maps.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func coretempReadings(byID map[int]float64) map[string]float64 {
+	readings := make(map[string]float64, len(byID))
+	for id, temp := range byID {
+		readings[fmt.Sprintf("coretemp-isa-%04d_Package id %d", id, id)] = temp
+	}
+	return readings
 }

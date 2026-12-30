@@ -12985,6 +12985,7 @@ const docTemplate = `{
             "properties": {
                 "payload": {},
                 "qos": {
+                    "description": "QoS (0-2) and Retained use the configured MQTT defaults when omitted.",
                     "type": "integer",
                     "example": 1
                 },

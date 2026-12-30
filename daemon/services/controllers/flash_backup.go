@@ -877,8 +877,7 @@ func readINIKey(filePath, targetKey string) string {
 		if strings.TrimSpace(k) != targetKey {
 			continue
 		}
-		val := strings.TrimSpace(v)
-		val = strings.Trim(val, `"'`)
+		val := strings.Trim(lib.ConfigValue(v), `"'`)
 		return strings.TrimSpace(val)
 	}
 	return ""

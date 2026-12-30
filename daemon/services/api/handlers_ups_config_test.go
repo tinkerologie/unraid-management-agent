@@ -133,6 +133,8 @@ func setupUPSAPITestServer(
 		ConfPath:      confPath,
 		RcScriptPath:  rcScriptPath,
 		Rc6Path:       rc6Path,
+		DaemonAlive:   func() bool { return false },
+		KillDaemon:    func() {},
 		ExecOutput:    runner.exec,
 		Now:           func() time.Time { return time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC) },
 	})
@@ -413,6 +415,8 @@ func TestUPSConfigHTTP_DynamicModeTriggersUPSCollectorRefresh(t *testing.T) {
 		ConfPath:      confPath,
 		RcScriptPath:  rcScriptPath,
 		Rc6Path:       filepath.Join(dir, "etc", "rc.d", "rc.6"),
+		DaemonAlive:   func() bool { return false },
+		KillDaemon:    func() {},
 		ExecOutput:    runner.exec,
 	}))
 

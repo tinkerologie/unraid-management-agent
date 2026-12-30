@@ -27,7 +27,8 @@ validated hostnames/IPs up to 40 characters (with `pool.ntp.org` fallback in slo
 all empty slots), and manual timestamps require exact `YYYY-MM-DD HH:mm:ss` calendar values. When a
 timezone changes, Unraid's `ResetTZ.php` watcher hook runs best-effort without failing the update. For SSH
 updates, the controller additionally requires a complete Management Access baseline from `var.ini`
-(failing closed with `503` rather than fabricating defaults), rejects collisions against the HTTP and
+(failing closed with `503` when a field is missing or invalid; an empty web or Telnet port is sent back
+unchanged and counts as Unraid's default 80, 443 or 23), rejects collisions against the HTTP and
 HTTPS ports (whatever `USE_SSL` says), an enabled Telnet port, the Management Agent's own port, and, when
 the port changes or SSH is being enabled, any port another service already listens on (`409 Conflict`),
 and recovers from mid-apply socket disconnects only when post-apply `var.ini` polling confirms the

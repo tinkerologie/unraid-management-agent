@@ -25,7 +25,8 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
   token to avoid USB flash write amplification.
 - **Three-tier role model with optional operator domain allowlist:**
   - `read_only`: permits monitoring `GET` endpoints, `/metrics`, `/api/v1/ws`, `/api/v1/auth/me`, and
-    read-only MCP tools. Explicitly denied `GET /api/v1/system/flash/backup`, `/api/v1/auth/tokens*`, and
+    read-only MCP tools except `get_user_script`, which needs the `operator` role with the `scripts` domain
+    because script bodies can contain credentials. Explicitly denied `GET /api/v1/system/flash/backup`, `/api/v1/auth/tokens*`, and
     all mutating endpoints (`403 Forbidden`).
   - `operator`: inherits `read_only` plus operational control routes (Docker/Community Applications, VM,
     Array start/stop/parity/clear-disk-stats, Disks spinup/spindown, Shares/remote shares, Services,

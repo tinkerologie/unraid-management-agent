@@ -941,7 +941,7 @@ func (s *Server) registerMonitoringTools() {
 	// User script inspect tool
 	addToolDirect(s, &mcp.Tool{
 		Name:        "get_user_script",
-		Description: "Inspect a registered user script's raw body (bounded), byte size, SHA-256 hash, executable flag, last_modified timestamp, and optional last_run time without executing it",
+		Description: "Inspect a registered user script's raw body (bounded), byte size, SHA-256 hash, executable flag, last_modified timestamp, and optional last_run time without executing it. Over HTTP it needs an admin token or an operator token with the scripts domain, because script bodies can contain credentials",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPUserScriptGetArgs) (*mcp.CallToolResult, any, error) {
 		if args.ScriptName == "" {

@@ -143,7 +143,7 @@ func (m *mockMQTTClient) TestConnection() error {
 	return m.testErr
 }
 
-func (m *mockMQTTClient) PublishCustom(topic string, payload any, retain bool) error {
+func (m *mockMQTTClient) PublishCustom(topic string, payload any, qos *int, retained *bool) error {
 	return m.publishErr
 }
 

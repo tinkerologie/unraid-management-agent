@@ -730,3 +730,19 @@ func TestBytesConversionEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitConfigValue(t *testing.T) {
+	tests := []struct{ raw, value, comment string }{
+		{` "tower" `, "tower", ""},
+		{`"tower" # note`, "tower", " # note"},
+		{`"a # b"`, "a # b", ""},
+		{`"a" b"`, `a" b`, ""},
+		{`plain # text`, "plain # text", ""},
+		{`""`, "", ""},
+	}
+	for _, tt := range tests {
+		if value, comment := SplitConfigValue(tt.raw); value != tt.value || comment != tt.comment {
+			t.Errorf("SplitConfigValue(%q) = (%q, %q), want (%q, %q)", tt.raw, value, comment, tt.value, tt.comment)
+		}
+	}
+}

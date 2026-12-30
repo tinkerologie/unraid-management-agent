@@ -85,6 +85,26 @@ func ParseKeyValue(line string) (string, string) {
 	return key, value
 }
 
+// SplitConfigValue splits the text after "=" of a config line into its value and,
+// for a quoted value, a trailing comment with the space before it.
+func SplitConfigValue(raw string) (value, comment string) {
+	raw = strings.TrimSpace(raw)
+	if rest, ok := strings.CutPrefix(raw, `"`); ok {
+		if quoted, after, closed := strings.Cut(rest, `"`); closed {
+			if text := strings.TrimSpace(after); strings.HasPrefix(text, "#") || strings.HasPrefix(text, ";") {
+				return quoted, after
+			}
+		}
+	}
+	return strings.Trim(raw, `"`), ""
+}
+
+// ConfigValue returns the unquoted value of the text after "=" of a config line.
+func ConfigValue(raw string) string {
+	value, _ := SplitConfigValue(raw)
+	return value
+}
+
 // ParseKeyValueMap parses multiple key=value lines into a map
 func ParseKeyValueMap(lines []string) map[string]string {
 	result := make(map[string]string)

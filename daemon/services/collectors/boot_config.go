@@ -367,6 +367,9 @@ func patchBootConfigContent(orig []byte, updates []bootConfigUpdate) []byte {
 				out.WriteString(`="`)
 				out.WriteString(val)
 				out.WriteByte('"')
+				_, oldValue, _ := strings.Cut(line.raw, "=")
+				_, comment := lib.SplitConfigValue(oldValue)
+				out.WriteString(comment)
 				out.WriteString(line.eol)
 				written[key] = true
 				continue

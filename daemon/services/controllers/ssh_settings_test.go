@@ -375,7 +375,6 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 		}{
 			{"empty START_PAGE", `START_PAGE="Dashboard"`, `START_PAGE=""`},
 			{"empty USE_SSL", `USE_SSL="no"`, `USE_SSL=""`},
-			{"empty PORT", `PORT="80"`, `PORT=""`},
 			{"invalid PORT", `PORT="80"`, `PORT="abc"`},
 			{"out-of-range PORTSSL", `PORTSSL="443"`, `PORTSSL="70000"`},
 			{"invalid PORTTELNET", `PORTTELNET="23"`, `PORTTELNET="0"`},
@@ -400,6 +399,32 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 					t.Fatalf("%s: emhttpd received %d requests, want 0", bm.name, h.formCount())
 				}
 			})
+		}
+	})
+
+	t.Run("empty ports mean the Unraid defaults and are sent back unchanged", func(t *testing.T) {
+		varIni := strings.NewReplacer(`PORT="80"`, `PORT=""`, `PORTSSL="443"`, `PORTSSL=""`, `PORTTELNET="23"`, `PORTTELNET=""`).Replace(fullManagementAccessVarIni)
+		h := newSSHFakeEmhttpdHarness(t, varIni, "")
+		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
+			VarIniPath:        h.varIniPath,
+			EmhttpdSocketPath: h.sockPath,
+			PollInterval:      5 * time.Millisecond,
+			PollTimeout:       200 * time.Millisecond,
+		})
+		for _, port := range []int{80, 443} {
+			if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(port)}); !errors.Is(err, ErrConflict) {
+				t.Errorf("port %d: err = %v, want ErrConflict", port, err)
+			}
+		}
+		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)}); err != nil {
+			t.Fatal(err)
+		}
+		form := h.lastForm()
+		for _, key := range []string{"PORT", "PORTSSL", "PORTTELNET"} {
+			if !form.Has(key) || form.Get(key) != "" {
+				t.Errorf("%s in form = %q (has=%v), want empty and present", key, form.Get(key), form.Has(key))
+			}
 		}
 	})
 

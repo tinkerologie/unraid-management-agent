@@ -164,6 +164,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R/W | Tool | Purpose |
 | --- | --- | --- |
 | R | `list_user_scripts` | Available User Scripts plugin scripts |
+| R | `get_user_script` | Script body and metadata; needs an `operator` token with the `scripts` domain, or `admin` |
 
 ---
 

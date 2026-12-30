@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -26,6 +27,7 @@ import (
 const (
 	maxUPSConfigFileSize  = 4 * 1024 * 1024 // 4 MiB
 	apcupsdCommandTimeout = 20 * time.Second
+	apcupsdStopTimeout    = 10 * time.Second
 
 	defaultUPSCable     = "usb"
 	defaultUPSType      = "usb"
@@ -73,6 +75,9 @@ type UPSConfigOptions struct {
 	RcScriptPath  string
 	Rc6Path       string
 	ExecOutput    func(ctx context.Context, cmd string, args ...string) (string, error)
+	DaemonAlive   func() bool // whether an apcupsd process exists on the host
+	KillDaemon    func()      // kills that process
+	StopTimeout   time.Duration
 	Now           func() time.Time
 	OnUpdated     func()
 }
@@ -86,6 +91,9 @@ type UPSConfigController struct {
 	rcScriptPath  string
 	rc6Path       string
 	execOutput    func(ctx context.Context, cmd string, args ...string) (string, error)
+	daemonAlive   func() bool
+	killDaemon    func()
+	stopTimeout   time.Duration
 	now           func() time.Time
 	onUpdated     func()
 }
@@ -113,6 +121,22 @@ func NewUPSConfigController(opts UPSConfigOptions) *UPSConfigController {
 	if execFn == nil {
 		execFn = lib.ExecCommandOutputWithContext
 	}
+	daemonAlive := opts.DaemonAlive
+	if daemonAlive == nil {
+		daemonAlive = func() bool { return len(hostProcessIDs("/proc", "apcupsd")) > 0 }
+	}
+	killDaemon := opts.KillDaemon
+	if killDaemon == nil {
+		killDaemon = func() {
+			for _, pid := range hostProcessIDs("/proc", "apcupsd") {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}
+	stopTimeout := opts.StopTimeout
+	if stopTimeout <= 0 {
+		stopTimeout = apcupsdStopTimeout
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -124,6 +148,9 @@ func NewUPSConfigController(opts UPSConfigOptions) *UPSConfigController {
 		rcScriptPath:  rcScriptPath,
 		rc6Path:       rc6Path,
 		execOutput:    execFn,
+		daemonAlive:   daemonAlive,
+		killDaemon:    killDaemon,
+		stopTimeout:   stopTimeout,
 		now:           nowFn,
 		onUpdated:     opts.OnUpdated,
 	}
@@ -642,6 +669,8 @@ func isValidPortSegment(seg string) bool {
 	return err == nil && port >= 1 && port <= 65535
 }
 
+// queryDaemonRunning asks rc.apcupsd, which only looks for the PID file, and then
+// checks for the process: "rc.apcupsd stop" deletes the file of a live daemon.
 func (c *UPSConfigController) queryDaemonRunning(ctx context.Context) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -675,32 +704,85 @@ func (c *UPSConfigController) queryDaemonRunning(ctx context.Context) (bool, err
 		if errors.As(err, &exitErr) {
 			code := exitErr.ExitCode()
 			if code == 1 || code == 3 {
-				return false, nil
+				return c.daemonAlive(), nil
 			}
 			return false, fmt.Errorf("rc.apcupsd status exited with code %d: %w", code, err)
 		}
 		lower := strings.ToLower(out)
 		if strings.Contains(lower, "not running") || strings.Contains(lower, "stopped") {
-			return false, nil
+			return c.daemonAlive(), nil
 		}
 		return false, fmt.Errorf("rc.apcupsd status failed: %w", err)
 	}
 	lower := strings.ToLower(out)
 	if strings.Contains(lower, "not running") || strings.Contains(lower, "stopped") {
-		return false, nil
+		return c.daemonAlive(), nil
 	}
 	return true, nil
 }
 
 func (c *UPSConfigController) stopDaemon(ctx context.Context) error {
-	cmdCtx, cancel := context.WithTimeout(ctx, apcupsdCommandTimeout)
+	// Always finish a stop once it has begun: an interrupted one could leave a
+	// daemon that exits after the recovery check has seen it running.
+	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apcupsdCommandTimeout)
 	defer cancel()
 
 	_, err := c.execOutput(cmdCtx, c.rcScriptPath, "stop")
 	if err != nil {
+		c.waitForDaemonExit(c.stopTimeout)
 		return fmt.Errorf("rc.apcupsd stop failed: %w", err)
 	}
+	// The script exits 0 after 0.1 s even if the daemon has not exited yet. Kill a
+	// daemon that ignores the signal: if it exited later, nothing would restart it.
+	if c.waitForDaemonExit(c.stopTimeout) {
+		return nil
+	}
+	logger.Warning("UPS: apcupsd did not stop within %v, killing it", c.stopTimeout)
+	c.killDaemon()
+	if !c.waitForDaemonExit(c.stopTimeout) {
+		return errors.New("apcupsd did not exit after it was killed")
+	}
 	return nil
+}
+
+// waitForDaemonExit ignores request cancellation because the daemon has already
+// been told to stop.
+func (c *UPSConfigController) waitForDaemonExit(timeout time.Duration) bool {
+	for deadline := time.Now().Add(timeout); c.daemonAlive(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+	return true
+}
+
+// hostProcessIDs lists the processes with the given name that share init's mount
+// namespace. Containers never do, even with --pid=host.
+func hostProcessIDs(root, name string) []int {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	host, err := os.Readlink(filepath.Join(root, "1", "ns", "mnt"))
+	if err != nil {
+		return nil
+	}
+	var pids []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		comm, err := os.ReadFile(filepath.Join(dir, "comm")) // #nosec G304 -- fixed /proc path with a numeric PID
+		if err != nil || strings.TrimSpace(string(comm)) != name {
+			continue
+		}
+		if ns, err := os.Readlink(filepath.Join(dir, "ns", "mnt")); err == nil && ns == host {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
 }
 
 func (c *UPSConfigController) startAndVerifyDaemon(ctx context.Context) error {

@@ -66,7 +66,7 @@ Canonical `operator` domains (`15` exact values):
 | `settings`      | System settings, persistent time/NTP, SSH settings, and UPS settings (`PUT /api/v1/settings/ups` accepts `ups` or `settings`)                                                                                                                                     |
 | `ups`           | Built-in `apcupsd` UPS configuration (`PUT /api/v1/settings/ups` and MCP `update_ups_config`)                                                                                                                                                                     |
 | `system`        | Reboot/shutdown, fan control, CPU governor, kernel tuning, plugin update refresh, MQTT publish/test, and autonomous agent sessions (mutating agent tools, approvals, and `auto_approve_tool` confirmations also require each tool's target domain, e.g. `docker`) |
-| `scripts`       | User Scripts execution                                                                                                                                                                                                                                            |
+| `scripts`       | User Scripts execution and reading script bodies over MCP (`get_user_script`)                                                                                                                                                                                     |
 | `alerts`        | Alert rule/template management (`action://` channels also require the target domain, e.g. `docker` or `vm`, or `admin` for unknown actions)                                                                                                                       |
 | `watchdog`      | Health check management and execution (`on_fail` remediation actions such as `restart_container:*` also require the target domain, e.g. `docker`, or `admin` for unknown actions)                                                                                 |
 | `collectors`    | Runtime collector enable/disable and interval updates                                                                                                                                                                                                             |
@@ -1524,7 +1524,7 @@ List all disks in the system.
 - `spin_state`: From `disks.ini` `spundown`: `0` → `active`, `1` → `standby`, missing/other → `unknown`.
   Omitted for empty slots. Temperature and device probes do not determine spin state.
 - `firmware_revision`: Drive firmware revision from kernel-only `lsblk -J` (optional, zero spin-up)
-- `interface_type`: Normalized drive transport (`sata`, `sas`, `nvme`, `usb`, `unknown`) from `lsblk -J` with `disks.ini` `transport` fallback (optional)
+- `interface_type`: Normalized drive transport (`sata`, `sas`, `nvme`, `usb`, `unknown`) from `lsblk -J` with `disks.ini` `transport` fallback (optional). SATA disks behind a SAS HBA are reported as `sata`
 - `bytes_per_sector`: Logical sector size in bytes from `lsblk -J` (e.g., `512` or `4096`, optional)
 - `partitions`: Kernel partition list from `lsblk -J` (`name`, `size_bytes`, optional `fs_type` omitted for raw/unformatted partitions, optional `part_label`, optional `part_type`)
 - `smart_attributes`: SMART attribute details (optional)

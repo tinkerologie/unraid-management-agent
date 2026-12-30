@@ -1370,7 +1370,7 @@ func (c *SystemCollector) extractCPUPackageTemps(temperatures map[string]float64
 		}
 	}
 	if len(pkgTemps) > 0 {
-		return pkgTemps
+		return c.mapDieTempsToPackages(pkgTemps)
 	}
 
 	// 2. Chip-prefixed AMD k10temp / zenpower entries from sensors -u.
@@ -1437,7 +1437,7 @@ func (c *SystemCollector) extractCPUPackageTemps(temperatures map[string]float64
 		}
 	}
 	if len(pkgTemps) > 0 {
-		return pkgTemps
+		return c.mapDieTempsToPackages(pkgTemps)
 	}
 
 	var hasTdie, hasTctl bool
@@ -1574,7 +1574,7 @@ func (c *SystemCollector) readHwmonPackageTemps() (map[int]float64, bool) {
 	}
 
 	if len(explicitPkg) > 0 {
-		return explicitPkg, true
+		return c.mapDieTempsToPackages(explicitPkg), true
 	}
 	if len(amdChipTemps) > 0 {
 		res := make(map[int]float64, len(amdChipTemps))
@@ -1584,6 +1584,37 @@ func (c *SystemCollector) readHwmonPackageTemps() (map[int]float64, bool) {
 		return res, true
 	}
 	return nil, true
+}
+
+// mapDieTempsToPackages converts coretemp "Package id N" temperatures to
+// temperatures keyed by package, keeping the hottest die. The kernel numbers dies
+// there, not packages, in package and die order. Temperatures are returned
+// unchanged when the topology is unknown or does not contain every die.
+func (c *SystemCollector) mapDieTempsToPackages(temps map[int]float64) map[int]float64 {
+	type die struct{ pkg, id int }
+	seen := make(map[die]bool)
+	dirs, _ := filepath.Glob(filepath.Join(c.sysfsRoot, "devices", "system", "cpu", "cpu[0-9]*", "topology"))
+	for _, dir := range dirs {
+		pkg, pkgErr := strconv.Atoi(readSysfsValue(filepath.Join(dir, "physical_package_id")))
+		id, dieErr := strconv.Atoi(readSysfsValue(filepath.Join(dir, "die_id")))
+		if pkgErr == nil && dieErr == nil {
+			seen[die{pkg, id}] = true
+		}
+	}
+	dies := slices.SortedFunc(maps.Keys(seen), func(a, b die) int {
+		return cmp.Or(cmp.Compare(a.pkg, b.pkg), cmp.Compare(a.id, b.id))
+	})
+	result := make(map[int]float64)
+	for n, temp := range temps {
+		if n >= len(dies) {
+			return temps
+		}
+		pkg := dies[n].pkg
+		if hottest, ok := result[pkg]; !ok || temp > hottest {
+			result[pkg] = temp
+		}
+	}
+	return result
 }
 
 // mergeCPUPackages combines per-socket RAPL power deltas and package temperatures

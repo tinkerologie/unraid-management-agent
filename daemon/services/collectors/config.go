@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -95,7 +96,7 @@ func (c *ConfigCollector) GetShareConfig(shareName string) (*dto.ShareConfig, er
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "shareComment":
@@ -189,7 +190,7 @@ func parseNetworkConfig(r io.Reader, interfaceName string) (*dto.NetworkConfig, 
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "TYPE":
@@ -270,7 +271,7 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "NAME":
@@ -355,7 +356,7 @@ func parseDockerSettings(r io.Reader) (*dto.DockerSettings, error) {
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "DOCKER_ENABLED":
@@ -422,7 +423,7 @@ func parseVMSettings(r io.Reader) (*dto.VMSettings, error) {
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "SERVICE":
@@ -601,7 +602,7 @@ func parseDiskSettings(r io.Reader) (*dto.DiskSettings, error) {
 		}
 
 		key := strings.TrimSpace(parts[0])
-		value := strings.Trim(strings.TrimSpace(parts[1]), `"`)
+		value := lib.ConfigValue(parts[1])
 
 		switch key {
 		case "spindownDelay":
