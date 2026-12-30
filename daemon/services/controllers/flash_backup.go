@@ -523,7 +523,7 @@ func (c *FlashBackupController) checkDestinationFreeSpace(resolvedDest string, i
 	if err := c.statfsFn(resolvedDest, &st); err != nil {
 		return fmt.Errorf("check destination free space: %w", err)
 	}
-	//nolint:gosec // G115: filesystem magic numbers are 32-bit
+	//nolint:gosec,unconvert // G115: filesystem magic numbers are 32-bit; st.Type is uint32 on macOS and int64 on Linux
 	if isVolatileFilesystem(uint32(st.Type)) {
 		return fmt.Errorf("%w: destination_dir %q is not on a persistent filesystem (it is held in RAM and lost at reboot); check that the disk or share is mounted", ErrInvalidRequest, resolvedDest)
 	}

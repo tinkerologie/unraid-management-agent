@@ -288,6 +288,9 @@ func (o *Orchestrator) Run() error {
 
 	// Wait for shutdown signal
 	<-ctx.Done()
+	// scripts/stop repeats SIGTERM every second. Swallow the repeats so they cannot
+	// kill the agent before it restores hardware state; a second SIGINT still does.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
 	stop() // unregister signal handler immediately
 
 	logger.Warning("Received shutdown signal, shutting down...")
@@ -438,6 +441,11 @@ func (o *Orchestrator) shutdown(apiServer *api.Server, wg *sync.WaitGroup) {
 	if wg != nil {
 		logger.Info("Waiting for all goroutines to complete...")
 		wg.Wait()
+	}
+
+	// Last, so a slow plugin remove cannot delay restoring hardware state.
+	if apiServer != nil {
+		apiServer.WaitPluginRemove()
 	}
 
 	logger.Success("Shutdown complete")
@@ -596,6 +604,7 @@ func (o *Orchestrator) RunMCPStdio() error {
 	apiServer.Stop()
 	o.shutdownCollectors()
 	wg.Wait()
+	apiServer.WaitPluginRemove()
 	logger.Info("MCP STDIO shutdown complete")
 
 	return err

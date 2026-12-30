@@ -324,11 +324,12 @@ func ReadStartState() string {
 
 // IsArrayStopped reports whether the array is stopped, using the webGUI's rule:
 // fsState is exactly "Stopped". mdState is not enough, because a stopped array
-// can also report NEW_ARRAY, RECON_DISK, DISABLE_DISK or ERROR:* there. fsState
-// is nil when var.ini has no such key; only then does mdState decide.
+// can also report NEW_ARRAY, RECON_DISK, DISABLE_DISK or ERROR:* there. A STARTED
+// md driver is never stopped, even if fsState lags behind. fsState is nil when
+// var.ini has no such key; only then must mdState be STOPPED.
 func IsArrayStopped(fsState *string, mdState string) bool {
 	if fsState != nil {
-		return *fsState == "Stopped"
+		return *fsState == "Stopped" && mdState != "STARTED"
 	}
 	return mdState == "STOPPED"
 }

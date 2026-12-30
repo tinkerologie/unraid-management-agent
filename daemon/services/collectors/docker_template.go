@@ -22,7 +22,6 @@ import (
 
 const (
 	dockerWebUILabel   = "net.unraid.docker.webui"
-	dockerManagedLabel = "net.unraid.docker.managed"
 	maxCachedTemplate  = 1024
 	maxContainerURLLen = 2048
 	maxTemplateShell   = 64
@@ -296,7 +295,7 @@ func applyDockerTemplateMetadata(
 		if raw := strings.TrimSpace(labels[dockerWebUILabel]); raw != "" {
 			info.WebUIURL = resolveWebUIURL(raw, info, networkMode, getLANIP, networkDrivers, allowIPPlaceholder)
 		}
-	case hasTemplate || labels[dockerManagedLabel] == dto.ContainerManagedByDockerMan:
+	case hasTemplate:
 		info.ManagedBy = dto.ContainerManagedByDockerMan
 		info.IsOrphaned = false
 		info.TemplatePath = entry.Path

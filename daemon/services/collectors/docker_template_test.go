@@ -207,16 +207,16 @@ func TestDockerCollectorEnrichesTemplateMetadataAndManagementOrigin(t *testing.T
 		t.Errorf("composeapp metadata = %+v", composeApp)
 	}
 
-	if ci := byName["orphan"]; ci.ManagedBy != dto.ContainerManagedByOther || !ci.IsOrphaned || ci.TemplatePath != "" {
-		t.Errorf("orphan origin = (%q, orphaned=%v, path=%q), want (%q, true, empty)",
-			ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, dto.ContainerManagedByOther)
-	}
-	for _, name := range []string{"deletedtpl", "ambiguous"} {
+	for _, name := range []string{"orphan", "deletedtpl"} {
 		ci := byName[name]
-		if ci.ManagedBy != dto.ContainerManagedByDockerMan || ci.IsOrphaned || ci.TemplatePath != "" || ci.ProjectURL != "" {
-			t.Errorf("%s origin = (%q, orphaned=%v, path=%q, project=%q), want (%q, false, empty, empty)",
-				name, ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, ci.ProjectURL, dto.ContainerManagedByDockerMan)
+		if ci.ManagedBy != dto.ContainerManagedByOther || !ci.IsOrphaned || ci.TemplatePath != "" {
+			t.Errorf("%s origin = (%q, orphaned=%v, path=%q), want (%q, true, empty)",
+				name, ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, dto.ContainerManagedByOther)
 		}
+	}
+	if ci := byName["ambiguous"]; ci.ManagedBy != dto.ContainerManagedByDockerMan || ci.IsOrphaned || ci.TemplatePath != "" || ci.ProjectURL != "" {
+		t.Errorf("ambiguous origin = (%q, orphaned=%v, path=%q, project=%q), want (%q, false, empty, empty)",
+			ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, ci.ProjectURL, dto.ContainerManagedByDockerMan)
 	}
 
 	unmapped := byName["unmapped"]
@@ -1009,11 +1009,9 @@ func TestTemplateOriginAmbiguousLabelledAndFailedIndex(t *testing.T) {
 		wantOrphaned bool
 	}{
 		{"several templates share the name", dupDir, nil, dto.ContainerManagedByDockerMan, false},
-		{"managed label without template", emptyDir, managed, dto.ContainerManagedByDockerMan, false},
-		{"other managed label value", emptyDir, map[string]string{"net.unraid.docker.managed": "other"}, dto.ContainerManagedByOther, true},
+		{"managed label without template", emptyDir, managed, dto.ContainerManagedByOther, true},
 		{"no template or label", emptyDir, nil, dto.ContainerManagedByOther, true},
 		{"failed index", missingDir, nil, dto.ContainerManagedByOther, false},
-		{"failed index with managed label", missingDir, managed, dto.ContainerManagedByDockerMan, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

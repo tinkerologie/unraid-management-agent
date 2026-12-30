@@ -390,11 +390,11 @@ func (c *ArraySlotController) requireArrayStopped() error {
 		return fmt.Errorf("%w: fsState and mdState not found in var.ini", ErrUnavailable)
 	}
 	if !lib.IsArrayStopped(fsState, mdState) {
-		state := mdState
+		state := "mdState " + strconv.Quote(mdState)
 		if fsState != nil {
-			state = *fsState
+			state = fmt.Sprintf("fsState %q, %s", *fsState, state)
 		}
-		return fmt.Errorf("%w: array must be stopped to modify slot assignments (current state: %q)", ErrConflict, state)
+		return fmt.Errorf("%w: array must be stopped to modify slot assignments (%s)", ErrConflict, state)
 	}
 	return nil
 }

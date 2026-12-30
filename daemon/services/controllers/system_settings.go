@@ -304,7 +304,7 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 				return manualClockMatches(localNow(), effectiveManualDT, time.Since(postedAt))
 			})
 			if pollErr != nil {
-				return nil, fmt.Errorf("%w: %v", ErrUpstream, pollErr)
+				return nil, fmt.Errorf("%w: %w", ErrUpstream, pollErr)
 			}
 			if !clockSet {
 				return nil, fmt.Errorf("%w: time settings were saved but the system clock did not change to %s", ErrUpstream, effectiveManualDT)

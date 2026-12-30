@@ -243,20 +243,32 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 }
 
 // Close cancels any running plugin operation, kills its process group cleanly,
-// and waits for all background workers to exit. A running remove is left to finish.
+// and waits for all background workers to exit. It does not wait for a running
+// remove, which must finish; call Wait for that.
 func (s *PluginLifecycleService) Close() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	s.closed = true
-	cancel := s.activeCancel
+	// Cancel under the lock so makeUncancellable cannot slip in between.
+	if s.activeCancel != nil {
+		s.activeCancel()
+	}
+	removing := s.activeUncancellable
 	s.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
 	s.baseCancel()
+	if !removing {
+		s.wg.Wait()
+	}
+}
+
+// Wait blocks until all background workers have exited, including a running remove.
+func (s *PluginLifecycleService) Wait() {
+	if s == nil {
+		return
+	}
 	s.wg.Wait()
 }
 

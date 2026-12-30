@@ -407,7 +407,7 @@ func TestPluginLifecycleRemoveProtectedInvalidNotFoundAndOutcomes(t *testing.T) 
 	}
 }
 
-func TestPluginLifecycleCloseWaitsForRunningRemove(t *testing.T) {
+func TestPluginLifecycleWaitLetsRunningRemoveFinish(t *testing.T) {
 	f := newPluginLifecycleFixture(t)
 	f.addInstalled(t, "slow.plg", "slow", "2026.01.01", "https://example.com/slow.plg")
 	started := make(chan struct{})
@@ -434,14 +434,15 @@ func TestPluginLifecycleCloseWaitsForRunningRemove(t *testing.T) {
 	}
 	<-started
 
+	svc.Close() // must not block: shutdown restores hardware state after it
 	closed := make(chan struct{})
 	go func() {
-		svc.Close()
+		svc.Wait()
 		close(closed)
 	}()
 	select {
 	case <-closed:
-		t.Fatal("Close returned while the remove was still running")
+		t.Fatal("Wait returned while the remove was still running")
 	case <-time.After(50 * time.Millisecond):
 	}
 	close(release)

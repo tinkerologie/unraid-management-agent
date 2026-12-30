@@ -542,6 +542,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PortInUse(t *testing.T) {
 		{"changing to a port in use", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, true},
 		{"changing to a free port", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)}, false},
 		{"resubmitting the current sshd port", fullManagementAccessVarIni, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true), Port: intPtr(22)}, false},
+		{"resubmitting the configured port held by another service", fullManagementAccessVarIni, 22, false, &dto.SSHSettingsUpdateRequest{Port: intPtr(22)}, true},
 		{"enabling on a port in use", sshDisabled, 22, false, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, true},
 		{"enabling while sshd already runs on the port", sshDisabled, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, false},
 		{"storing a port in use while SSH stays disabled", sshDisabled, 445, false, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, false},

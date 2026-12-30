@@ -101,7 +101,7 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 				return nil, err
 			}
 			// A running sshd may itself be the listener on the configured port, even while USE_SSH is "no".
-			ownPort := effectivePort == currentPort && (currentEnabled || c.isProcessRunning("sshd"))
+			ownPort := effectivePort == currentPort && c.isProcessRunning("sshd")
 			if !ownPort && c.portListening(effectivePort) {
 				return nil, fmt.Errorf("%w: SSH port %d is already in use by another service", ErrConflict, effectivePort)
 			}

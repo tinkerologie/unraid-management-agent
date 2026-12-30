@@ -850,9 +850,13 @@ func TestArraySlotController_FSStateGate(t *testing.T) {
 		})
 	}
 
-	for _, fsState := range []string{"Starting", "Stopping", "Started", "Formatting", "Copying", ""} {
-		t.Run("rejects fsState "+fsState, func(t *testing.T) {
-			varIni := fmt.Sprintf("mdState=\"STOPPED\"\nfsState=%q\ncsrf_token=\"T\"\n", fsState)
+	rejected := []struct{ fsState, mdState string }{
+		{"Starting", "STOPPED"}, {"Stopping", "STOPPED"}, {"Started", "STOPPED"}, {"Formatting", "STOPPED"},
+		{"Copying", "STOPPED"}, {"", "STOPPED"}, {"Stopped", "STARTED"},
+	}
+	for _, tt := range rejected {
+		t.Run("rejects fsState "+tt.fsState+" with mdState "+tt.mdState, func(t *testing.T) {
+			varIni := fmt.Sprintf("mdState=%q\nfsState=%q\ncsrf_token=\"T\"\n", tt.mdState, tt.fsState)
 			h := newFakeArraySlotEmhttpd(t, varIni, sampleDisksIni, sampleDevsIni)
 			ctrl := h.newController(nil)
 			if _, err := ctrl.AssignSlot(context.Background(), "disk1", assign); !errors.Is(err, ErrConflict) {

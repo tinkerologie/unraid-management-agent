@@ -711,6 +711,11 @@ func (s *Server) Stop() {
 	}
 }
 
+// WaitPluginRemove blocks until a plugin remove left running by Stop has finished.
+func (s *Server) WaitPluginRemove() {
+	s.pluginLifecycleService.Wait()
+}
+
 func (s *Server) waitDiskArrayRefreshStop() {
 	done := make(chan struct{})
 	go func() {

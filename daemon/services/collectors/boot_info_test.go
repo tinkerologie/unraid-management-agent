@@ -765,6 +765,7 @@ func TestBootInfoProvider_ArrayStoppedFollowsFSState(t *testing.T) {
 	}{
 		{"stopped with new array", "fsState=\"Stopped\"\nmdState=\"NEW_ARRAY\"\n", new(true)},
 		{"stopped with array error", "mdState=\"ERROR:PARITY_NOT_BIGGEST\"\nfsState=\"Stopped\"\n", new(true)},
+		{"stopped with started md driver", "fsState=\"Stopped\"\nmdState=\"STARTED\"\n", new(false)},
 		{"starting", "fsState=\"Starting\"\nmdState=\"STOPPED\"\n", new(false)},
 		{"empty fsState", "fsState=\"\"\nmdState=\"STOPPED\"\n", new(false)},
 		{"no fsState and mdState stopped", "mdState=\"STOPPED\"\n", new(true)},
