@@ -177,7 +177,7 @@ func TestStripDockerStreamHeaders(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := stripDockerStreamHeaders(tt.input)
+			got := stripDockerStreamHeaders(tt.input, false)
 			if got != tt.expected {
 				t.Errorf("stripDockerStreamHeaders() = %q, want %q", got, tt.expected)
 			}

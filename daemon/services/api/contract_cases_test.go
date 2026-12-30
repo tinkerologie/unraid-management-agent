@@ -267,6 +267,8 @@ func systemSettingsContracts() []contractCapture {
 			PluginCfgPath: cfgPath,
 			RcScriptPath:  rcScriptPath,
 			Rc6Path:       rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput:    runner.exec,
 			Now:           func() time.Time { return contractTime },
 			OnUpdated:     func() {},

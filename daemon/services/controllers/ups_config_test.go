@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,6 +64,29 @@ type fakeRcApcupsd struct {
 	failStop       error
 	statusOutput   string
 	startSilentDie bool
+	kills          int
+	unkillable     bool
+	exitChecks     int // process checks after "stop" until the daemon has exited
+}
+
+func (f *fakeRcApcupsd) kill() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.kills++
+	if !f.unkillable {
+		f.exitChecks = 0
+	}
+}
+
+// processAlive mimics a daemon that outlives "rc.apcupsd stop".
+func (f *fakeRcApcupsd) processAlive() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.exitChecks > 0 {
+		f.exitChecks--
+		return true
+	}
+	return f.running
 }
 
 func (f *fakeRcApcupsd) exec(_ context.Context, _ string, args ...string) (string, error) {
@@ -185,6 +209,9 @@ func (e *upsTestEnv) controller(onUpdated func()) *UPSConfigController {
 		ConfPath:      e.confPath,
 		RcScriptPath:  e.rcScriptPath,
 		Rc6Path:       e.rc6Path,
+		DaemonAlive:   e.runner.processAlive,
+		KillDaemon:    e.runner.kill,
+		StopTimeout:   200 * time.Millisecond,
 		ExecOutput:    e.runner.exec,
 		Now:           func() time.Time { return e.now },
 		OnUpdated:     onUpdated,
@@ -728,6 +755,8 @@ func TestUPSConfigController_TransactionalRollback(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput:    execFn,
 			Now:           func() time.Time { return env.now },
 			OnUpdated:     func() { onUpdatedCalled++ },
@@ -852,6 +881,8 @@ func TestUPSConfigController_TransactionalRollback(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput:    execFn,
 			Now:           func() time.Time { return env.now },
 		})
@@ -1277,6 +1308,8 @@ func TestUPSConfigController_RollbackGivesEachCommandIndependentTimeout(t *testi
 		ConfPath:      env.confPath,
 		RcScriptPath:  env.rcScriptPath,
 		Rc6Path:       env.rc6Path,
+		DaemonAlive:   func() bool { return false },
+		KillDaemon:    func() {},
 		ExecOutput:    execFn,
 		Now:           func() time.Time { return env.now },
 	})
@@ -1563,6 +1596,8 @@ func TestUPSConfigController_StatusErrorsAndContextCancellation(t *testing.T) {
 					ConfPath:      env.confPath,
 					RcScriptPath:  env.rcScriptPath,
 					Rc6Path:       env.rc6Path,
+					DaemonAlive:   func() bool { return false },
+					KillDaemon:    func() {},
 					ExecOutput: func(ctx context.Context, cmd string, args ...string) (string, error) {
 						if len(args) > 0 {
 							calls = append(calls, args[0])
@@ -1600,6 +1635,8 @@ func TestUPSConfigController_StatusErrorsAndContextCancellation(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput: func(ctx context.Context, _ string, _ ...string) (string, error) {
 				return lib.ExecCommandOutputWithContext(ctx, "/bin/sh", "-c", "exit 1")
 			},
@@ -1634,6 +1671,8 @@ func TestUPSConfigController_CanceledStopRecovery(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput: func(execCtx context.Context, cmd string, args ...string) (string, error) {
 				if len(args) > 0 && args[0] == "stop" {
 					// Simulate rc.apcupsd stop killing the daemon, then caller canceling before exit.
@@ -1706,6 +1745,8 @@ func TestUPSConfigController_CanceledStopRecovery(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput: func(execCtx context.Context, cmd string, args ...string) (string, error) {
 				if len(args) > 0 && args[0] == "stop" {
 					env.runner.mu.Lock()
@@ -2060,6 +2101,8 @@ func TestUPSConfigController_DefaultsParsersAndErrorPaths(t *testing.T) {
 			ConfPath:      env.confPath,
 			RcScriptPath:  env.rcScriptPath,
 			Rc6Path:       env.rc6Path,
+			DaemonAlive:   func() bool { return false },
+			KillDaemon:    func() {},
 			ExecOutput: func(ctx context.Context, cmd string, args ...string) (string, error) {
 				if len(args) > 0 && args[0] == "start" {
 					startCount++
@@ -2083,4 +2126,70 @@ func TestUPSConfigController_DefaultsParsersAndErrorPaths(t *testing.T) {
 			t.Fatalf("err = %v, want rollback incomplete mentioning stop apcupsd", err)
 		}
 	})
+}
+
+func TestUPSConfigController_WaitsForDaemonExit(t *testing.T) {
+	t.Run("disable reports stopped only after the process has exited", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		env.runner.exitChecks = 2
+		got, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{Enabled: boolPtr(false)})
+		if err != nil || got.Running {
+			t.Fatalf("got %+v, err = %v, want stopped", got, err)
+		}
+		if env.runner.exitChecks != 0 || env.runner.kills != 0 {
+			t.Errorf("process checks left = %d, kills = %d, want 0", env.runner.exitChecks, env.runner.kills)
+		}
+	})
+
+	t.Run("a daemon that ignores the stop signal is killed and restarted", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		env.runner.exitChecks = 1 << 30
+		battery := 30
+		got, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+		if err != nil || !got.Running || env.runner.kills != 1 {
+			t.Fatalf("got %+v, err = %v, kills = %d", got, err, env.runner.kills)
+		}
+	})
+
+	t.Run("a daemon that cannot be killed fails the update and changes nothing", func(t *testing.T) {
+		env := newUPSTestEnv(t, true, true, true, true)
+		env.runner.running = true
+		env.runner.exitChecks = 1 << 30
+		env.runner.unkillable = true
+		_, err := env.controller(nil).UpdateUPSConfig(context.Background(), &dto.UPSConfigUpdateRequest{Enabled: boolPtr(false)})
+		if err == nil || !strings.Contains(err.Error(), "daemon still running") {
+			t.Fatalf("err = %v, want daemon still running", err)
+		}
+		if calls := env.runner.snapshotCalls(); slices.Contains(calls, "start") {
+			t.Errorf("started a second daemon: %v", calls)
+		}
+		if cfg, _ := os.ReadFile(env.pluginCfgPath); string(cfg) != sampleDynamixApcupsdCfg {
+			t.Error("dynamix.apcupsd.cfg changed")
+		}
+	})
+}
+
+func TestHostProcessIDsSkipsContainers(t *testing.T) {
+	root := t.TempDir()
+	for dir, proc := range map[string][2]string{
+		"self": {"agent", "pid:[1]"},
+		"10":   {"apcupsd", "pid:[1]"},
+		"20":   {"apcupsd", "pid:[2]"},
+		"30":   {"sshd", "pid:[1]"},
+	} {
+		if err := os.MkdirAll(filepath.Join(root, dir, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, dir, "comm"), []byte(proc[0]+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(proc[1], filepath.Join(root, dir, "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := hostProcessIDs(root, "apcupsd"); !slices.Equal(got, []int{10}) {
+		t.Errorf("got %v, want [10]", got)
+	}
 }

@@ -22,12 +22,12 @@ const lsblkTimeout = 10 * time.Second
 // cached udev metadata (strictly paired with --properties-by udev) without
 // probing block devices via blkid or issuing ATA/SCSI commands that could wake
 // standby disks.
-const lsblkColumns = "NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,MODEL,SERIAL"
+const lsblkColumns = "NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,VENDOR,MODEL,SERIAL"
 
 // lsblkSysfsColumns selects strictly sysfs-backed columns (omitting FSTYPE,
 // PARTLABEL, and PARTTYPE) for older util-linux versions that do not support
 // --properties-by udev, ensuring block devices are never probed directly.
-const lsblkSysfsColumns = "NAME,TYPE,SIZE,TRAN,LOG-SEC,REV,MODEL,SERIAL"
+const lsblkSysfsColumns = "NAME,TYPE,SIZE,TRAN,LOG-SEC,REV,VENDOR,MODEL,SERIAL"
 
 // errLSBLKInFlight is returned when a previous lsblk subprocess has not yet
 // exited so callers skip spawning additional stacked probes.
@@ -76,6 +76,7 @@ type lsblkJSONDevice struct {
 	Tran      string            `json:"tran"`
 	LogSec    lsblkInt          `json:"log-sec"`
 	Rev       string            `json:"rev"`
+	Vendor    string            `json:"vendor"`
 	Model     string            `json:"model"`
 	Serial    string            `json:"serial"`
 	Children  []lsblkJSONDevice `json:"children"`
@@ -303,10 +304,16 @@ func parseLSBLKMetadata(raw string) (map[string]lsblkDiskMeta, error) {
 			})
 		}
 
+		transport := strings.TrimSpace(dev.Tran)
+		if strings.EqualFold(transport, "sas") && strings.TrimSpace(dev.Vendor) == "ATA" {
+			// The kernel reports the link to a SAS HBA; the disk itself is SATA.
+			transport = "sata"
+		}
+
 		result[name] = lsblkDiskMeta{
 			Name:             name,
 			Size:             uint64(dev.Size),
-			Transport:        strings.TrimSpace(dev.Tran),
+			Transport:        transport,
 			BytesPerSector:   int(dev.LogSec),
 			FirmwareRevision: strings.TrimSpace(dev.Rev),
 			Model:            strings.TrimSpace(dev.Model),

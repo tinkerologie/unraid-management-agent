@@ -408,7 +408,7 @@ func TestDockerCollectorProbesOnlyRunningTailscaleContainers(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			if !slices.Equal(req.Cmd, []string{"tailscale", "status", "--json"}) || !req.AttachStdout || !req.AttachStderr || req.Tty {
+			if !slices.Equal(req.Cmd, []string{"tailscale", "status", "--json", "--peers=false"}) || !req.AttachStdout || !req.AttachStderr || req.Tty {
 				http.Error(w, "unexpected exec request", http.StatusBadRequest)
 				return
 			}
@@ -1155,5 +1155,89 @@ func TestParseTailscaleStatusBoundsAndSanitizesUntrustedFields(t *testing.T) {
 	}
 	if got.ExitNodeStatus.TailscaleIPs[0] != "100.64.2.1/32" {
 		t.Errorf("first valid ExitNodeStatus.TailscaleIPs = %q, want 100.64.2.1/32", got.ExitNodeStatus.TailscaleIPs[0])
+	}
+}
+
+func TestTailscaleProberDoesNotStackAbandonedProbes(t *testing.T) {
+	var execs int
+	running := true
+	prober := newTailscaleProber()
+	prober.execFn = func(context.Context, *client.Client, string) ([]byte, error) {
+		execs++
+		if execs == 1 {
+			return nil, &abandonedExecError{execID: "hung", err: context.DeadlineExceeded}
+		}
+		return []byte(`{"BackendState":"Running","Self":{"Online":true}}`), nil
+	}
+	prober.execRunning = func(_ context.Context, _ *client.Client, execID string) bool {
+		return execID == "hung" && running
+	}
+	probe := func() *dto.ContainerTailscaleStatus {
+		c := &dto.ContainerInfo{FullID: "c1", ID: "c1", TailscaleEnabled: true}
+		if err := prober.probeAll(t.Context(), nil, []tailscaleProbeTarget{{cont: c}}); err != nil {
+			t.Fatal(err)
+		}
+		return c.Tailscale
+	}
+
+	for range 3 {
+		if status := probe(); status == nil || status.Online {
+			t.Fatalf("status = %+v, want offline", status)
+		}
+	}
+	if execs != 1 {
+		t.Fatalf("started %d probes while the first was still running, want 1", execs)
+	}
+	running = false
+	if status := probe(); execs != 2 || status == nil || !status.Online {
+		t.Fatalf("after exit: execs = %d, status = %+v", execs, status)
+	}
+	if len(prober.abandoned) != 0 {
+		t.Errorf("abandoned = %v, want empty", prober.abandoned)
+	}
+}
+
+func TestExecTailscaleStatusTimeoutReportsExecID(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/containers/c1/exec"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"Id":"hung"}`)
+		case strings.HasSuffix(r.URL.Path, "/exec/hung/start"):
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer func() { _ = conn.Close() }()
+			_, _ = fmt.Fprint(conn, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+			<-release
+		case strings.HasSuffix(r.URL.Path, "/exec/hung/json"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"ID":"hung","Running":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	cli, err := client.New(client.WithHost("tcp://"+srv.Listener.Addr().String()), client.WithAPIVersion("1.47"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	_, err = execTailscaleStatus(ctx, cli, "c1")
+	var abandonedErr *abandonedExecError
+	if !errors.As(err, &abandonedErr) || abandonedErr.execID != "hung" || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want a timeout for exec hung", err)
+	}
+	if !tailscaleExecRunning(t.Context(), cli, "hung") || tailscaleExecRunning(t.Context(), cli, "gone") {
+		t.Error("tailscaleExecRunning: want true for hung and false for an unknown exec")
+	}
+	cancelled, cancelNow := context.WithCancel(t.Context())
+	cancelNow()
+	if !tailscaleExecRunning(cancelled, cli, "hung") {
+		t.Error("tailscaleExecRunning: a failed inspect must count as running")
 	}
 }

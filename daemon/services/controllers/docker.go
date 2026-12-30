@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -269,7 +270,8 @@ func (dc *DockerController) ContainerLogs(containerRef string, tail int, since s
 
 	// Strip Docker multiplexed stream headers (8 bytes per frame).
 	// Each frame: [stream_type(1)][0][0][0][size(4)][payload(size)]
-	logContent := stripDockerStreamHeaders(rawBytes)
+	tty := containerInfo.Config != nil && containerInfo.Config.Tty
+	logContent := decodeDockerLogs(rawBytes, tty, timestamps)
 
 	lineCount := 0
 	for _, b := range logContent {
@@ -291,10 +293,57 @@ func (dc *DockerController) ContainerLogs(containerRef string, tail int, since s
 	return result, nil
 }
 
+// dockerPartialLineBytes is the length above which Docker splits a container line
+// into partial messages, each with its own timestamp.
+const dockerPartialLineBytes = 16 * 1024
+
+// decodeDockerLogs returns the text of a log response. With timestamps, those
+// that Docker repeats inside a long line are removed.
+func decodeDockerLogs(raw []byte, tty, timestamps bool) string {
+	if !tty {
+		return stripDockerStreamHeaders(raw, timestamps)
+	}
+	if !timestamps {
+		return string(raw)
+	}
+	var result strings.Builder
+	for line := range strings.Lines(string(raw)) {
+		if ts, _, ok := strings.Cut(line, " "); ok && isDockerTimestamp(ts) {
+			line = StripRepeatedTTYTimestamps(ts, line)
+		}
+		result.WriteString(line)
+	}
+	return result.String()
+}
+
+func isDockerTimestamp(s string) bool {
+	_, err := time.Parse(time.RFC3339Nano, s)
+	return err == nil
+}
+
+// StripRepeatedTTYTimestamps removes the timestamp Docker repeats before each
+// partial message of a long line. A TTY stream has no frames, so only an exact
+// copy of the line's own timestamp at least one full partial message after the
+// previous one is removed.
+func StripRepeatedTTYTimestamps(ts, line string) string {
+	prefix := ts + " "
+	for from := dockerPartialLineBytes; ts != "" && from < len(line); from += dockerPartialLineBytes {
+		i := strings.Index(line[from:], prefix)
+		if i < 0 {
+			break
+		}
+		from += i
+		line = line[:from] + line[from+len(prefix):]
+	}
+	return line
+}
+
 // stripDockerStreamHeaders removes Docker multiplexed stream headers from raw log output.
 // Docker stream format: [type(1)][0(3)][size(4 big-endian)][payload(size)]
-func stripDockerStreamHeaders(raw []byte) string {
+// With timestamps, a frame that continues an unfinished line loses its timestamp.
+func stripDockerStreamHeaders(raw []byte, timestamps bool) string {
 	var result strings.Builder
+	var unfinished [3]bool // by stream type
 	i := 0
 	for i < len(raw) {
 		// Need at least 8 bytes for header
@@ -317,8 +366,17 @@ func stripDockerStreamHeaders(raw []byte) string {
 
 		// Read payload
 		end := min(i+size, len(raw))
-		result.Write(raw[i:end])
+		payload := raw[i:end]
 		i = end
+		if timestamps && unfinished[streamType] {
+			if ts, rest, ok := bytes.Cut(payload, []byte(" ")); ok && isDockerTimestamp(string(ts)) {
+				payload = rest
+			}
+		}
+		if len(payload) > 0 {
+			unfinished[streamType] = payload[len(payload)-1] != '\n'
+		}
+		result.Write(payload)
 	}
 	return result.String()
 }

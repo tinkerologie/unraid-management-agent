@@ -239,7 +239,7 @@ func TestMQTTPublishRequest(t *testing.T) {
 	req := MQTTPublishRequest{
 		Topic:    "custom/topic",
 		Payload:  map[string]any{"key": "value", "num": 42},
-		Retained: true,
+		Retained: new(true),
 	}
 
 	data, err := json.Marshal(req)
@@ -255,8 +255,8 @@ func TestMQTTPublishRequest(t *testing.T) {
 	if decoded.Topic != req.Topic {
 		t.Errorf("Topic = %q, want %q", decoded.Topic, req.Topic)
 	}
-	if decoded.Retained != req.Retained {
-		t.Errorf("Retained = %v, want %v", decoded.Retained, req.Retained)
+	if decoded.Retained == nil || !*decoded.Retained || decoded.QoS != nil {
+		t.Errorf("Retained = %v, QoS = %v, want true and omitted", decoded.Retained, decoded.QoS)
 	}
 	// Payload is interface{}, check it was preserved
 	if decoded.Payload == nil {

@@ -147,7 +147,7 @@ This example uses the stateful route:
 
 When an HTTP MCP client authenticates with a managed scoped token (`/mcp` or `/mcp-stateless`), the MCP server enforces the token's role and optional domain allowlist per message alongside global MCP read-only mode, the dynamic network write lock, and per-tool policies (composed as the **most-restrictive intersection**):
 
-- **`read_only` tokens:** `tools/list` filters out all write and admin tools (retaining monitoring tools plus the dual-mode `system_health_report` and `run_runbook` tools for read/dry-run use). `tools/call` rejects write/admin tools and rejects `confirm=true` action execution in `system_health_report` and `run_runbook` with a permission error — even if a per-tool policy is set to `allow`.
+- **`read_only` tokens:** `tools/list` filters out all write and admin tools, and `get_user_script` (retaining monitoring tools plus the dual-mode `system_health_report` and `run_runbook` tools for read/dry-run use). `tools/call` rejects write/admin tools and rejects `confirm=true` action execution in `system_health_report` and `run_runbook` with a permission error — even if a per-tool policy is set to `allow`.
 - **`operator` tokens:** `tools/list` and `tools/call` enforce the token's optional `domains` allowlist (empty = all 15 canonical operator domains; non-empty = only matching domains; confirmed `system_health_report` and `run_runbook` execution requires the target action or runbook's canonical domain — e.g. `docker` or `vm` — or `system` when no specific domain applies). Delegated automation tools also enforce target domain scopes (failing closed to `admin` for unknown actions/tools): alert `action://` channels in `create_alert_rule`/`enable_alert_template` require `docker` or `vm`, watchdog `on_fail` actions (e.g. `restart_container:*`) in `create_health_check`/`run_health_check` require `docker`, and embedded agent tools (`agent_start_session`, `agent_send_message`, `agent_approve_action`, `agent_confirm_preference`) bind and enforce the caller's token scope for every mutating agent tool and `auto_approve_tool` preference. `operator` tokens are always blocked from `admin`-only MCP tools (`install_plugin`, `update_plugin`, `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`, and `backup_flash_drive`).
 - **`admin` tokens and legacy `API_TOKEN`:** Retain full access to all registered MCP tools, still subject to global `--read-only` mode and per-tool policies (`hidden`, `read_only`, `ask`, `allow`).
 - **`MCP_CONNECT_SECRET` (`/mcp/<secret>`):** Continues working per ADR 0005 on its MCP path only (never accepted on REST `/api/v1/*`) and respects global read-only mode and per-tool policies.
@@ -390,11 +390,11 @@ listed and report that no data is available.
 
 ### Parity & User Scripts Tools
 
-| Tool                 | Description                                                                                                               |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `get_parity_history` | Parity check history with dates, durations, errors                                                                        |
-| `list_user_scripts`  | List available user scripts from User Scripts plugin                                                                      |
-| `get_user_script`    | Inspect a user script's raw body (bounded), byte size, SHA-256 hash, executable flag, and last-modified/last-run metadata |
+| Tool                 | Description                                                                                                                                                                                |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `get_parity_history` | Parity check history with dates, durations, errors                                                                                                                                         |
+| `list_user_scripts`  | List available user scripts from User Scripts plugin                                                                                                                                       |
+| `get_user_script`    | Inspect a user script's raw body (bounded), byte size, SHA-256 hash, executable flag, and last-modified/last-run metadata. Needs an `operator` token with the `scripts` domain, or `admin` |
 
 ### OS & Mover Tools
 

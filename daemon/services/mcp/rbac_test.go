@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -241,6 +242,13 @@ func TestMCPToolRBACPolicyCoversAllTools(t *testing.T) {
 				}
 			}
 		}
+		if tool.Name == "get_user_script" {
+			// Reads only, but script bodies can contain credentials.
+			if policy.level != mcpRBACOperator || !slices.Equal(policy.domains, []string{"scripts"}) {
+				t.Errorf("get_user_script policy = %+v, want operator with the scripts domain", policy)
+			}
+			continue
+		}
 		// Read-only annotated tools must be mapped as read_only.
 		if tool.Annotations != nil && tool.Annotations.ReadOnlyHint && policy.level != mcpRBACReadOnly {
 			t.Errorf("read-only annotated tool %q has RBAC level %v, want read_only", tool.Name, policy.level)
@@ -346,6 +354,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 					"remove_plugin",
 					"cancel_plugin_operation",
 					"backup_flash_drive",
+					"get_user_script",
 				} {
 					if tools[disallowed] {
 						t.Errorf("disallowed tool %q should be filtered from tools/list for read_only token", disallowed)
@@ -359,7 +368,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 				}
 
 				// Write and admin tools rejected with permission error.
-				for _, tool := range []string{"container_action", "vm_action", "prepare_community_app_install", "install_plugin", "backup_flash_drive"} {
+				for _, tool := range []string{"container_action", "vm_action", "prepare_community_app_install", "install_plugin", "backup_flash_drive", "get_user_script"} {
 					isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, roTok.Token, tr.stateful, tool, map[string]any{"confirm": true})
 					if rpcErr != nil {
 						t.Errorf("%s unexpected RPC error: %+v", tool, rpcErr)
@@ -407,7 +416,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 						t.Errorf("expected %q to be visible to docker operator", wantVisible)
 					}
 				}
-				for _, wantHidden := range []string{"vm_action", "array_action", "update_ups_config", "install_plugin", "backup_flash_drive"} {
+				for _, wantHidden := range []string{"vm_action", "array_action", "update_ups_config", "install_plugin", "backup_flash_drive", "get_user_script"} {
 					if tools[wantHidden] {
 						t.Errorf("expected %q to be filtered from tools/list for docker operator", wantHidden)
 					}

@@ -49,10 +49,11 @@ type MQTTMessage struct {
 
 // MQTTPublishRequest represents a request to publish a message via MQTT.
 type MQTTPublishRequest struct {
-	Topic    string `json:"topic" example:"custom/topic"`
-	Payload  any    `json:"payload"`
-	QoS      int    `json:"qos" example:"1"`
-	Retained bool   `json:"retained" example:"false"`
+	Topic   string `json:"topic" example:"custom/topic"`
+	Payload any    `json:"payload"`
+	// QoS (0-2) and Retained use the configured MQTT defaults when omitted.
+	QoS      *int  `json:"qos,omitempty" example:"1"`
+	Retained *bool `json:"retained,omitempty" example:"false"`
 }
 
 // MQTTPublishResponse represents the response after publishing a message.

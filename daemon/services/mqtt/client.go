@@ -844,13 +844,24 @@ func (c *Client) PublishFanControlStatus(status *dto.FanControlStatus) error {
 	return err
 }
 
-// PublishCustom publishes a custom message to the specified topic.
-func (c *Client) PublishCustom(topic string, payload any, retained bool) error {
+// PublishCustom publishes a custom message to the specified topic. A nil qos or
+// retained uses the configured default.
+func (c *Client) PublishCustom(topic string, payload any, qos *int, retained *bool) error {
 	if !c.shouldPublish() {
 		return fmt.Errorf("MQTT client not connected")
 	}
-	fullTopic := c.buildTopic(topic)
-	return c.publishJSON(fullTopic, payload)
+	data, err := json.Marshal(payload)
+	if err != nil {
+		c.msgErrors.Add(1)
+		return fmt.Errorf("failed to marshal JSON: %w", err)
+	}
+	if qos == nil {
+		qos = &c.config.QoS
+	}
+	if retained == nil {
+		retained = &c.config.RetainMessages
+	}
+	return c.publishWithQoS(c.buildTopic(topic), string(data), normalizeQoS(*qos), *retained)
 }
 
 // shouldPublish checks if the client is ready to publish.
@@ -860,6 +871,10 @@ func (c *Client) shouldPublish() bool {
 
 // publish publishes a string payload to the specified topic.
 func (c *Client) publish(topic, payload string, retained bool) error {
+	return c.publishWithQoS(topic, payload, normalizeQoS(c.config.QoS), retained)
+}
+
+func (c *Client) publishWithQoS(topic, payload string, qos byte, retained bool) error {
 	c.clientMu.RLock()
 	pahoClient := c.client
 	c.clientMu.RUnlock()
@@ -874,7 +889,7 @@ func (c *Client) publish(topic, payload string, retained bool) error {
 		defer c.zfsPublishMu.Unlock()
 	}
 
-	token := pahoClient.Publish(topic, normalizeQoS(c.config.QoS), retained, payload)
+	token := pahoClient.Publish(topic, qos, retained, payload)
 	completed := token.WaitTimeout(5 * time.Second)
 	if trackAggregate && (!completed || token.Error() == nil) {
 		// A timed-out write may still reach the broker. Protect the aggregate

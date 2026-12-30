@@ -14,10 +14,13 @@ import (
 
 type recordingMQTTClient struct {
 	mockMQTTClient
-	topics []string
+	topics   []string
+	qos      *int
+	retained *bool
 }
 
-func (m *recordingMQTTClient) PublishCustom(topic string, _ any, _ bool) error {
+func (m *recordingMQTTClient) PublishCustom(topic string, _ any, qos *int, retained *bool) error {
+	m.qos, m.retained = qos, retained
 	m.topics = append(m.topics, topic)
 	return nil
 }
@@ -150,5 +153,27 @@ func waitWSClients(t *testing.T, hub *WSHub, want int) {
 			t.Fatalf("WebSocket clients = %d, want %d", hub.ClientCount(), want)
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestMQTTPublishOptions(t *testing.T) {
+	const token = "legacy-admin-secret-token-123456"
+	server, _, _ := newAuthTestServer(t, domain.Config{APIToken: token}, true)
+	client := &recordingMQTTClient{mockMQTTClient: mockMQTTClient{connected: true}}
+	server.SetMQTTClient(client)
+
+	publish := func(options string) int {
+		return doAuthRequest(server, http.MethodPost, "/api/v1/mqtt/publish", token, `{"topic":"custom","payload":"x"`+options+`}`).Code
+	}
+	if code := publish(""); code != http.StatusOK || client.qos != nil || client.retained != nil {
+		t.Errorf("omitted: status=%d qos=%v retained=%v", code, client.qos, client.retained)
+	}
+	if code := publish(`,"qos":0,"retained":false`); code != http.StatusOK || client.qos == nil || *client.qos != 0 || client.retained == nil || *client.retained {
+		t.Errorf("explicit: status=%d qos=%v retained=%v", code, client.qos, client.retained)
+	}
+	for _, qos := range []string{"-1", "3"} {
+		if code := publish(`,"qos":` + qos); code != http.StatusBadRequest {
+			t.Errorf("qos %s: status = %d, want 400", qos, code)
+		}
 	}
 }

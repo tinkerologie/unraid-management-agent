@@ -1,5 +1,5 @@
 {
-  "message": "All notifications unarchived successfully",
+  "message": "Processed 1 notification(s), skipped 1",
   "affected_count": 1,
   "skipped_count": 1,
   "overview": {

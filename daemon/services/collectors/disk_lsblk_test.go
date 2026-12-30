@@ -263,7 +263,7 @@ func TestDefaultRunLSBLK_ExactKernelOnlyFlagsAndStderrIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read recorded args: %v", err)
 	}
-	wantArgs := "--properties-by udev -J -b -o NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,MODEL,SERIAL\n"
+	wantArgs := "--properties-by udev -J -b -o NAME,TYPE,SIZE,FSTYPE,PARTLABEL,PARTTYPE,TRAN,LOG-SEC,REV,VENDOR,MODEL,SERIAL\n"
 	if string(rawArgs) != wantArgs {
 		t.Errorf("lsblk args = %q, want %q", string(rawArgs), wantArgs)
 	}
@@ -1391,5 +1391,17 @@ func TestDiskCollector_SMARTCancellation(t *testing.T) {
 	}
 	if c.isUSBDevice(nilCtx, "does-not-exist-uma-test") {
 		t.Error("nil-ctx isUSBDevice for nonexistent device should return false")
+	}
+}
+
+func TestLSBLKSATADiskBehindSASHBA(t *testing.T) {
+	out := `{"blockdevices":[
+		{"name":"sdb","type":"disk","tran":"sas","vendor":"ATA     "},
+		{"name":"sdc","type":"disk","tran":"sas","vendor":"SEAGATE "}]}`
+	meta := loadLSBLKMetadata(context.Background(), func(context.Context) (string, error) { return out, nil })
+	for name, want := range map[string]string{"sdb": "sata", "sdc": "sas"} {
+		if got := resolveInterfaceType(meta[name].Transport, ""); got != want {
+			t.Errorf("%s interface = %q, want %q", name, got, want)
+		}
 	}
 }

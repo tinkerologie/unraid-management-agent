@@ -456,6 +456,14 @@ func deleteNotification(id string, isArchived, includeSnapshot bool) (*dto.Notif
 	return collectNotificationListLocked(), nil
 }
 
+// bulkNotificationMessage returns success unless notifications were skipped.
+func bulkNotificationMessage(success string, affected, skipped int) string {
+	if skipped == 0 {
+		return success
+	}
+	return fmt.Sprintf("Processed %d notification(s), skipped %d", affected, skipped)
+}
+
 // ArchiveAllNotifications archives all unread notifications
 func ArchiveAllNotifications() error {
 	_, err := archiveAllNotificationsFiltered("", false)
@@ -539,7 +547,7 @@ func archiveAllNotificationsFiltered(importance string, includeSnapshot bool) (*
 	}
 	snapshot := collectNotificationListLocked()
 	return &dto.NotificationBulkResponse{
-		Message:       "All notifications archived successfully",
+		Message:       bulkNotificationMessage("All notifications archived successfully", affected, skipped),
 		AffectedCount: affected,
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,
@@ -627,7 +635,7 @@ func UnarchiveAllNotificationsFiltered(importance string) (*dto.NotificationBulk
 	logger.Info("Unarchived %d notifications (skipped %d)", affected, skipped)
 	snapshot := collectNotificationListLocked()
 	return &dto.NotificationBulkResponse{
-		Message:       "All notifications unarchived successfully",
+		Message:       bulkNotificationMessage("All notifications unarchived successfully", affected, skipped),
 		AffectedCount: affected,
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,
@@ -681,7 +689,7 @@ func PurgeArchivedNotifications() (*dto.NotificationBulkResponse, error) {
 	logger.Info("Purged %d archived notifications (skipped %d)", affected, skipped)
 	snapshot := collectNotificationListLocked()
 	return &dto.NotificationBulkResponse{
-		Message:       "Archived notifications purged successfully",
+		Message:       bulkNotificationMessage("Archived notifications purged successfully", affected, skipped),
 		AffectedCount: affected,
 		SkippedCount:  skipped,
 		Overview:      snapshot.Overview,

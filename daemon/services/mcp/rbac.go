@@ -116,7 +116,7 @@ var mcpToolRBACPolicies = map[string]mcpToolRBACPolicy{
 	"get_ups_config":                    mcpReadOnlyPolicy(),
 	"get_ups_status":                    mcpReadOnlyPolicy(),
 	"get_usb_devices":                   mcpReadOnlyPolicy(),
-	"get_user_script":                   mcpReadOnlyPolicy(),
+	"get_user_script":                   mcpOperatorPolicy("scripts"), // bodies often hold credentials
 	"get_vm_info":                       mcpReadOnlyPolicy(),
 	"get_vm_settings":                   mcpReadOnlyPolicy(),
 	"get_warnings_and_alerts":           mcpReadOnlyPolicy(),

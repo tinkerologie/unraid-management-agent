@@ -211,12 +211,8 @@ func (dc *DockerController) ContainerLogsWindow(ctx context.Context, containerRe
 		rawBytes = rawBytes[:int(readCap)]
 	}
 
-	var decoded string
-	if containerInfo.Config != nil && containerInfo.Config.Tty {
-		decoded = string(rawBytes)
-	} else {
-		decoded = stripDockerStreamHeaders(rawBytes)
-	}
+	tty := containerInfo.Config != nil && containerInfo.Config.Tty
+	decoded := decodeDockerLogs(rawBytes, tty, logOptions.Timestamps)
 
 	// Exclude a partial trailing line when truncated at readCap so callers never
 	// receive a clipped record or advance the cursor past a half-read line.

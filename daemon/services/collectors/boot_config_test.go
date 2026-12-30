@@ -892,3 +892,17 @@ func TestUpdateSystemSettingsConcurrentWrites(t *testing.T) {
 		}
 	}
 }
+
+func TestPatchBootConfigKeepsInlineComments(t *testing.T) {
+	orig := "NAME=\"old\" # my server\r\nCOMMENT=\"a # b\"\nMODEL=plain # text\n"
+	got := string(patchBootConfigContent([]byte(orig), []bootConfigUpdate{
+		{key: "NAME", value: "new"}, {key: "COMMENT", value: "c"}, {key: "MODEL", value: "m"},
+	}))
+	if want := "NAME=\"new\" # my server\r\nCOMMENT=\"c\"\nMODEL=\"m\"\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	settings, err := parseSystemSettings(strings.NewReader(got))
+	if err != nil || settings.ServerName != "new" || settings.Description != "c" {
+		t.Errorf("settings = %+v, err = %v", settings, err)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -251,5 +252,42 @@ func TestContainerLogsWindowTTYAndEdgeValidation(t *testing.T) {
 		if _, _, err := decodeLogCursor(c); err == nil {
 			t.Errorf("decodeLogCursor(%q) expected error", c)
 		}
+	}
+}
+
+func TestDecodeDockerLogsRemovesRepeatedTimestamps(t *testing.T) {
+	const ts1, ts2 = "2026-07-04T10:00:00.000000001Z ", "2026-07-04T10:00:00.000000002Z "
+	part := strings.Repeat("x", dockerPartialLineBytes)
+	frames := func(payloads ...string) []byte {
+		var raw []byte
+		for _, p := range payloads {
+			raw = append(raw, encodeDockerLogFrame(1, p)...)
+		}
+		return raw
+	}
+	split := frames(ts1+part, ts2+part, ts2+"tail\n", ts2+"next\n")
+
+	tests := []struct {
+		name            string
+		raw             []byte
+		tty, timestamps bool
+		want            string
+	}{
+		{"split line keeps its first timestamp", split, false, true, ts1 + part + part + "tail\n" + ts2 + "next\n"},
+		{"without timestamps the text is untouched", frames(part, ts2+"tail\n"), false, false, part + ts2 + "tail\n"},
+		{
+			"another stream does not end the line",
+			slices.Concat(encodeDockerLogFrame(1, ts1+part), encodeDockerLogFrame(2, ts2+"err\n"), encodeDockerLogFrame(1, ts2+"tail\n")),
+			false, true, ts1 + part + ts2 + "err\n" + "tail\n",
+		},
+		{"tty", []byte(ts1 + part + ts1 + "tail\n" + ts2 + "next\n"), true, true, ts1 + part + "tail\n" + ts2 + "next\n"},
+		{"tty without timestamps", []byte(ts1 + part + ts1), true, false, ts1 + part + ts1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := decodeDockerLogs(tt.raw, tt.tty, tt.timestamps); got != tt.want {
+				t.Errorf("got %d bytes, want %d", len(got), len(tt.want))
+			}
+		})
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	cerrdefs "github.com/containerd/errdefs"
+
 	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/client"
 
@@ -35,6 +37,16 @@ const (
 	maxTailscaleSliceLen    = 64
 	maxTailscaleDNSLen      = 253
 )
+
+// abandonedExecError reports a failed probe whose process may still be running in
+// the container: Docker cannot kill an exec.
+type abandonedExecError struct {
+	execID string
+	err    error
+}
+
+func (e *abandonedExecError) Error() string { return e.err.Error() }
+func (e *abandonedExecError) Unwrap() error { return e.err }
 
 var errTailscaleOutputTooLarge = errors.New("tailscale status output exceeds size limit")
 
@@ -72,21 +84,25 @@ type tailscaleExecFunc func(ctx context.Context, cli *client.Client, containerID
 type tailscaleProber struct {
 	mu             sync.Mutex
 	cache          map[string]tailscaleCacheEntry
+	abandoned      map[string]string // container ID -> exec ID of a timed-out probe
 	ttl            time.Duration
 	execTimeout    time.Duration
 	maxConcurrency int
 	now            func() time.Time
 	execFn         tailscaleExecFunc
+	execRunning    func(ctx context.Context, cli *client.Client, execID string) bool
 }
 
 func newTailscaleProber() *tailscaleProber {
 	return &tailscaleProber{
 		cache:          make(map[string]tailscaleCacheEntry),
+		abandoned:      make(map[string]string),
 		ttl:            tailscaleCacheTTL,
 		execTimeout:    tailscaleExecTimeout,
 		maxConcurrency: tailscaleMaxConcurrency,
 		now:            time.Now,
 		execFn:         execTailscaleStatus,
+		execRunning:    tailscaleExecRunning,
 	}
 }
 
@@ -107,6 +123,11 @@ func (p *tailscaleProber) probeAll(ctx context.Context, cli *client.Client, targ
 	for id := range p.cache {
 		if _, ok := activeIDs[id]; !ok {
 			delete(p.cache, id)
+		}
+	}
+	for id := range p.abandoned {
+		if _, ok := activeIDs[id]; !ok {
+			delete(p.abandoned, id)
 		}
 	}
 	for _, t := range targets {
@@ -184,7 +205,24 @@ func (p *tailscaleProber) probeOne(ctx context.Context, cli *client.Client, targ
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	out, err := p.execFn(execCtx, cli, target.cont.FullID)
+	id := target.cont.FullID
+	p.mu.Lock()
+	execID := p.abandoned[id]
+	p.mu.Unlock()
+	if execID != "" && p.execRunning(execCtx, cli, execID) {
+		logger.Debug("Docker Tailscale probe skipped for container %s: the previous one is still running", target.cont.ID)
+		return &dto.ContainerTailscaleStatus{Online: false}, false
+	}
+
+	out, err := p.execFn(execCtx, cli, id)
+	var abandonedErr *abandonedExecError
+	p.mu.Lock()
+	if errors.As(err, &abandonedErr) {
+		p.abandoned[id] = abandonedErr.execID
+	} else {
+		delete(p.abandoned, id)
+	}
+	p.mu.Unlock()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, false
@@ -213,13 +251,24 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func execTailscaleStatus(ctx context.Context, cli *client.Client, containerID string) ([]byte, error) {
+// tailscaleExecRunning reports whether an exec's process may still run. Docker
+// forgets an exec when its container restarts; any other inspect error leaves the
+// state unknown, so the process counts as running.
+func tailscaleExecRunning(ctx context.Context, cli *client.Client, execID string) bool {
+	res, err := cli.ExecInspect(ctx, execID, client.ExecInspectOptions{})
+	if err != nil {
+		return !cerrdefs.IsNotFound(err)
+	}
+	return res.Running
+}
+
+func execTailscaleStatus(ctx context.Context, cli *client.Client, containerID string) (out []byte, err error) {
 	if cli == nil {
 		return nil, errors.New("docker client is nil")
 	}
 
 	execResp, err := cli.ExecCreate(ctx, containerID, client.ExecCreateOptions{
-		Cmd:          []string{"tailscale", "status", "--json"},
+		Cmd:          []string{"tailscale", "status", "--json", "--peers=false"},
 		AttachStdout: true,
 		AttachStderr: true,
 		TTY:          false,
@@ -230,6 +279,12 @@ func execTailscaleStatus(ctx context.Context, cli *client.Client, containerID st
 	if execResp.ID == "" {
 		return nil, errors.New("empty exec ID from docker")
 	}
+	// From here on the process may outlive a failed probe.
+	defer func() {
+		if err != nil {
+			err = &abandonedExecError{execID: execResp.ID, err: err}
+		}
+	}()
 
 	attachResp, err := cli.ExecAttach(ctx, execResp.ID, client.ExecAttachOptions{
 		TTY: false,
@@ -239,9 +294,6 @@ func execTailscaleStatus(ctx context.Context, cli *client.Client, containerID st
 	}
 	defer attachResp.Close()
 
-	if deadline, ok := ctx.Deadline(); ok && attachResp.Conn != nil {
-		_ = attachResp.Conn.SetReadDeadline(deadline)
-	}
 	stopCancel := context.AfterFunc(ctx, func() {
 		attachResp.Close()
 	})

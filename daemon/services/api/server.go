@@ -52,7 +52,7 @@ type MQTTClientInterface interface {
 	IsConnected() bool
 	GetStatus() *dto.MQTTStatus
 	TestConnection() error
-	PublishCustom(topic string, payload any, retain bool) error
+	PublishCustom(topic string, payload any, qos *int, retained *bool) error
 }
 
 // SystemControllerInterface defines the methods required for system power operations.

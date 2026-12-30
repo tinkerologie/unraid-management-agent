@@ -26,8 +26,6 @@ const (
 	dockerStreamChunkSize   = 32 * 1024
 	dockerSystemErrMaxBytes = 4096
 
-	// Docker splits container lines longer than this into partial messages.
-	dockerPartialLineBytes = 16 * 1024
 	// Longest RFC3339Nano timestamp with a numeric zone, plus its separator.
 	dockerTimestampPrefixMaxBytes = len(time.RFC3339Nano) + 1
 
@@ -219,23 +217,6 @@ func splitDockerLogTimestamp(line string) (string, string) {
 	return "", line
 }
 
-// stripRepeatedTTYTimestamps removes the timestamp Docker repeats before each
-// partial message of a long line. A TTY stream has no frames, so only an exact
-// copy of the line's own timestamp at least one full partial message after the
-// previous one is removed.
-func stripRepeatedTTYTimestamps(ts, line string) string {
-	prefix := ts + " "
-	for from := dockerPartialLineBytes; ts != "" && from < len(line); from += dockerPartialLineBytes {
-		i := strings.Index(line[from:], prefix)
-		if i < 0 {
-			break
-		}
-		from += i
-		line = line[:from] + line[from+len(prefix):]
-	}
-	return line
-}
-
 func (s *Server) streamDockerLogs(
 	ctx context.Context,
 	cancelStream context.CancelFunc,
@@ -338,7 +319,7 @@ func readDockerTTYStream(
 
 	emit := func(line string, truncated bool) error {
 		ev := makeDockerLogEvent("tty", line, timestamps, truncated)
-		ev.Line = stripRepeatedTTYTimestamps(ev.Timestamp, ev.Line)
+		ev.Line = controllers.StripRepeatedTTYTimestamps(ev.Timestamp, ev.Line)
 		if !sendDockerStreamItem(ctx, out, dockerStreamItem{logEvent: &ev}) {
 			return ctx.Err()
 		}

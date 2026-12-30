@@ -143,6 +143,8 @@ func newMCPUPSConfigFixture(t *testing.T, writeFiles bool) (*mcpUPSConfigFixture
 		PluginCfgPath: f.cfgPath,
 		RcScriptPath:  f.rcScriptPath,
 		Rc6Path:       f.rc6Path,
+		DaemonAlive:   func() bool { return false },
+		KillDaemon:    func() {},
 		ExecOutput:    f.runner.exec,
 		Now:           func() time.Time { return fixedNow },
 		OnUpdated: func() {
