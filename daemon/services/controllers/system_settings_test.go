@@ -1075,6 +1075,7 @@ func TestSystemSettingsController_IdentCfgSharedLockWithConfigCollector(t *testi
 		})
 
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        varIniPath,
 			IdentCfgPath:      identCfgPath,
 			EmhttpdSocketPath: sockPath,

@@ -220,6 +220,7 @@ func TestSystemSettingsController_GetSSHSettings(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, varIni, identCfg)
 
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:     func(int) bool { return false },
 			VarIniPath:       h.varIniPath,
 			IdentCfgPath:     h.identCfgPath,
 			Now:              func() time.Time { return fixedNow },
@@ -243,6 +244,7 @@ func TestSystemSettingsController_GetSSHSettings(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, "", identCfg)
 
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:     func(int) bool { return false },
 			VarIniPath:       filepath.Join(t.TempDir(), "missing-var.ini"),
 			IdentCfgPath:     h.identCfgPath,
 			Now:              func() time.Time { return fixedNow },
@@ -261,6 +263,7 @@ func TestSystemSettingsController_GetSSHSettings(t *testing.T) {
 	t.Run("returns ErrUnavailable when both var.ini and ident.cfg are unreadable", func(t *testing.T) {
 		dir := t.TempDir()
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken: func(int) bool { return false },
 			VarIniPath:   filepath.Join(dir, "missing-var.ini"),
 			IdentCfgPath: filepath.Join(dir, "missing-ident.cfg"),
 		})
@@ -275,6 +278,7 @@ func TestSystemSettingsController_GetSSHSettings(t *testing.T) {
 func TestSystemSettingsController_UpdateSSHSettings_Validation(t *testing.T) {
 	h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 	ctrl := NewSystemSettingsController(SystemSettingsOptions{
+		SSHPortTaken:      func(int) bool { return false },
 		VarIniPath:        h.varIniPath,
 		EmhttpdSocketPath: h.sockPath,
 		AgentPort:         8043,
@@ -310,6 +314,7 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 	t.Run("unreadable var.ini fails closed with ErrUnavailable", func(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        filepath.Join(t.TempDir(), "missing-var.ini"),
 			EmhttpdSocketPath: h.sockPath,
 		})
@@ -347,6 +352,7 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 			}
 			h := newSSHFakeEmhttpdHarness(t, filtered.String(), "")
 			ctrl := NewSystemSettingsController(SystemSettingsOptions{
+				SSHPortTaken:      func(int) bool { return false },
 				VarIniPath:        h.varIniPath,
 				EmhttpdSocketPath: h.sockPath,
 			})
@@ -382,6 +388,7 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 				mutated := strings.Replace(fullManagementAccessVarIni, bm.old, bm.new, 1)
 				h := newSSHFakeEmhttpdHarness(t, mutated, "")
 				ctrl := NewSystemSettingsController(SystemSettingsOptions{
+					SSHPortTaken:      func(int) bool { return false },
 					VarIniPath:        h.varIniPath,
 					EmhttpdSocketPath: h.sockPath,
 				})
@@ -400,6 +407,7 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 		varIni := strings.Replace(fullManagementAccessVarIni, `LOCAL_TLD="lan"`, `LOCAL_TLD=""`, 1)
 		h := newSSHFakeEmhttpdHarness(t, varIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -426,6 +434,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 	t.Run("USE_SSL=no collides with HTTP PORT, HTTPS PORTSSL, and agentPort, ignores inactive Telnet", func(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -463,6 +472,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 
 		h := newSSHFakeEmhttpdHarness(t, varIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -489,6 +499,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 
 		h := newSSHFakeEmhttpdHarness(t, varIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -505,6 +516,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 
 		h := newSSHFakeEmhttpdHarness(t, varIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -581,6 +593,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 
 		var refreshCalls atomic.Int32
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -646,6 +659,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 
 		var refreshCalls atomic.Int32
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -677,6 +691,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 
 		var refreshCalls atomic.Int32
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -700,6 +715,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 		h.responseBody = "port change rejected by emhttpd"
 
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -720,6 +736,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 
 		var refreshCalls atomic.Int32
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -740,6 +757,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 	t.Run("missing socket or CSRF token returns ErrUnavailable", func(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: filepath.Join(t.TempDir(), "missing.socket"),
 			AgentPort:         8043,
@@ -753,6 +771,7 @@ func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t
 		noCSRF := strings.Replace(fullManagementAccessVarIni, `csrf_token="SSH_CSRF_TOKEN_123"`+"\n", "", 1)
 		hNoCSRF := newSSHFakeEmhttpdHarness(t, noCSRF, "")
 		ctrlNoCSRF := NewSystemSettingsController(SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        hNoCSRF.varIniPath,
 			EmhttpdSocketPath: hNoCSRF.sockPath,
 			AgentPort:         8043,
@@ -782,6 +801,7 @@ func TestSystemSettingsController_ConcurrentTimeAndSSHUpdatesSerialized(t *testi
 	}
 
 	ctrl := NewSystemSettingsController(SystemSettingsOptions{
+		SSHPortTaken:      func(int) bool { return false },
 		VarIniPath:        h.varIniPath,
 		TimezonesKeyPath:  h.timezonesKeyPath,
 		EmhttpdSocketPath: h.sockPath,
@@ -822,6 +842,7 @@ func TestSystemSettingsController_UpdateSSHSettings_AvoidsRedundantProcessScan(t
 
 	var scanCalls atomic.Int32
 	ctrl := NewSystemSettingsController(SystemSettingsOptions{
+		SSHPortTaken:      func(int) bool { return false },
 		VarIniPath:        h.varIniPath,
 		EmhttpdSocketPath: h.sockPath,
 		AgentPort:         8043,
