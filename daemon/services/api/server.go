@@ -791,13 +791,20 @@ func (s *Server) TriggerDockerUpdatesRefresh() {
 }
 
 // TriggerDockerRefresh requests an immediate refresh of the Docker container and
-// network collectors when dynamic collection orchestration is active.
+// network collectors. In Manual mode it uses the collector manager's runners.
 func (s *Server) TriggerDockerRefresh() {
-	if s == nil || s.dynamic == nil {
+	if s == nil {
 		return
 	}
-	s.dynamic.RequestRefresh("docker")
-	s.dynamic.RequestRefresh("docker_networks")
+	if s.dynamic != nil {
+		s.dynamic.RequestRefresh("docker")
+		s.dynamic.RequestRefresh("docker_networks")
+		return
+	}
+	if tr, ok := s.collectorManager.(collectorTriggerer); ok {
+		tr.TriggerCollector("docker")
+		tr.TriggerCollector("docker_networks")
+	}
 }
 
 // TriggerUPSRefresh requests a best-effort asynchronous refresh of the UPS

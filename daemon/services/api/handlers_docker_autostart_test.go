@@ -409,3 +409,20 @@ func TestDockerAutostartWebSocketBroadcast(t *testing.T) {
 		t.Fatalf("missing autostart fields in ws broadcast: %v", ev.Data[0])
 	}
 }
+
+func TestTriggerDockerRefresh_ManualModeUsesCollectorManager(t *testing.T) {
+	cm := &fakeManualTriggerManager{mockCollectorManager: newMockCollectorManager()}
+	srv := NewServerWithCollectorManager(&domain.Context{
+		Config: domain.Config{WebSocketDisabled: true},
+		Hub:    domain.NewEventBus(10),
+	}, cm)
+	t.Cleanup(srv.Stop)
+
+	srv.TriggerDockerRefresh()
+
+	cm.mu.Lock()
+	defer cm.mu.Unlock()
+	if !slices.Equal(cm.triggered, []string{"docker", "docker_networks"}) {
+		t.Fatalf("triggered = %v, want [docker docker_networks]", cm.triggered)
+	}
+}

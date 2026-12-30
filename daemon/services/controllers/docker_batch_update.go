@@ -194,9 +194,6 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 			Recreate: force,
 		})
 		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return partialResultOrNil(), ctxErr
-			}
 			msg := PublicUpdateErrorMessage(err, "Failed to update container")
 			logger.Error("Docker: Failed to update container %s: %v", ref, err)
 			failure := dto.ContainerUpdateResult{
@@ -220,6 +217,10 @@ func (dc *DockerController) UpdateContainers(ctx context.Context, refs []string,
 			}
 			result.Results = append(result.Results, failure)
 			result.Failed++
+			// The interrupted update may have touched the container, so report it.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return result, ctxErr
+			}
 			continue
 		}
 

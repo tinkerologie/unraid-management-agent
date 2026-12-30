@@ -311,6 +311,11 @@ func (a *boundedLineAccumulator) Reset() {
 	a.truncated = false
 }
 
+// Pending reports whether an unfinished line is buffered.
+func (a *boundedLineAccumulator) Pending() bool {
+	return len(a.buf) > 0 || a.pendingCR || a.truncated
+}
+
 func (a *boundedLineAccumulator) appendContent(p []byte) {
 	if a.discarding || len(p) == 0 {
 		return
@@ -398,7 +403,7 @@ func (a *boundedLineAccumulator) Feed(chunk []byte, emit func(line string, trunc
 
 // Flush emits any remaining non-empty buffered partial line and resets state.
 func (a *boundedLineAccumulator) Flush(emit func(line string, truncated bool) error) error {
-	if len(a.buf) == 0 && !a.pendingCR && !a.truncated {
+	if !a.Pending() {
 		return nil
 	}
 	if a.pendingCR {

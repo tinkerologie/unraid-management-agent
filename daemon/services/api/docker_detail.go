@@ -47,10 +47,11 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 		tplEntry    usertemplate.Entry
 		hasTemplate bool
 		tplLookedUp bool
+		tplErr      error
 	)
 	if live.local && needTemplateEnrich && info.ComposeProject == "" && info.Name != "" {
 		if templatesDir := s.dockerUserTemplatesDir(); templatesDir != "" {
-			tplEntry, hasTemplate = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
+			tplEntry, hasTemplate, tplErr = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -62,6 +63,9 @@ func (s *Server) GetDockerContainer(ctx context.Context, ref string) (*dto.Conta
 	}
 	if needTemplateEnrich {
 		collectors.EnrichContainerFromTemplateEntryWithNetworks(&info, inspected.Config.Labels, tplEntry, hasTemplate, dockerDetailLANIPFn, live.networkDrivers, live.local)
+		if tplErr != nil {
+			info.IsOrphaned = false
+		}
 	}
 
 	health := controllers.ExtractContainerHealth(inspected.State)

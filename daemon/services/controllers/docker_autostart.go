@@ -108,6 +108,8 @@ func (dc *DockerController) SetAutostartWithWait(ctx context.Context, containerI
 // SetAutostartOrder atomically validates all entries, resolves every container
 // reference via Docker Engine, and rewrites Unraid's autostart file in the exact
 // requested order (removing the file cleanly if zero entries have auto_start=true).
+// An omitted wait_seconds preserves the container's existing wait delay. Entries
+// for containers the request does not list are dropped and reported in Removed.
 func (dc *DockerController) SetAutostartOrder(ctx context.Context, entries []dto.DockerAutostartEntry) (*dto.DockerAutostartOrderResult, error) {
 	if entries == nil {
 		return nil, &DockerUpdateError{
@@ -166,7 +168,7 @@ func (dc *DockerController) SetAutostartOrder(ctx context.Context, entries []dto
 		fullID      string
 		name        string
 		autoStart   bool
-		waitSeconds int
+		waitSeconds *int
 	}
 	resolved := make([]resolvedAutostart, 0, len(entries))
 	if len(entries) > 0 {
@@ -202,36 +204,54 @@ func (dc *DockerController) SetAutostartOrder(ctx context.Context, entries []dto
 			}
 			seenNames[name] = struct{}{}
 
-			wait := 0
-			if entry.AutoStart && entry.WaitSeconds != nil {
-				wait = *entry.WaitSeconds
-			}
 			resolved = append(resolved, resolvedAutostart{
 				fullID:      fullID,
 				name:        name,
 				autoStart:   entry.AutoStart,
-				waitSeconds: wait,
+				waitSeconds: entry.WaitSeconds,
 			})
 		}
 	}
 
 	// Phase 3: Build final ordered lines and write atomically under exclusive lock.
+	unlock := collectors.LockAutostartFile()
+	defer unlock()
+	path := getControllersAutostartFileLocked()
+	existing, err := collectors.ReadAutostartEntriesLocked(path)
+	if err != nil {
+		return nil, &DockerUpdateError{
+			Stage:         "read",
+			StatusCode:    http.StatusInternalServerError,
+			PublicMessage: "Failed to read Docker autostart file",
+			Err:           err,
+		}
+	}
+	existingWaits := make(map[string]int, len(existing))
+	for _, entry := range existing {
+		existingWaits[entry.Name] = entry.WaitSeconds
+	}
+
 	lines := make([]autostartLine, 0, len(resolved))
 	applied := make([]dto.DockerAutostartAppliedEntry, 0, len(resolved))
 	order := 0
 	for _, r := range resolved {
+		wait := existingWaits[r.name]
+		delete(existingWaits, r.name)
 		if r.autoStart {
+			if r.waitSeconds != nil {
+				wait = *r.waitSeconds
+			}
 			order++
 			lines = append(lines, autostartLine{
 				name:        r.name,
-				waitSeconds: r.waitSeconds,
+				waitSeconds: wait,
 			})
 			applied = append(applied, dto.DockerAutostartAppliedEntry{
 				ContainerID:    shortID(r.fullID),
 				ContainerName:  r.name,
 				AutoStart:      true,
 				AutoStartOrder: order,
-				AutoStartWait:  r.waitSeconds,
+				AutoStartWait:  wait,
 			})
 		} else {
 			applied = append(applied, dto.DockerAutostartAppliedEntry{
@@ -242,10 +262,15 @@ func (dc *DockerController) SetAutostartOrder(ctx context.Context, entries []dto
 		}
 	}
 
-	unlock := collectors.LockAutostartFile()
-	path := getControllersAutostartFileLocked()
+	// Only entries the request did not list remain in existingWaits.
+	var removed []string
+	for _, entry := range existing {
+		if _, unlisted := existingWaits[entry.Name]; unlisted {
+			removed = append(removed, entry.Name)
+		}
+	}
+
 	fileRemoved, err := writeAutostartFileLocked(path, lines)
-	unlock()
 	if err != nil {
 		return nil, &DockerUpdateError{
 			Stage:         "write",
@@ -263,6 +288,7 @@ func (dc *DockerController) SetAutostartOrder(ctx context.Context, entries []dto
 
 	return &dto.DockerAutostartOrderResult{
 		Containers:   applied,
+		Removed:      removed,
 		EnabledCount: order,
 		FileRemoved:  fileRemoved,
 		Message:      msg,

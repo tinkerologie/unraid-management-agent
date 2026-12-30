@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -24,6 +25,11 @@ import (
 const (
 	dockerStreamChunkSize   = 32 * 1024
 	dockerSystemErrMaxBytes = 4096
+
+	// Docker splits container lines longer than this into partial messages.
+	dockerPartialLineBytes = 16 * 1024
+	// Longest RFC3339Nano timestamp with a numeric zone, plus its separator.
+	dockerTimestampPrefixMaxBytes = len(time.RFC3339Nano) + 1
 
 	dockerStreamStdin     byte = 0
 	dockerStreamStdout    byte = 1
@@ -213,6 +219,23 @@ func splitDockerLogTimestamp(line string) (string, string) {
 	return "", line
 }
 
+// stripRepeatedTTYTimestamps removes the timestamp Docker repeats before each
+// partial message of a long line. A TTY stream has no frames, so only an exact
+// copy of the line's own timestamp at least one full partial message after the
+// previous one is removed.
+func stripRepeatedTTYTimestamps(ts, line string) string {
+	prefix := ts + " "
+	for from := dockerPartialLineBytes; ts != "" && from < len(line); from += dockerPartialLineBytes {
+		i := strings.Index(line[from:], prefix)
+		if i < 0 {
+			break
+		}
+		from += i
+		line = line[:from] + line[from+len(prefix):]
+	}
+	return line
+}
+
 func (s *Server) streamDockerLogs(
 	ctx context.Context,
 	cancelStream context.CancelFunc,
@@ -315,6 +338,7 @@ func readDockerTTYStream(
 
 	emit := func(line string, truncated bool) error {
 		ev := makeDockerLogEvent("tty", line, timestamps, truncated)
+		ev.Line = stripRepeatedTTYTimestamps(ev.Timestamp, ev.Line)
 		if !sendDockerStreamItem(ctx, out, dockerStreamItem{logEvent: &ev}) {
 			return ctx.Err()
 		}
@@ -359,6 +383,7 @@ func readDockerMultiplexedStream(
 	stdoutAcc := newBoundedLineAccumulator(maxLineBytes)
 	stderrAcc := newBoundedLineAccumulator(maxLineBytes)
 	readBuf := make([]byte, dockerStreamChunkSize)
+	br := bufio.NewReader(r)
 	var header [8]byte
 
 	makeEmit := func(streamName string) func(string, bool) error {
@@ -388,7 +413,7 @@ func readDockerMultiplexedStream(
 			return
 		}
 
-		_, err := io.ReadFull(r, header[:])
+		_, err := io.ReadFull(br, header[:])
 		if err == io.EOF {
 			if !flushBoth() {
 				return
@@ -415,12 +440,25 @@ func readDockerMultiplexedStream(
 		remaining := uint64(binary.BigEndian.Uint32(header[4:8]))
 		var sysErrBuf bytes.Buffer
 
+		// Each frame is one Docker message with its own timestamp. A frame that
+		// continues an unfinished line must not repeat it inside the line.
+		if timestamps && ((streamType == dockerStreamStdout && stdoutAcc.Pending()) ||
+			(streamType == dockerStreamStderr && stderrAcc.Pending())) {
+			peeked, _ := br.Peek(int(min(remaining, uint64(dockerTimestampPrefixMaxBytes))))
+			if prefix, _, found := bytes.Cut(peeked, []byte(" ")); found {
+				if _, err := time.Parse(time.RFC3339Nano, string(prefix)); err == nil {
+					_, _ = br.Discard(len(prefix) + 1)
+					remaining -= uint64(len(prefix)) + 1
+				}
+			}
+		}
+
 		for remaining > 0 {
 			if ctx.Err() != nil {
 				return
 			}
 			toRead := min(remaining, uint64(len(readBuf)))
-			n, readErr := r.Read(readBuf[:toRead])
+			n, readErr := br.Read(readBuf[:toRead])
 			if n > 0 {
 				chunk := readBuf[:n]
 				remaining -= uint64(n)

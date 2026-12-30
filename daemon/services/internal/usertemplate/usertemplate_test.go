@@ -106,7 +106,7 @@ func TestIndexAndFindWithPathRespectSecurityAndAmbiguity(t *testing.T) {
 
 	plexPath := write("my-plex.xml", `<Container><Name>plex</Name><WebUI>http://[IP]:[PORT:32400]/web</WebUI></Container>`, 0o600)
 	nestedPath := write("nested/my-radarr.xml", `<Container><Name>radarr</Name><Shell>sh</Shell></Container>`, 0o600)
-	// Ambiguous duplicate container name must be omitted without hiding other templates.
+	// An ambiguous duplicate container name keeps an empty entry without hiding other templates.
 	write("dup-a.xml", `<Container><Name>sonarr</Name></Container>`, 0o600)
 	write("dup-b.xml", `<Container><Name>sonarr</Name></Container>`, 0o600)
 	// Hidden directory, hidden file, group-writable file, directive XML, and symlink must be skipped.
@@ -122,9 +122,12 @@ func TestIndexAndFindWithPathRespectSecurityAndAmbiguity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	index := usertemplate.Index(context.Background(), dir, nil)
-	if len(index) != 2 {
-		t.Fatalf("Index() returned %d entries (%+v), want 2", len(index), index)
+	index, err := usertemplate.Index(context.Background(), dir, nil)
+	if err != nil || len(index) != 3 {
+		t.Fatalf("Index() returned %d entries (%+v, err=%v), want 3", len(index), index, err)
+	}
+	if got, ok := index["sonarr"]; !ok || got.Path != "" || len(got.Template.Names) != 0 {
+		t.Errorf("index[sonarr] = (%+v, %v), want an empty entry", got, ok)
 	}
 	if got, ok := index["plex"]; !ok || got.Path != plexPath {
 		t.Errorf("index[plex] = (%+v, %v), want path %q", got, ok, plexPath)
@@ -132,33 +135,39 @@ func TestIndexAndFindWithPathRespectSecurityAndAmbiguity(t *testing.T) {
 	if got, ok := index["radarr"]; !ok || got.Path != nestedPath {
 		t.Errorf("index[radarr] = (%+v, %v), want path %q", got, ok, nestedPath)
 	}
-	for _, excluded := range []string{"sonarr", "secret", "dot", "writable", "doctype", "linked"} {
+	for _, excluded := range []string{"secret", "dot", "writable", "doctype", "linked"} {
 		if _, ok := index[excluded]; ok {
 			t.Errorf("index unexpectedly included %q", excluded)
 		}
 	}
 
-	entry, ok := usertemplate.FindWithPath(context.Background(), dir, "plex", nil)
-	if !ok || entry.Path != plexPath {
-		t.Fatalf("FindWithPath(plex) = (%+v, %v), want path %q", entry, ok, plexPath)
+	entry, ok, err := usertemplate.FindWithPath(context.Background(), dir, "plex", nil)
+	if err != nil || !ok || entry.Path != plexPath {
+		t.Fatalf("FindWithPath(plex) = (%+v, %v, %v), want path %q", entry, ok, err, plexPath)
 	}
-	if _, ok := usertemplate.FindWithPath(context.Background(), dir, "sonarr", nil); ok {
-		t.Errorf("FindWithPath(sonarr) unexpectedly matched ambiguous duplicate")
+	if entry, ok, err := usertemplate.FindWithPath(context.Background(), dir, "sonarr", nil); err != nil || !ok || entry.Path != "" {
+		t.Errorf("FindWithPath(sonarr) = (%+v, %v, %v), want an empty match", entry, ok, err)
+	}
+	if _, ok, err := usertemplate.FindWithPath(context.Background(), dir, "does-not-exist", nil); err != nil || ok {
+		t.Errorf("FindWithPath(does-not-exist) = (%v, %v), want no match and no error", ok, err)
 	}
 
-	// Missing directory and cancelled context return empty/nil cleanly.
-	if got := usertemplate.Index(context.Background(), filepath.Join(dir, "missing"), nil); len(got) != 0 {
-		t.Errorf("Index(missing) = %+v, want empty", got)
+	// Missing directory and cancelled context report a failure, not an empty tree.
+	if got, err := usertemplate.Index(context.Background(), filepath.Join(dir, "missing"), nil); err == nil || len(got) != 0 {
+		t.Errorf("Index(missing) = (%+v, %v), want empty and an error", got, err)
+	}
+	if _, ok, err := usertemplate.FindWithPath(context.Background(), filepath.Join(dir, "missing"), "plex", nil); err == nil || ok {
+		t.Errorf("FindWithPath(missing) = (%v, %v), want an error", ok, err)
 	}
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if got := usertemplate.Index(cancelled, dir, nil); len(got) != 0 {
-		t.Errorf("Index(cancelled) = %+v, want empty", got)
+	if got, err := usertemplate.Index(cancelled, dir, nil); err == nil || len(got) != 0 {
+		t.Errorf("Index(cancelled) = (%+v, %v), want empty and an error", got, err)
 	}
 
-	// Empty dir returns nil cleanly.
-	if got := usertemplate.Index(context.Background(), "", nil); got != nil {
-		t.Errorf("Index(empty) = %+v, want nil", got)
+	// Empty dir path reports a failure.
+	if got, err := usertemplate.Index(context.Background(), "", nil); err == nil || got != nil {
+		t.Errorf("Index(empty) = (%+v, %v), want nil and an error", got, err)
 	}
 
 	// Find returns template on exact match and false on miss or ambiguous duplicate.

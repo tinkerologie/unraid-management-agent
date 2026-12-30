@@ -2244,6 +2244,29 @@ curl -N -H "Authorization: Bearer $TOKEN" \
 
 ---
 
+### PUT /docker/autostart
+
+Replace Unraid's Docker autostart list in the requested order. Containers the list does not name stop
+autostarting and are returned in `removed`, so include every container that must keep starting
+automatically. The autostart file is removed when no entry has `auto_start: true`.
+
+**Request Body**:
+
+```json
+{
+  "containers": [
+    { "id": "plex", "auto_start": true, "wait_seconds": 30 },
+    { "id": "sonarr", "auto_start": true },
+    { "id": "radarr", "auto_start": false }
+  ]
+}
+```
+
+`wait_seconds` (`0..3600`) is optional: when omitted, the container keeps its existing wait delay; `0` clears it.
+Invalid or duplicate references return `400`, and unknown containers return `404`, without changing the file.
+
+---
+
 ### POST /docker/{id}/start
 
 Start a Docker container.

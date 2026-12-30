@@ -65,17 +65,18 @@ type ReadFunc func(path string, entry fs.DirEntry) (Template, error)
 // directory, an oversized tree or more than one match finds nothing. A nil
 // read uses Read.
 func Find(ctx context.Context, dir, name string, read ReadFunc) (Template, bool) {
-	entry, ok := FindWithPath(ctx, dir, name, read)
-	if !ok {
+	entry, ok, err := FindWithPath(ctx, dir, name, read)
+	if err != nil || !ok || entry.Path == "" {
 		return Template{}, false
 	}
 	return entry.Template, true
 }
 
 // FindWithPath returns the sole template below dir named name along with its
-// matched file path. It enforces the same traversal, safety, and ambiguity
-// limits as Find.
-func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, bool) {
+// matched file path. Several templates with that name return an empty Entry and
+// true. It enforces the same traversal and safety limits as Find, and reports a
+// missing directory, cancelled context, or oversized tree as an error.
+func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, bool, error) {
 	var found Entry
 	matched := false
 	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
@@ -83,42 +84,41 @@ func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, 
 			return nil
 		}
 		if matched {
-			return fs.ErrInvalid
+			found = Entry{}
+			return nil
 		}
 		matched = true
 		found = Entry{Path: path, Template: template}
 		return nil
 	})
-	if err != nil || !matched {
-		return Entry{}, false
+	if err != nil {
+		return Entry{}, false, err
 	}
-	return found, true
+	return found, matched, nil
 }
 
-// Index walks dir once and returns all unambiguously named native user
-// templates keyed by container name. Duplicate container names are omitted
-// without discarding other templates. A missing directory, cancelled context,
-// or oversized tree returns nil. A nil read uses Read.
-func Index(ctx context.Context, dir string, read ReadFunc) map[string]Entry {
+// Index walks dir once and returns all native user templates keyed by container
+// name. Duplicate container names map to an empty Entry without discarding other
+// templates. A missing directory, cancelled context, or oversized tree returns
+// an error. A nil read uses Read.
+func Index(ctx context.Context, dir string, read ReadFunc) (map[string]Entry, error) {
 	index := make(map[string]Entry)
-	ambiguous := make(map[string]bool)
 	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
 		name, ok := template.SingleName()
-		if !ok || ambiguous[name] {
+		if !ok {
 			return nil
 		}
 		if _, exists := index[name]; exists {
-			delete(index, name)
-			ambiguous[name] = true
+			index[name] = Entry{}
 			return nil
 		}
 		index[name] = Entry{Path: path, Template: template}
 		return nil
 	})
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	return index
+	return index, nil
 }
 
 func walkTemplates(ctx context.Context, dir string, read ReadFunc, fn func(path string, template Template) error) error {

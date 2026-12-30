@@ -608,7 +608,7 @@ func TestLogStream_OversizedLineTruncationUTF8Safe(t *testing.T) {
 func TestLogStream_TruncationRotation(t *testing.T) {
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "syslog")
-	if err := os.WriteFile(logFile, []byte("initial long line one\ninitial long line two\n"), 0o600); err != nil {
+	if err := os.WriteFile(logFile, []byte("initial long line one\ninitial long line two\nstale-partial"), 0o600); err != nil {
 		t.Fatalf("write temp log: %v", err)
 	}
 	setTestAllowedLogPaths(t, logFile)
@@ -620,7 +620,7 @@ func TestLogStream_TruncationRotation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/logs/syslog/stream?lines=2", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/logs/syslog/stream?lines=3", nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
@@ -634,14 +634,16 @@ func TestLogStream_TruncationRotation(t *testing.T) {
 	_ = reader.nextNonHeartbeatEvent(t, 2*time.Second)
 	_ = reader.nextNonHeartbeatEvent(t, 2*time.Second)
 
-	// Write an unterminated partial line, then truncate in-place and write a fresh line.
-	appendToFile(t, logFile, "stale-partial")
-	time.Sleep(60 * time.Millisecond)
-
+	// Truncate in-place while an unterminated partial line is buffered, then write a fresh line.
 	if err := os.Truncate(logFile, 0); err != nil {
 		t.Fatalf("truncate log: %v", err)
 	}
 	appendToFile(t, logFile, "after-trunc\n")
+
+	partialEv := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+	if partialEv.Event != "log" || !strings.Contains(partialEv.Data, `"line":"stale-partial"`) {
+		t.Fatalf("event = %q (data=%s), want the buffered partial line before rotated", partialEv.Event, partialEv.Data)
+	}
 
 	rotEv := reader.nextNonHeartbeatEvent(t, 2*time.Second)
 	if rotEv.Event != "rotated" {
