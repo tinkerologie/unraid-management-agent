@@ -1188,12 +1188,23 @@ func TestTailscaleProberDoesNotStackAbandonedProbes(t *testing.T) {
 	if execs != 1 {
 		t.Fatalf("started %d probes while the first was still running, want 1", execs)
 	}
+	// Paused containers are not probed; the hung process must not be forgotten.
+	if err := prober.probeAll(t.Context(), nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if probe(); execs != 1 {
+		t.Fatalf("started %d probes after a pause, want 1", execs)
+	}
 	running = false
 	if status := probe(); execs != 2 || status == nil || !status.Online {
 		t.Fatalf("after exit: execs = %d, status = %+v", execs, status)
 	}
 	if len(prober.abandoned) != 0 {
 		t.Errorf("abandoned = %v, want empty", prober.abandoned)
+	}
+	prober.abandoned["removed"] = "gone"
+	if err := prober.probeAll(t.Context(), nil, nil); err != nil || len(prober.abandoned) != 0 {
+		t.Errorf("err = %v, abandoned = %v, want a removed container to be forgotten", err, prober.abandoned)
 	}
 }
 

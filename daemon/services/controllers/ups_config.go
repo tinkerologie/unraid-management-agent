@@ -722,11 +722,14 @@ func (c *UPSConfigController) queryDaemonRunning(ctx context.Context) (bool, err
 }
 
 func (c *UPSConfigController) stopDaemon(ctx context.Context) error {
-	cmdCtx, cancel := context.WithTimeout(ctx, apcupsdCommandTimeout)
+	// Always finish a stop once it has begun: an interrupted one could leave a
+	// daemon that exits after the recovery check has seen it running.
+	cmdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apcupsdCommandTimeout)
 	defer cancel()
 
 	_, err := c.execOutput(cmdCtx, c.rcScriptPath, "stop")
 	if err != nil {
+		c.waitForDaemonExit(c.stopTimeout)
 		return fmt.Errorf("rc.apcupsd stop failed: %w", err)
 	}
 	// The script exits 0 after 0.1 s even if the daemon has not exited yet. Kill a
@@ -753,14 +756,17 @@ func (c *UPSConfigController) waitForDaemonExit(timeout time.Duration) bool {
 	return true
 }
 
-// hostProcessIDs lists the processes with the given name that share the agent's
-// PID namespace, which leaves out processes in containers.
+// hostProcessIDs lists the processes with the given name that share init's mount
+// namespace. Containers never do, even with --pid=host.
 func hostProcessIDs(root, name string) []int {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil
 	}
-	self, _ := os.Readlink(filepath.Join(root, "self", "ns", "pid"))
+	host, err := os.Readlink(filepath.Join(root, "1", "ns", "mnt"))
+	if err != nil {
+		return nil
+	}
 	var pids []int
 	for _, entry := range entries {
 		pid, err := strconv.Atoi(entry.Name())
@@ -772,7 +778,7 @@ func hostProcessIDs(root, name string) []int {
 		if err != nil || strings.TrimSpace(string(comm)) != name {
 			continue
 		}
-		if ns, err := os.Readlink(filepath.Join(dir, "ns", "pid")); err == nil && ns == self {
+		if ns, err := os.Readlink(filepath.Join(dir, "ns", "mnt")); err == nil && ns == host {
 			pids = append(pids, pid)
 		}
 	}

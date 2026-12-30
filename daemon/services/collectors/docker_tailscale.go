@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"strings"
 	"sync"
@@ -116,6 +117,8 @@ func (p *tailscaleProber) probeAll(ctx context.Context, cli *client.Client, targ
 		activeIDs[t.cont.FullID] = struct{}{}
 	}
 
+	p.forgetFinishedProbes(ctx, cli, activeIDs)
+
 	now := p.now()
 	var toProbe []tailscaleProbeTarget
 
@@ -123,11 +126,6 @@ func (p *tailscaleProber) probeAll(ctx context.Context, cli *client.Client, targ
 	for id := range p.cache {
 		if _, ok := activeIDs[id]; !ok {
 			delete(p.cache, id)
-		}
-	}
-	for id := range p.abandoned {
-		if _, ok := activeIDs[id]; !ok {
-			delete(p.abandoned, id)
 		}
 	}
 	for _, t := range targets {
@@ -195,6 +193,33 @@ func (p *tailscaleProber) probeAll(ctx context.Context, cli *client.Client, targ
 		}
 	}
 	return nil
+}
+
+// forgetFinishedProbes drops abandoned probes of containers that are no longer
+// probed. A paused container keeps its entry because its processes still exist.
+func (p *tailscaleProber) forgetFinishedProbes(ctx context.Context, cli *client.Client, activeIDs map[string]struct{}) {
+	p.mu.Lock()
+	inactive := maps.Clone(p.abandoned)
+	p.mu.Unlock()
+	maps.DeleteFunc(inactive, func(id, _ string) bool {
+		_, active := activeIDs[id]
+		return active
+	})
+	if len(inactive) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, tailscaleExecTimeout)
+	defer cancel()
+	for id, execID := range inactive {
+		if p.execRunning(ctx, cli, execID) {
+			continue
+		}
+		p.mu.Lock()
+		if p.abandoned[id] == execID {
+			delete(p.abandoned, id)
+		}
+		p.mu.Unlock()
+	}
 }
 
 func (p *tailscaleProber) probeOne(ctx context.Context, cli *client.Client, target tailscaleProbeTarget) (*dto.ContainerTailscaleStatus, bool) {

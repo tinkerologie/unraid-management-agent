@@ -2174,10 +2174,10 @@ func TestUPSConfigController_WaitsForDaemonExit(t *testing.T) {
 func TestHostProcessIDsSkipsContainers(t *testing.T) {
 	root := t.TempDir()
 	for dir, proc := range map[string][2]string{
-		"self": {"agent", "pid:[1]"},
-		"10":   {"apcupsd", "pid:[1]"},
-		"20":   {"apcupsd", "pid:[2]"},
-		"30":   {"sshd", "pid:[1]"},
+		"1":  {"init", "mnt:[1]"},
+		"10": {"apcupsd", "mnt:[1]"},
+		"20": {"apcupsd", "mnt:[2]"},
+		"30": {"sshd", "mnt:[1]"},
 	} {
 		if err := os.MkdirAll(filepath.Join(root, dir, "ns"), 0o755); err != nil {
 			t.Fatal(err)
@@ -2185,11 +2185,34 @@ func TestHostProcessIDsSkipsContainers(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, dir, "comm"), []byte(proc[0]+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(proc[1], filepath.Join(root, dir, "ns", "pid")); err != nil {
+		if err := os.Symlink(proc[1], filepath.Join(root, dir, "ns", "mnt")); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if got := hostProcessIDs(root, "apcupsd"); !slices.Equal(got, []int{10}) {
 		t.Errorf("got %v, want [10]", got)
+	}
+}
+
+func TestUPSConfigController_InterruptedStopRestartsDaemon(t *testing.T) {
+	env := newUPSTestEnv(t, true, true, true, true)
+	env.runner.running = true
+	ctrl := env.controller(nil)
+	ctrl.execOutput = func(ctx context.Context, cmd string, args ...string) (string, error) {
+		if args[0] != "stop" {
+			return env.runner.exec(ctx, cmd, args...)
+		}
+		// The signal was sent, but the script was interrupted and the daemon needs
+		// a moment to exit.
+		env.runner.mu.Lock()
+		defer env.runner.mu.Unlock()
+		env.runner.running = false
+		env.runner.exitChecks = 2
+		return "", context.DeadlineExceeded
+	}
+	battery := 30
+	_, err := ctrl.UpdateUPSConfig(t.Context(), &dto.UPSConfigUpdateRequest{BatteryLevel: &battery})
+	if err == nil || !strings.Contains(err.Error(), "previously running daemon restarted") || !env.runner.isRunning() {
+		t.Fatalf("err = %v, running = %v, want the daemon restarted", err, env.runner.isRunning())
 	}
 }
