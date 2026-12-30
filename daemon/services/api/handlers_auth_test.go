@@ -751,7 +751,7 @@ func TestAuthHTTPLogsRedactTokensAndHashes(t *testing.T) {
 	}
 
 	_ = doAuthRequest(server, http.MethodGet, "/api/v1/auth/me", created.Token, "")
-	_ = doAuthRequest(server, http.MethodGet, "/api/v1/auth/tokens", created.Token, "")          // 403 logged at debug
+	_ = doAuthRequest(server, http.MethodGet, "/api/v1/auth/tokens", created.Token, "")                 // 403 logged at debug
 	_ = doAuthRequest(server, http.MethodDelete, "/api/v1/auth/tokens/"+created.Token, legacyToken, "") // mistaken secret in path
 	_ = doAuthRequest(server, http.MethodDelete, "/api/v1/auth/tokens/"+created.ID, legacyToken, "")
 	_ = doAuthRequest(server, http.MethodGet, "/api/v1/auth/me", created.Token, "") // 401 logged at debug

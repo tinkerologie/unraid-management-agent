@@ -21,7 +21,7 @@ import (
 func TestDiagnosticsBundleRedactsAuthTokensAndExcludesHashes(t *testing.T) {
 	const (
 		legacyAPIToken   = "legacy-api-token-supersecret-987654321"
-		mcpConnectSecret = "mcp_connect_secret_0123456789abcdef0123456789"
+		mcpConnectSecret = "mcp_connect_secret_0123456789abcdef0123456789" // pragma: allowlist secret
 	)
 
 	// Store tokens in the same temp directory used for LogsDir to prove even a

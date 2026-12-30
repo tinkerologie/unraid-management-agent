@@ -38,11 +38,80 @@ Use this guide to send requests to the Unraid Management Agent. Open `/swagger/`
 
 ## Authentication
 
-If you set `API_TOKEN`, send `Authorization: Bearer <token>` on protected requests. The agent keeps `/api/v1/health` and `/swagger/` open.
+Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Send `Authorization: Bearer <token>` on every protected request (including `/api/v1/ws`, `/mcp`, and `/mcp-stateless`). The agent keeps `GET /api/v1/health` and `/swagger/` open.
 
-Without a token, the agent permits `GET`, `HEAD`, and `OPTIONS` requests. It returns `403 Forbidden` for network writes unless you enable `ALLOW_UNAUTHENTICATED_WRITES`. See [Authentication](../guides/configuration.md#authentication). For request examples that omit the header, add it before you send a protected request.
+Without any configured token, the agent permits `GET`, `HEAD`, and `OPTIONS` requests and WebSocket subscriptions. It returns `403 Forbidden` for network writes unless you enable `ALLOW_UNAUTHENTICATED_WRITES` (high-impact credential-gated routes such as `/api/v1/auth/tokens*`, `/api/v1/system/flash/backup`, `/api/v1/array/slots/*`, plugin lifecycle mutations, and Community Applications installs always require a verified bearer token). See [Authentication](../guides/configuration.md#authentication) and [ADR 0009](../adr/0009-scoped-api-tokens-and-rbac.md).
 
-**Security Note**: Use HTTPS when sending a token over untrusted networks, and keep the API on trusted networks.
+### Roles and Operator Domains
+
+Legacy `API_TOKEN` always authenticates as an implicit `admin` principal (`legacy: true`). Managed API tokens (`uma_...`) store only SHA-256 hashes at rest and enforce one of three roles:
+
+| Role        | Permitted Access                                                                                                                                                          | Denied (`403 Forbidden`)                                                                                                                                                                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read_only` | All monitoring `GET` endpoints, `/metrics`, `/api/v1/ws`, `/api/v1/auth/me`, and read-only MCP tools (plus read/dry-run mode on `system_health_report` and `run_runbook`) | `GET /api/v1/system/flash/backup`, `/api/v1/auth/tokens*`, all mutating REST routes, and all write/admin MCP tools                                                                                                                                        |
+| `operator`  | Everything in `read_only` plus operational write routes and MCP tools, optionally restricted to a `domains` allowlist (empty = all operator domains)                      | `admin`-only endpoints (`/api/v1/auth/tokens*`, `GET`/`POST /api/v1/system/flash/backup`, ADR 0007 `.plg` plugin lifecycle mutations, `PUT`/`DELETE /api/v1/array/slots/{slot}`, `PUT /api/v1/mcp/tool-policy`) and any operator domain outside `domains` |
+| `admin`     | Full access across all REST endpoints, WebSocket, and MCP tools                                                                                                           | None (subject to global read-only mode / MCP tool policies where applicable)                                                                                                                                                                              |
+
+Canonical `operator` domains (`15` exact values):
+
+| Domain          | Scope                                                                                                                              |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `docker`        | Container lifecycle, updates, autostart, networks, and Community Applications install plans                                        |
+| `vm`            | VM lifecycle, cloning, and snapshots                                                                                               |
+| `array`         | Array start/stop, parity check controls, and clear-disk-stats                                                                      |
+| `disks`         | Disk spin-up / spin-down                                                                                                           |
+| `shares`        | Share config edits and Unassigned Devices remote share mount/unmount                                                               |
+| `services`      | Transient system service start/stop/restart                                                                                        |
+| `notifications` | Notification create, archive, unarchive, and purge                                                                                 |
+| `settings`      | System settings, persistent time/NTP, SSH settings, and UPS settings (`PUT /api/v1/settings/ups` accepts `ups` or `settings`)      |
+| `ups`           | Built-in `apcupsd` UPS configuration (`PUT /api/v1/settings/ups` and MCP `update_ups_config`)                                      |
+| `system`        | Reboot/shutdown, fan control, CPU governor, kernel tuning, plugin update refresh, MQTT publish/test, and autonomous agent sessions |
+| `scripts`       | User Scripts execution                                                                                                             |
+| `alerts`        | Alert rule/template management                                                                                                     |
+| `watchdog`      | Health check management and execution                                                                                              |
+| `collectors`    | Runtime collector enable/disable and interval updates                                                                              |
+| `logs`          | Reserved canonical domain (all current log endpoints are `GET` / `read_only`)                                                      |
+
+### Token Management & Principal Inspection Endpoints
+
+All `/api/v1/auth/*` responses set `Cache-Control: no-store` and `Pragma: no-cache`. Token management is **REST-only** — zero MCP tools exist for creating, listing, or revoking API tokens.
+
+#### `GET /api/v1/auth/me`
+
+Returns the effective principal for the presented bearer token (`read_only`, `operator`, `admin`, or legacy `API_TOKEN`). Returns `401 Unauthorized` with `WWW-Authenticate` when unauthenticated.
+
+```json
+{
+  "id": "tok_0000000000000002",
+  "name": "home-assistant",
+  "role": "operator",
+  "domains": ["docker", "vm"],
+  "legacy": false
+}
+```
+
+#### `GET /api/v1/auth/tokens` (`admin` only)
+
+Lists safe metadata for all managed API tokens alongside `legacy_api_token_configured`. Never returns plaintext tokens or SHA-256 hashes.
+
+#### `POST /api/v1/auth/tokens` (`admin` only)
+
+Creates a new managed API token and returns the plaintext `uma_...` token **once** with `201 Created`. Rejects unknown JSON fields, duplicate active names (case-insensitive), non-operator `domains`, non-canonical domains, and non-future `expires_at` values with `400 Bad Request`.
+
+```json
+{
+  "name": "home-assistant",
+  "role": "operator",
+  "domains": ["docker", "vm"],
+  "expires_at": "2027-01-01T00:00:00Z"
+}
+```
+
+#### `DELETE /api/v1/auth/tokens/{id}` (`admin` only)
+
+Revokes a managed API token by ID (`200 OK`; idempotent if already revoked; `404 Not Found` if unknown). Returns `409 Conflict` if revoking the token would remove the last active non-expired `admin` token while no legacy `API_TOKEN` is configured.
+
+**Security Note**: Use HTTPS when sending a token over untrusted networks, and keep the API on trusted networks. Plaintext `uma_*` tokens and SHA-256 token hashes are never written to logs or diagnostics bundles.
 
 ---
 
@@ -70,9 +139,12 @@ See [the versioned producer fixtures](../../contracts/README.md) for wire exampl
 ### HTTP Status Codes
 
 - `200 OK` - Request successful
+- `201 Created` - Resource created (e.g., new scoped API token or notification)
 - `400 Bad Request` - Invalid request parameters
+- `401 Unauthorized` - Missing, invalid, expired, or revoked bearer token
+- `403 Forbidden` - Authenticated token lacks the required role or operator domain, or writes are locked
 - `404 Not Found` - Resource not found
-- `409 Conflict` - Resource state conflict (e.g., starting already-started array)
+- `409 Conflict` - Resource state conflict (e.g., starting already-started array or revoking the last active admin token without legacy `API_TOKEN`)
 - `500 Internal Server Error` - Server error
 
 ### Error Response Format

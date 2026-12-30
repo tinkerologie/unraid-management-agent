@@ -127,7 +127,7 @@ func TestManagedTokenAuthAndRBACMatrix(t *testing.T) {
 	}
 
 	const legacyToken = "legacy-admin-secret-token-123456"
-	const mcpSecret = "mcp_connect_secret_0123456789abcdef0123456789"
+	const mcpSecret = "mcp_connect_secret_0123456789abcdef0123456789" // pragma: allowlist secret
 
 	server := NewServer(&domain.Context{
 		Config: domain.Config{
@@ -386,7 +386,7 @@ func TestMCPRequestPrincipalPropagation(t *testing.T) {
 	}
 
 	const legacyToken = "legacy-mcp-token-123456"
-	const mcpSecret = "mcp_connect_secret_9876543210abcdef9876543210"
+	const mcpSecret = "mcp_connect_secret_9876543210abcdef9876543210" // pragma: allowlist secret
 
 	server := NewServer(&domain.Context{
 		Config: domain.Config{

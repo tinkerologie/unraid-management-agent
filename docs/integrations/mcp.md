@@ -131,7 +131,7 @@ All MCP HTTP routes return `404 Not Found` when `mcp_enabled` is false. See
 
 #### Option 2: Standard Bearer Token Header (`Authorization: Bearer <token>`)
 
-Clients can send `Authorization: Bearer <API_TOKEN>` to `/mcp` or `/mcp-stateless`.
+Clients can send `Authorization: Bearer <token>` — using either the legacy `API_TOKEN` or a scoped managed API token (`uma_...`) — to `/mcp` or `/mcp-stateless`.
 This example uses the stateful route:
 
 ```json
@@ -143,6 +143,17 @@ This example uses the stateful route:
 }
 ```
 
+##### Scoped Token Enforcement over HTTP MCP
+
+When an HTTP MCP client authenticates with a managed scoped token (`/mcp` or `/mcp-stateless`), the MCP server enforces the token's role and optional domain allowlist per message alongside global MCP read-only mode, the dynamic network write lock, and per-tool policies (composed as the **most-restrictive intersection**):
+
+- **`read_only` tokens:** `tools/list` filters out all write and admin tools (retaining monitoring tools plus the dual-mode `system_health_report` and `run_runbook` tools for read/dry-run use). `tools/call` rejects write/admin tools and rejects `confirm=true` action execution in `system_health_report` and `run_runbook` with a permission error — even if a per-tool policy is set to `allow`.
+- **`operator` tokens:** `tools/list` and `tools/call` enforce the token's optional `domains` allowlist (empty = all 15 canonical operator domains; non-empty = only matching domains, plus `system` or the target action domain(s) for confirmed `system_health_report` / `run_runbook` execution). `operator` tokens are always blocked from `admin`-only MCP tools (`install_plugin`, `update_plugin`, `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`, and `backup_flash_drive`).
+- **`admin` tokens and legacy `API_TOKEN`:** Retain full access to all registered MCP tools, still subject to global `--read-only` mode and per-tool policies (`hidden`, `read_only`, `ask`, `allow`).
+- **`MCP_CONNECT_SECRET` (`/mcp/<secret>`):** Continues working per ADR 0005 on its MCP path only (never accepted on REST `/api/v1/*`) and respects global read-only mode and per-tool policies.
+- **No token-CRUD MCP tools:** Creating, listing, and revoking API tokens is strictly **REST-only** (`/api/v1/auth/tokens*`); zero MCP tools exist for API token management.
+- **Dynamic network write lock:** Creating or revoking managed tokens updates the HTTP MCP network write lock dynamically without restarting the daemon.
+
 For stdio-only clients (such as Claude Desktop without native remote URL config), `mcp-remote` can connect to either `/mcp/<connect-secret>` or `/mcp` with `--header`:
 
 ```json
@@ -152,7 +163,7 @@ For stdio-only clients (such as Claude Desktop without native remote URL config)
 }
 ```
 
-The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed.
+The STDIO transport (`mcp-stdio`) does not go through the HTTP server, so no token is needed and local-admin access is preserved per ADR 0005 (still governed by `--read-only` and per-tool policies).
 
 ## Available Tools (163 total)
 

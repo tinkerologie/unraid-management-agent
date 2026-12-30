@@ -1,0 +1,5 @@
+{
+  "success": false,
+  "message": "cannot revoke the last active admin token when no legacy API_TOKEN is configured",
+  "timestamp": "2000-01-01T00:00:00Z"
+}
