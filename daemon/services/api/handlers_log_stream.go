@@ -2,11 +2,13 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -21,6 +23,45 @@ const (
 	logTailChunkSize        = 32 * 1024
 	maxInitialTailScanBytes = 32 * 1024 * 1024
 )
+
+// errNonRegularLogFile is returned when a log path resolves to a symlink, FIFO,
+// directory, or any other non-regular filesystem object.
+var errNonRegularLogFile = errors.New("log target is not a regular file")
+
+// logFileIOError distinguishes filesystem read/stat/seek I/O failures from
+// client SSE write failures or context cancellations.
+type logFileIOError struct {
+	err error
+}
+
+func (e *logFileIOError) Error() string { return e.err.Error() }
+func (e *logFileIOError) Unwrap() error { return e.err }
+
+// openRegularLogFile atomically opens a regular log file without following a
+// final-component symlink or blocking on FIFOs/devices, and verifies via fstat
+// that the opened descriptor refers to a regular file.
+func openRegularLogFile(path string) (*os.File, os.FileInfo, error) {
+	// #nosec G304,G703 -- path is resolved against the known log allowlist.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, nil, fmt.Errorf("%w: %w", errNonRegularLogFile, err)
+		}
+		return nil, nil, err
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("%w: %s", errNonRegularLogFile, path)
+	}
+
+	return f, info, nil
+}
 
 // handleLogStream godoc
 //
@@ -58,27 +99,18 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	file, err := os.Open(allowedPath) // #nosec G304,G703 -- allowedPath is resolved against the known log allowlist
+	file, info, err := openRegularLogFile(allowedPath)
 	if err != nil {
+		if errors.Is(err, errNonRegularLogFile) {
+			respondWithError(w, http.StatusBadRequest, fmt.Sprintf("Log target is not a regular file: %s", filename))
+			return
+		}
 		if os.IsNotExist(err) {
 			respondWithError(w, http.StatusNotFound, fmt.Sprintf("Log file not found: %s", filename))
 			return
 		}
 		logger.Error("API: Failed to open log file %s for streaming: %v", allowedPath, err)
 		respondWithError(w, http.StatusInternalServerError, "Failed to open log file")
-		return
-	}
-
-	info, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		logger.Error("API: Failed to stat log file %s for streaming: %v", allowedPath, err)
-		respondWithError(w, http.StatusInternalServerError, "Failed to inspect log file")
-		return
-	}
-	if !info.Mode().IsRegular() {
-		_ = file.Close()
-		respondWithError(w, http.StatusBadRequest, fmt.Sprintf("Log target is not a regular file: %s", filename))
 		return
 	}
 
@@ -108,6 +140,10 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	maxLineBytes := s.getSSEMaxLineBytes()
 	offset, err := streamInitialLogTail(streamCtx, file, info.Size(), lines, maxLineBytes, sse)
 	if err != nil {
+		var ioErr *logFileIOError
+		if streamCtx.Err() == nil && errors.As(err, &ioErr) {
+			_ = sse.SendError("Error reading log file", time.Now().UTC())
+		}
 		_ = file.Close()
 		return
 	}
@@ -167,6 +203,9 @@ func findTailStartOffset(f *os.File, endOffset int64, lines int) (int64, error) 
 		if err != nil && err != io.EOF {
 			return 0, err
 		}
+		if err == io.EOF && n == 0 {
+			return 0, nil
+		}
 		chunk := buf[:n]
 		for i := len(chunk) - 1; i >= 0; i-- {
 			if chunk[i] == '\n' {
@@ -176,7 +215,7 @@ func findTailStartOffset(f *os.File, endOffset int64, lines int) (int64, error) 
 				}
 			}
 		}
-		scanned += int64(n)
+		scanned += readSize
 	}
 
 	return pos, nil
@@ -194,7 +233,10 @@ func streamInitialLogTail(
 ) (int64, error) {
 	if lines == 0 {
 		offset, err := f.Seek(0, io.SeekEnd)
-		return offset, err
+		if err != nil {
+			return offset, &logFileIOError{err: err}
+		}
+		return offset, nil
 	}
 
 	if endOffset <= 0 {
@@ -203,11 +245,11 @@ func streamInitialLogTail(
 
 	startOffset, err := findTailStartOffset(f, endOffset, lines)
 	if err != nil {
-		return 0, err
+		return 0, &logFileIOError{err: err}
 	}
 
 	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-		return 0, err
+		return 0, &logFileIOError{err: err}
 	}
 
 	acc := newBoundedLineAccumulator(maxLineBytes)
@@ -239,7 +281,7 @@ func streamInitialLogTail(
 			break
 		}
 		if readErr != nil {
-			return currentOffset, readErr
+			return currentOffset, &logFileIOError{err: readErr}
 		}
 	}
 
@@ -318,40 +360,48 @@ func (s *Server) tailLogFile(
 					return err
 				}
 			}
-			if readErr == io.EOF || n == 0 {
+			if readErr == io.EOF {
 				return nil
 			}
 			if readErr != nil {
-				return readErr
+				return &logFileIOError{err: readErr}
+			}
+			if n == 0 {
+				return nil
 			}
 		}
 	}
 
 	checkAndRead := func() error {
 		// 1. Check for rename/replacement rotation at the target path.
-		pathInfo, statErr := os.Stat(cleanPath) // #nosec G703 -- cleanPath is resolved against the known log allowlist
-		if statErr == nil && !os.SameFile(curInfo, pathInfo) {
+		pathInfo, statErr := os.Lstat(cleanPath) // #nosec G703 -- cleanPath is resolved against the known log allowlist
+		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				_ = sse.SendError("Error inspecting log file", time.Now().UTC())
+				return statErr
+			}
+		} else if !os.SameFile(curInfo, pathInfo) {
+			newFile, newInfo, openErr := openRegularLogFile(cleanPath)
+			if openErr != nil {
+				if errors.Is(openErr, errNonRegularLogFile) {
+					_ = sse.SendError("Rotated log target is not a regular file", time.Now().UTC())
+					return openErr
+				}
+				if os.IsNotExist(openErr) {
+					// File may be mid-rotation; retry on next event or poll tick.
+					return nil
+				}
+				_ = sse.SendError("Failed to open rotated log file", time.Now().UTC())
+				return openErr
+			}
+
 			if err := drainFile(); err != nil {
+				_ = newFile.Close()
 				return err
 			}
 			if err := acc.Flush(emit); err != nil {
+				_ = newFile.Close()
 				return err
-			}
-
-			newFile, openErr := os.Open(cleanPath) // #nosec G304,G703 -- cleanPath is resolved against the known log allowlist
-			if openErr != nil {
-				// File may be mid-rotation; retry on next event or poll tick.
-				return nil
-			}
-			newInfo, newStatErr := newFile.Stat()
-			if newStatErr != nil {
-				_ = newFile.Close()
-				return nil
-			}
-			if !newInfo.Mode().IsRegular() {
-				_ = newFile.Close()
-				_ = sse.SendError("Rotated log target is not a regular file", time.Now().UTC())
-				return fmt.Errorf("rotated log target is not a regular file")
 			}
 
 			_ = currentFile.Close()
@@ -368,9 +418,12 @@ func (s *Server) tailLogFile(
 
 		// 2. Check for in-place truncation on the open file descriptor.
 		fdInfo, fdErr := currentFile.Stat()
-		if fdErr == nil && fdInfo.Size() < offset {
+		if fdErr != nil {
+			return &logFileIOError{err: fdErr}
+		}
+		if fdInfo.Size() < offset {
 			if _, seekErr := currentFile.Seek(0, io.SeekStart); seekErr != nil {
-				return seekErr
+				return &logFileIOError{err: seekErr}
 			}
 			curInfo = fdInfo
 			offset = 0
@@ -386,8 +439,20 @@ func (s *Server) tailLogFile(
 		return drainFile()
 	}
 
+	runCheckAndRead := func() bool {
+		err := checkAndRead()
+		if err == nil {
+			return true
+		}
+		var ioErr *logFileIOError
+		if ctx.Err() == nil && errors.As(err, &ioErr) {
+			_ = sse.SendError("Error reading log file", time.Now().UTC())
+		}
+		return false
+	}
+
 	// Drain any bytes appended between initial tail and watcher setup.
-	if err := checkAndRead(); err != nil {
+	if !runCheckAndRead() {
 		return
 	}
 
@@ -405,7 +470,7 @@ func (s *Server) tailLogFile(
 				continue
 			}
 			if filepath.Base(ev.Name) == baseName {
-				if err := checkAndRead(); err != nil {
+				if !runCheckAndRead() {
 					return
 				}
 			}
@@ -416,7 +481,7 @@ func (s *Server) tailLogFile(
 			}
 			logger.Debug("API: fsnotify watcher error for %s: %v", filename, watchErr)
 		case <-pollTicker.C:
-			if err := checkAndRead(); err != nil {
+			if !runCheckAndRead() {
 				return
 			}
 		}

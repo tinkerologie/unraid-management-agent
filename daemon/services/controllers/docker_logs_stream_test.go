@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/containerd/errdefs"
@@ -16,6 +17,7 @@ import (
 )
 
 type fakeLogStreamEngine struct {
+	mu            sync.Mutex
 	tty           bool
 	inspectStatus int
 	logsStatus    int
@@ -32,31 +34,41 @@ func (e *fakeLogStreamEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/json") {
+		e.mu.Lock()
 		e.inspectCalls++
+		inspectStatus := e.inspectStatus
+		tty := e.tty
+		e.mu.Unlock()
+
 		w.Header().Set("Content-Type", "application/json")
-		if e.inspectStatus != 0 && e.inspectStatus != http.StatusOK {
-			w.WriteHeader(e.inspectStatus)
+		if inspectStatus != 0 && inspectStatus != http.StatusOK {
+			w.WriteHeader(inspectStatus)
 			_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container"})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(container.InspectResponse{
 			ID:     "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", // pragma: allowlist secret
 			Name:   "/streamer",
-			Config: &container.Config{Tty: e.tty},
+			Config: &container.Config{Tty: tty},
 		})
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, "/logs") {
+		e.mu.Lock()
 		e.logsCalls++
 		e.lastQuery = r.URL.Query()
-		if e.logsStatus != 0 && e.logsStatus != http.StatusOK {
+		logsStatus := e.logsStatus
+		payload := e.rawPayload
+		e.mu.Unlock()
+
+		if logsStatus != 0 && logsStatus != http.StatusOK {
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(e.logsStatus)
+			w.WriteHeader(logsStatus)
 			_ = json.NewEncoder(w).Encode(map[string]string{"message": "No such container"})
 			return
 		}
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(e.rawPayload)
+		_, _ = w.Write(payload)
 		return
 	}
 	w.WriteHeader(http.StatusNotFound)
@@ -225,4 +237,97 @@ func TestContainerLogStream_Errors(t *testing.T) {
 			t.Fatal("expected error for negative tail")
 		}
 	})
+}
+
+func TestContainerLogStream_PreInitializedClientNotClosed(t *testing.T) {
+	payload := encodeDockerLogFrame(1, "shared-client-line\n")
+	engine := &fakeLogStreamEngine{rawPayload: payload}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	if err := dc.initClient(); err != nil {
+		t.Fatalf("initClient failed: %v", err)
+	}
+	defer func() { _ = dc.Close() }()
+
+	origClient := dc.client
+	if origClient == nil {
+		t.Fatal("expected non-nil pre-initialized client")
+	}
+
+	// Open and close multiple concurrent streams sharing the pre-initialized client
+	// to verify zero data races and that stream.Close() never closes or nils dc.client.
+	const workers = 4
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for range workers {
+		wg.Go(func() {
+			stream, err := dc.ContainerLogStream(context.Background(), "streamer", ContainerLogStreamOptions{Tail: 10})
+			if err != nil {
+				errCh <- err
+				return
+			}
+			got, readErr := io.ReadAll(stream.Reader)
+			closeErr := stream.Close()
+			if readErr != nil {
+				errCh <- readErr
+				return
+			}
+			if closeErr != nil {
+				errCh <- closeErr
+				return
+			}
+			if string(got) != string(payload) {
+				errCh <- errors.New("unexpected stream payload")
+				return
+			}
+		})
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent stream error: %v", err)
+	}
+
+	if dc.client != origClient {
+		t.Fatalf("dc.client was modified or nil'd: got %p, want %p", dc.client, origClient)
+	}
+
+	// Confirm the shared client remains usable after streams are closed.
+	logs, err := dc.ContainerLogs("streamer", 10, "", false)
+	if err != nil {
+		t.Fatalf("ContainerLogs with shared client after stream.Close() failed: %v", err)
+	}
+	if logs.Logs != "shared-client-line\n" {
+		t.Errorf("logs = %q, want %q", logs.Logs, "shared-client-line\n")
+	}
+}
+
+func TestContainerLogStream_NilClientNotMutated(t *testing.T) {
+	payload := encodeDockerLogFrame(1, "owned-client-line\n")
+	engine := &fakeLogStreamEngine{rawPayload: payload}
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	t.Setenv("DOCKER_HOST", srv.URL)
+
+	dc := NewDockerController()
+	stream, err := dc.ContainerLogStream(context.Background(), "streamer", ContainerLogStreamOptions{Tail: 10})
+	if err != nil {
+		t.Fatalf("ContainerLogStream failed: %v", err)
+	}
+	if dc.client != nil {
+		t.Fatalf("expected dc.client to remain nil for stream-owned client, got %p", dc.client)
+	}
+	if _, err := io.ReadAll(stream.Reader); err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatalf("stream.Close() failed: %v", err)
+	}
+	if dc.client != nil {
+		t.Fatalf("expected dc.client to remain nil after stream.Close(), got %p", dc.client)
+	}
 }

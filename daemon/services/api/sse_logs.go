@@ -25,6 +25,7 @@ const (
 
 	defaultLogStreamLines = 50
 	maxLogStreamLines     = 500
+	maxRetainedSSEBufCap  = 8192
 
 	sseEventLog       = "log"
 	sseEventHeartbeat = "heartbeat"
@@ -165,6 +166,7 @@ type sseWriter struct {
 	rc           *http.ResponseController
 	writeTimeout time.Duration
 	mu           sync.Mutex
+	buf          bytes.Buffer
 }
 
 // newSSEWriter clears the per-request HTTP write deadline, writes the standard
@@ -203,22 +205,24 @@ func newSSEWriter(w http.ResponseWriter, writeTimeout time.Duration) (*sseWriter
 
 // SendEvent marshals payload as single-line JSON and flushes an SSE frame.
 func (sw *sseWriter) SendEvent(eventType string, payload any) error {
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return fmt.Errorf("marshal SSE %s payload: %w", eventType, err)
-	}
-
-	var frame bytes.Buffer
-	frame.Grow(len("event: \ndata: \n\n") + len(eventType) + len(data))
-	frame.WriteString("event: ")
-	frame.WriteString(eventType)
-	frame.WriteString("\ndata: ")
-	frame.Write(data)
-	frame.WriteString("\n\n")
-
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
-	return sw.writeFrame(frame.Bytes())
+	defer func() {
+		if sw.buf.Cap() > maxRetainedSSEBufCap {
+			sw.buf = bytes.Buffer{}
+		}
+	}()
+
+	sw.buf.Reset()
+	sw.buf.WriteString("event: ")
+	sw.buf.WriteString(eventType)
+	sw.buf.WriteString("\ndata: ")
+	if err := json.NewEncoder(&sw.buf).Encode(payload); err != nil {
+		return fmt.Errorf("marshal SSE %s payload: %w", eventType, err)
+	}
+	sw.buf.WriteByte('\n')
+
+	return sw.writeFrame(sw.buf.Bytes())
 }
 
 func (sw *sseWriter) writeFrame(frame []byte) error {

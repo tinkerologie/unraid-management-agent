@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1120,4 +1121,317 @@ func TestLogStream_RotationToNonRegularFileEmitsError(t *testing.T) {
 	waitForCondition(t, 2*time.Second, "slot release after non-regular rotation error", func() bool {
 		return server.getSSELimiter().Active() == 0
 	})
+}
+
+func TestLogStream_RejectsLeafSymlinkAndFIFO(t *testing.T) {
+	dir := t.TempDir()
+
+	secretTarget := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("sensitive-content\n"), 0o600); err != nil {
+		t.Fatalf("write secret target: %v", err)
+	}
+	symlinkLog := filepath.Join(dir, "symlink.log")
+	if err := os.Symlink(secretTarget, symlinkLog); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	fifoLog := filepath.Join(dir, "fifo.log")
+	if err := syscall.Mkfifo(fifoLog, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+
+	setTestAllowedLogPaths(t, symlinkLog, fifoLog)
+
+	server, _ := setupTestServer()
+	ts := newTestHTTPServer(t, server, 0)
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "leaf symlink rejected with 400", path: "/api/v1/logs/symlink.log/stream"},
+		{name: "FIFO rejected with 400 without blocking", path: "/api/v1/logs/fifo.log/stream"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, err := httpClient.Get(ts.URL + tt.path)
+			if err != nil {
+				t.Fatalf("GET %s failed: %v", tt.path, err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusBadRequest {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d, want 400 (body=%s)", resp.StatusCode, string(body))
+			}
+			if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+				t.Errorf("Content-Type = %q, want application/json", ct)
+			}
+			var apiResp dto.Response
+			if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
+				t.Fatalf("decode JSON error response: %v", err)
+			}
+			if apiResp.Success {
+				t.Error("expected Success=false for 400 response")
+			}
+		})
+	}
+
+	if active := server.getSSELimiter().Active(); active != 0 {
+		t.Errorf("active SSE slots = %d, want 0", active)
+	}
+}
+
+func TestLogStream_RotationToLeafSymlinkEmitsError(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "syslog")
+	if err := os.WriteFile(logFile, []byte("initial\n"), 0o600); err != nil {
+		t.Fatalf("write temp log: %v", err)
+	}
+	secretTarget := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(secretTarget, []byte("do-not-leak\n"), 0o600); err != nil {
+		t.Fatalf("write secret target: %v", err)
+	}
+	setTestAllowedLogPaths(t, logFile)
+
+	server, _ := setupTestServer()
+	server.sseRotationPollInterval = 40 * time.Millisecond
+	ts := newTestHTTPServer(t, server, 0)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/logs/syslog/stream?lines=1", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	reader := startSSEReader(resp.Body)
+	first := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+	if first.Event != "log" {
+		t.Fatalf("first event = %q, want log", first.Event)
+	}
+
+	// Replace log file with a leaf symlink pointing to another regular file.
+	if err := os.Rename(logFile, logFile+".old"); err != nil {
+		t.Fatalf("rename log: %v", err)
+	}
+	if err := os.Symlink(secretTarget, logFile); err != nil {
+		t.Fatalf("create replacement symlink: %v", err)
+	}
+
+	errEv := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+	if errEv.Event != "error" {
+		t.Fatalf("event = %q, want error (data=%s)", errEv.Event, errEv.Data)
+	}
+	var payload dto.LogStreamError
+	if err := json.Unmarshal([]byte(errEv.Data), &payload); err != nil {
+		t.Fatalf("unmarshal error event: %v", err)
+	}
+	if payload.Error == "" || payload.Timestamp.IsZero() {
+		t.Errorf("unexpected error payload: %+v", payload)
+	}
+
+	// Stream must close promptly without leaking target content or SSE slots.
+	select {
+	case extra, ok := <-reader.events:
+		if ok {
+			t.Fatalf("expected stream to close after error event, got extra event %+v", extra)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE stream to close after symlink rotation error")
+	}
+
+	waitForCondition(t, 2*time.Second, "slot release after symlink rotation error", func() bool {
+		return server.getSSELimiter().Active() == 0
+	})
+}
+
+type pipeSSEResponseWriter struct {
+	header http.Header
+	pw     *io.PipeWriter
+	status int
+}
+
+func (p *pipeSSEResponseWriter) Header() http.Header         { return p.header }
+func (p *pipeSSEResponseWriter) WriteHeader(code int)        { p.status = code }
+func (p *pipeSSEResponseWriter) Write(b []byte) (int, error) { return p.pw.Write(b) }
+func (p *pipeSSEResponseWriter) Flush()                      {}
+
+func TestLogStream_MidStreamFileIOErrorEmitsError(t *testing.T) {
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "syslog")
+	if err := os.WriteFile(logFile, []byte("initial\n"), 0o600); err != nil {
+		t.Fatalf("write temp log: %v", err)
+	}
+
+	file, info, err := openRegularLogFile(logFile)
+	if err != nil {
+		t.Fatalf("openRegularLogFile: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	defer pr.Close()
+
+	rw := &pipeSSEResponseWriter{header: make(http.Header), pw: pw}
+	sse, err := newSSEWriter(rw, time.Second)
+	if err != nil {
+		_ = file.Close()
+		_ = pw.Close()
+		t.Fatalf("newSSEWriter: %v", err)
+	}
+
+	server, _ := setupTestServer()
+	server.sseRotationPollInterval = 20 * time.Millisecond
+	server.sseHeartbeatInterval = time.Hour
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	reader := startSSEReader(pr)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer pw.Close()
+		server.tailLogFile(ctx, sse, "syslog", logFile, file, info, 0, defaultSSEMaxLineBytes)
+	}()
+
+	// Consume the initial line to confirm streaming is active.
+	ev := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+	if ev.Event != "log" {
+		t.Fatalf("event = %q, want log", ev.Event)
+	}
+
+	// Trigger a mid-stream filesystem I/O failure on the open log descriptor.
+	if err := file.Close(); err != nil {
+		t.Fatalf("close file to induce I/O error: %v", err)
+	}
+
+	errEv := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+	if errEv.Event != "error" {
+		t.Fatalf("event = %q, want error (data=%s)", errEv.Event, errEv.Data)
+	}
+	var payload dto.LogStreamError
+	if err := json.Unmarshal([]byte(errEv.Data), &payload); err != nil {
+		t.Fatalf("unmarshal error event: %v", err)
+	}
+	if payload.Error != "Error reading log file" {
+		t.Errorf("error = %q, want %q", payload.Error, "Error reading log file")
+	}
+	if payload.Timestamp.IsZero() {
+		t.Error("expected non-zero error timestamp")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for tailLogFile to exit after file I/O error")
+	}
+
+	// Verify initial tail also wraps filesystem errors as *logFileIOError.
+	closedFile, _, err := openRegularLogFile(logFile)
+	if err != nil {
+		t.Fatalf("openRegularLogFile: %v", err)
+	}
+	_ = closedFile.Close()
+	_, tailErr := streamInitialLogTail(ctx, closedFile, info.Size(), 10, defaultSSEMaxLineBytes, sse)
+	var ioErr *logFileIOError
+	if !errors.As(tailErr, &ioErr) {
+		t.Errorf("expected *logFileIOError from streamInitialLogTail on closed file, got %v", tailErr)
+	}
+}
+
+func TestFindTailStartOffset_TruncatedFile(t *testing.T) {
+	t.Run("endOffset exceeds 0-byte truncated file", func(t *testing.T) {
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "syslog")
+		if err := os.WriteFile(logFile, nil, 0o600); err != nil {
+			t.Fatalf("write empty log: %v", err)
+		}
+		f, err := os.Open(logFile)
+		if err != nil {
+			t.Fatalf("open log: %v", err)
+		}
+		defer f.Close()
+
+		offset, err := findTailStartOffset(f, 128*1024*1024, 50)
+		if err != nil {
+			t.Fatalf("findTailStartOffset returned error: %v", err)
+		}
+		if offset != 0 {
+			t.Errorf("offset = %d, want 0", offset)
+		}
+	})
+
+	t.Run("endOffset exceeds smaller truncated file", func(t *testing.T) {
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "syslog")
+		if err := os.WriteFile(logFile, []byte("short\n"), 0o600); err != nil {
+			t.Fatalf("write short log: %v", err)
+		}
+		f, err := os.Open(logFile)
+		if err != nil {
+			t.Fatalf("open log: %v", err)
+		}
+		defer f.Close()
+
+		offset, err := findTailStartOffset(f, 64*1024*1024, 10)
+		if err != nil {
+			t.Fatalf("findTailStartOffset returned error: %v", err)
+		}
+		if offset != 0 {
+			t.Errorf("offset = %d, want 0", offset)
+		}
+	})
+}
+
+func TestSSEWriter_BufferReuseAndShrink(t *testing.T) {
+	rw := newRecordingDeadlineWriter()
+	sw, err := newSSEWriter(rw, time.Second)
+	if err != nil {
+		t.Fatalf("newSSEWriter: %v", err)
+	}
+
+	if err := sw.SendLog(dto.LogStreamEvent{Line: "small-line"}); err != nil {
+		t.Fatalf("SendLog small: %v", err)
+	}
+	if sw.buf.Cap() == 0 || sw.buf.Cap() > maxRetainedSSEBufCap {
+		t.Fatalf("small event buffer cap = %d, want in (0, %d]", sw.buf.Cap(), maxRetainedSSEBufCap)
+	}
+
+	oversized := strings.Repeat("Z", 16*1024)
+	if err := sw.SendLog(dto.LogStreamEvent{Line: oversized}); err != nil {
+		t.Fatalf("SendLog oversized: %v", err)
+	}
+	if sw.buf.Cap() != 0 {
+		t.Errorf("buffer cap after oversized event = %d, want 0 (shrunk)", sw.buf.Cap())
+	}
+
+	if err := sw.SendLog(dto.LogStreamEvent{Line: "after-shrink"}); err != nil {
+		t.Fatalf("SendLog after shrink: %v", err)
+	}
+	if sw.buf.Cap() == 0 || sw.buf.Cap() > maxRetainedSSEBufCap {
+		t.Errorf("buffer cap after recovery event = %d, want in (0, %d]", sw.buf.Cap(), maxRetainedSSEBufCap)
+	}
+
+	// Verify all three SSE frames parse cleanly.
+	reader := startSSEReader(strings.NewReader(rw.written.String()))
+	for _, want := range []string{"small-line", oversized, "after-shrink"} {
+		ev := reader.nextEvent(t, time.Second)
+		if ev.Event != "log" {
+			t.Fatalf("event = %q, want log", ev.Event)
+		}
+		var payload dto.LogStreamEvent
+		if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+			t.Fatalf("unmarshal event: %v", err)
+		}
+		if payload.Line != want {
+			t.Errorf("line mismatch: got len=%d, want len=%d", len(payload.Line), len(want))
+		}
+	}
 }

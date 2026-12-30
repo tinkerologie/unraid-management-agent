@@ -81,17 +81,19 @@ func (dc *DockerController) ContainerLogStream(
 		ctx = context.Background()
 	}
 
-	hadClient := dc.client != nil
-	if err := dc.initClient(); err != nil {
-		return nil, err
-	}
 	dockerClient := dc.client
+	ownsClient := false
+	if dockerClient == nil {
+		var err error
+		dockerClient, err = client.New(client.FromEnv, client.WithAPIVersionNegotiation()) //nolint:staticcheck,govet // SA1019: Updating to new API in future version
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Docker client: %w", err)
+		}
+		ownsClient = true
+	}
 	cleanupClient := func() {
-		if !hadClient && dockerClient != nil {
+		if ownsClient && dockerClient != nil {
 			_ = dockerClient.Close()
-			if dc.client == dockerClient {
-				dc.client = nil
-			}
 		}
 	}
 
@@ -131,20 +133,16 @@ func (dc *DockerController) ContainerLogStream(
 		return nil, fmt.Errorf("failed to open log stream for container %s: %w", containerRef, err)
 	}
 
+	var closeFn func() error
+	if ownsClient {
+		closeFn = dockerClient.Close
+	}
+
 	return &ContainerLogStream{
 		ContainerID:   shortID(containerInfo.ID),
 		ContainerName: containerName,
 		TTY:           isTTY,
 		Reader:        reader,
-		closeFn: func() error {
-			if dockerClient == nil {
-				return nil
-			}
-			err := dockerClient.Close()
-			if dc.client == dockerClient {
-				dc.client = nil
-			}
-			return err
-		},
+		closeFn:       closeFn,
 	}, nil
 }
