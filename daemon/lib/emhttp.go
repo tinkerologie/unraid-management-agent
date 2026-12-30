@@ -322,6 +322,17 @@ func ReadStartState() string {
 	return ""
 }
 
+// IsArrayStopped reports whether the array is stopped, using the webGUI's rule:
+// fsState is exactly "Stopped". mdState is not enough, because a stopped array
+// can also report NEW_ARRAY, RECON_DISK, DISABLE_DISK or ERROR:* there. fsState
+// is nil when var.ini has no such key; only then does mdState decide.
+func IsArrayStopped(fsState *string, mdState string) bool {
+	if fsState != nil {
+		return *fsState == "Stopped"
+	}
+	return mdState == "STOPPED"
+}
+
 // IsEmhttpdAvailable checks if the emhttpd socket is available.
 func IsEmhttpdAvailable() bool {
 	info, err := os.Stat(EmhttpdSocket)

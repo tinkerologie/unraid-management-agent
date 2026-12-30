@@ -1400,8 +1400,8 @@ Get parity check history.
 Assign an assignable drive from Unraid's native `devs.ini` to a canonical stopped-array Data or Parity slot (`disk1`, `parity`, `parity2`, etc.) via `emhttpd`.
 
 - **Authentication**: Requires a **verified bearer API token** even when `ALLOW_UNAUTHENTICATED_WRITES=true`; unauthenticated callers and read-only mode are rejected with `403 Forbidden` (`Cache-Control: no-store`).
-- **Scope**: Strictly limited to `Data` and `Parity` array slots while `mdState == "STOPPED"`. Non-array slots (`Flash`, `Boot`, `Cache`) and running arrays return `409 Conflict`. Unknown slots return `404 Not Found`.
-- **Guardrails**: Occupied slots require `"force": true`; `Parity` slots require `"allow_parity": true`; `disk_id` must match an entry in live `devs.ini` verbatim.
+- **Scope**: Strictly limited to `Data` and `Parity` array slots while the array is stopped (`fsState == "Stopped"` in `var.ini`, as in the WebGUI; `mdState == "STOPPED"` only if `fsState` is absent). This includes stopped arrays whose `mdState` is `NEW_ARRAY`, `RECON_DISK`, `DISABLE_DISK`, or `ERROR:*`. Non-array slots (`Flash`, `Boot`, `Cache`) and arrays in any other state (including `Starting` and `Stopping`) return `409 Conflict`. Unknown slots return `404 Not Found`.
+- **Guardrails**: Occupied slots require `"force": true`; `Parity` slots require `"allow_parity": true`; `disk_id` must match an entry in live `devs.ini` verbatim. A parity disk smaller than an assigned data disk, or a data disk larger than an assigned parity disk, returns `409 Conflict` even with `force`; disks whose size is unknown are not compared.
 - **REST-only**: Intentionally excluded from MCP.
 
 **Request Body**:

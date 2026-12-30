@@ -118,12 +118,14 @@ type arraySlotRecord struct {
 	ID     string
 	Device string
 	Status string
+	Bytes  uint64 // Raw capacity; 0 when unknown.
 }
 
 type assignableDevRecord struct {
 	Name   string
 	Device string
 	ID     string
+	Bytes  uint64 // Raw capacity; 0 when unknown.
 }
 
 // AssignSlot validates all array-slot guardrails and assigns an assignable disk
@@ -171,15 +173,13 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 			c.mu.Unlock()
 		}()
 
+		// ArrayController start/stop take this lock too, so the state checked
+		// below cannot be changed by the agent before the update is confirmed.
 		unlockEmhttpd := lib.LockConfigFilePath(c.emhttpdSocketPath)
 		defer unlockEmhttpd()
 
-		mdState, err := c.readMDState()
-		if err != nil {
+		if err := c.requireArrayStopped(); err != nil {
 			return nil, err
-		}
-		if mdState != "STOPPED" {
-			return nil, fmt.Errorf("%w: array must be STOPPED to modify slot assignments (current state: %s)", ErrConflict, mdState)
 		}
 
 		slots, err := c.readDisksIni()
@@ -226,6 +226,9 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 					return nil, fmt.Errorf("%w: disk_id %q is already assigned to slot %q in disks.ini", ErrConflict, targetDiskID, name)
 				}
 			}
+			if err := checkParitySize(slots, slotEntry, isParity, devEntry.Bytes); err != nil {
+				return nil, err
+			}
 			fallbackDevice = devEntry.Device
 		}
 
@@ -270,6 +273,41 @@ func (c *ArraySlotController) applySlotChange(ctx context.Context, slot, targetD
 		onUpdated()
 	}
 	return resp, nil
+}
+
+// checkParitySize rejects an assignment that would leave a parity disk smaller
+// than a data disk. Disks with an unknown capacity are not compared.
+func checkParitySize(slots map[string]arraySlotRecord, target arraySlotRecord, isParity bool, newBytes uint64) error {
+	if newBytes == 0 {
+		return nil
+	}
+	for name, rec := range slots {
+		if name == target.Name || rec.ID == "" || rec.Bytes == 0 {
+			continue
+		}
+		if isParity && strings.EqualFold(rec.Type, "Data") && newBytes < rec.Bytes {
+			return fmt.Errorf("%w: parity disk (%d bytes) is smaller than data disk %q (%d bytes)", ErrConflict, newBytes, name, rec.Bytes)
+		}
+		if !isParity && strings.EqualFold(rec.Type, "Parity") && newBytes > rec.Bytes {
+			return fmt.Errorf("%w: data disk (%d bytes) is larger than parity disk %q (%d bytes)", ErrConflict, newBytes, name, rec.Bytes)
+		}
+	}
+	return nil
+}
+
+// rawDiskBytes multiplies the sectors and sector_size values of disks.ini or
+// devs.ini, as the webGUI does. It returns 0 when either is missing or invalid.
+// The size key is not used: for assigned disks it is the smaller partition size.
+func rawDiskBytes(sectors, sectorSize string) uint64 {
+	count, err := strconv.ParseUint(sectors, 10, 48)
+	if err != nil {
+		return 0
+	}
+	size, err := strconv.ParseUint(sectorSize, 10, 16)
+	if err != nil {
+		return 0
+	}
+	return count * size
 }
 
 func arraySlotRole(slotName, slotType string) string {
@@ -326,34 +364,39 @@ func readBoundedRegularIniFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-func (c *ArraySlotController) readMDState() (string, error) {
+// requireArrayStopped returns ErrConflict unless var.ini reports a stopped array.
+func (c *ArraySlotController) requireArrayStopped() error {
 	data, err := readBoundedRegularIniFile(c.varIniPath)
 	if err != nil {
-		return "", fmt.Errorf("%w: failed to read var.ini: %w", ErrUnavailable, err)
+		return fmt.Errorf("%w: failed to read var.ini: %w", ErrUnavailable, err)
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
-			continue
-		}
+	var fsState *string
+	var mdState string
+	for line := range strings.Lines(string(data)) {
 		key, val, found := strings.Cut(line, "=")
 		if !found {
 			continue
 		}
-		if strings.TrimSpace(key) == "mdState" {
-			state := strings.Trim(strings.TrimSpace(val), `"`)
-			if state == "" {
-				return "", fmt.Errorf("%w: mdState is empty in var.ini", ErrUnavailable)
-			}
-			return state, nil
+		val = strings.Trim(strings.TrimSpace(val), `"`)
+		switch strings.TrimSpace(key) {
+		case "fsState":
+			fsState = &val
+		case "mdState":
+			mdState = val
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("%w: failed to scan var.ini: %w", ErrUnavailable, err)
+	if fsState == nil && mdState == "" {
+		return fmt.Errorf("%w: fsState and mdState not found in var.ini", ErrUnavailable)
 	}
-	return "", fmt.Errorf("%w: mdState not found in var.ini", ErrUnavailable)
+	if !lib.IsArrayStopped(fsState, mdState) {
+		state := mdState
+		if fsState != nil {
+			state = *fsState
+		}
+		return fmt.Errorf("%w: array must be stopped to modify slot assignments (current state: %q)", ErrConflict, state)
+	}
+	return nil
 }
 
 func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error) {
@@ -365,9 +408,11 @@ func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error)
 	slots := make(map[string]arraySlotRecord)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	var current *arraySlotRecord
+	var sectors, sectorSize string
 
 	flush := func() {
 		if current != nil && current.Name != "" {
+			current.Bytes = rawDiskBytes(sectors, sectorSize)
 			slots[current.Name] = *current
 		}
 	}
@@ -381,6 +426,7 @@ func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error)
 			flush()
 			sectionName := strings.Trim(strings.TrimSpace(line[1:len(line)-1]), `"`)
 			current = &arraySlotRecord{Name: sectionName}
+			sectors, sectorSize = "", ""
 			continue
 		}
 		if current == nil {
@@ -410,6 +456,10 @@ func (c *ArraySlotController) readDisksIni() (map[string]arraySlotRecord, error)
 			current.Device = normalizeSlotDeviceName(val)
 		case "status":
 			current.Status = val
+		case "sectors":
+			sectors = val
+		case "sector_size":
+			sectorSize = val
 		}
 	}
 	flush()
@@ -429,9 +479,11 @@ func (c *ArraySlotController) readDevsIni() (map[string]assignableDevRecord, err
 	devs := make(map[string]assignableDevRecord)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	var current *assignableDevRecord
+	var sectors, sectorSize string
 
 	flush := func() {
 		if current != nil && current.ID != "" {
+			current.Bytes = rawDiskBytes(sectors, sectorSize)
 			devs[current.ID] = *current
 		}
 	}
@@ -445,6 +497,7 @@ func (c *ArraySlotController) readDevsIni() (map[string]assignableDevRecord, err
 			flush()
 			sectionName := strings.Trim(strings.TrimSpace(line[1:len(line)-1]), `"`)
 			current = &assignableDevRecord{Name: sectionName}
+			sectors, sectorSize = "", ""
 			continue
 		}
 		if current == nil {
@@ -465,6 +518,10 @@ func (c *ArraySlotController) readDevsIni() (map[string]assignableDevRecord, err
 			current.ID = val
 		case "device":
 			current.Device = normalizeSlotDeviceName(val)
+		case "sectors":
+			sectors = val
+		case "sector_size":
+			sectorSize = val
 		}
 	}
 	flush()
