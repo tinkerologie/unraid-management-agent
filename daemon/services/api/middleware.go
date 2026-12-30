@@ -68,6 +68,12 @@ func isAuthExempt(u *url.URL) bool {
 	return u.Path == healthPath || strings.HasPrefix(u.Path, swaggerPathPrefix)
 }
 
+// isAuthAPIPath reports whether the URL targets an /api/v1/auth/* endpoint
+// whose responses (including middleware-rejected 401/403) must carry no-store headers.
+func isAuthAPIPath(u *url.URL) bool {
+	return u != nil && strings.HasPrefix(u.Path, "/api/v1/auth/")
+}
+
 // isMCPPath reports whether the URL targets a Streamable HTTP MCP endpoint.
 func isMCPPath(u *url.URL) bool {
 	if u == nil {
@@ -207,7 +213,10 @@ func authMiddlewareWithStore(token, mcpConnectSecret string, tokenStoreFn func()
 			} else {
 				logger.Debug("Rejected unauthenticated request: %s %s", r.Method, safePath)
 			}
-			w.Header().Set("WWW-Authenticate", `Bearer realm="unraid-management-agent"`)
+			if isAuthAPIPath(r.URL) {
+				setAuthNoCacheHeaders(w)
+			}
+			w.Header().Set("WWW-Authenticate", authWWWAuthenticateHeader)
 			respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		})
 	}
@@ -437,13 +446,16 @@ const writesLockedMessage = "Write access is disabled because no API token is co
 func writeLockMiddlewareDynamic(isLocked func() bool) mux.MiddlewareFunc {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || isMCPPath(r.URL) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if isLocked == nil || !isLocked() {
 				next.ServeHTTP(w, r)
 				return
 			}
-			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || isMCPPath(r.URL) {
-				next.ServeHTTP(w, r)
-				return
+			if isAuthAPIPath(r.URL) {
+				setAuthNoCacheHeaders(w)
 			}
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": writesLockedMessage})
 		})

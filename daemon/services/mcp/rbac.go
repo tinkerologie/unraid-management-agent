@@ -244,13 +244,6 @@ func mcpRequestPrincipal(req mcp.Request) *domain.AuthPrincipal {
 	return api.MCPRequestPrincipal(extra.TokenInfo)
 }
 
-func mcpCallRequestPrincipal(req *mcp.CallToolRequest) *domain.AuthPrincipal {
-	if req == nil || req.Extra == nil || req.Extra.Header == nil {
-		return nil
-	}
-	return api.MCPRequestPrincipal(req.Extra.TokenInfo)
-}
-
 // mcpToolAllowedForPrincipal reports whether an authenticated HTTP principal
 // may list or invoke toolName. Unauthenticated requests (STDIO or ADR 0005
 // tokenless HTTP) return true here and rely on existing write-lock and
@@ -308,7 +301,10 @@ func remediationActionDomain(action string) string {
 }
 
 func checkHealthReportExecutionRBAC(req *mcp.CallToolRequest, actions []dto.ActionRef) *mcp.CallToolResult {
-	principal := mcpCallRequestPrincipal(req)
+	if req == nil {
+		return nil
+	}
+	principal := mcpRequestPrincipal(req)
 	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
 		return nil
 	}
@@ -318,18 +314,11 @@ func checkHealthReportExecutionRBAC(req *mcp.CallToolRequest, actions []dto.Acti
 		return res
 	}
 	for _, a := range actions {
-		dom := remediationActionDomain(a.Action)
-		allowed := false
-		if dom != "" {
-			allowed = principal.CanAccessOperatorDomain("system", dom)
-		} else {
-			allowed = principal.CanAccessOperatorDomain("system")
+		need := remediationActionDomain(a.Action)
+		if need == "" {
+			need = "system"
 		}
-		if !allowed {
-			need := "system"
-			if dom != "" {
-				need = dom + " or system"
-			}
+		if !principal.CanAccessOperatorDomain(need) {
 			res := textResult(fmt.Sprintf("Permission denied: executing system_health_report action %q requires operator domain %s (or admin role)", a.Action, need))
 			res.IsError = true
 			return res
@@ -341,14 +330,17 @@ func checkHealthReportExecutionRBAC(req *mcp.CallToolRequest, actions []dto.Acti
 func runbookRequiredDomains(runbookName string) []string {
 	switch runbookName {
 	case "restart_unhealthy_containers", "update_outdated_containers":
-		return []string{"docker", "system"}
+		return []string{"docker"}
 	default:
 		return []string{"system"}
 	}
 }
 
 func checkRunbookExecutionRBAC(req *mcp.CallToolRequest, runbookName string) *mcp.CallToolResult {
-	principal := mcpCallRequestPrincipal(req)
+	if req == nil {
+		return nil
+	}
+	principal := mcpRequestPrincipal(req)
 	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
 		return nil
 	}

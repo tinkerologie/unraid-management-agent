@@ -280,7 +280,7 @@ func (s *Server) Initialize() error {
 					if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(toolName, s.globalReadOnly()) == domain.PolicyHidden {
 						return nil, fmt.Errorf("unknown tool %q", toolName)
 					}
-					if principal := mcpCallRequestPrincipal(callReq); principal != nil && !mcpToolAllowedForPrincipal(toolName, principal) {
+					if principal := mcpRequestPrincipal(req); principal != nil && !mcpToolAllowedForPrincipal(toolName, principal) {
 						logger.Warning("MCP: RBAC denied tools/call %q for role=%s domains=%v", toolName, principal.Role, principal.Domains)
 						return mcpPermissionDeniedResult(toolName, principal), nil
 					}
@@ -345,9 +345,10 @@ func (s *Server) Initialize() error {
 				visibleCount := 0
 				if lr, ok := res.(*mcp.ListToolsResult); ok && lr.Tools != nil {
 					principal := mcpRequestPrincipal(req)
+					globalRO := s.globalReadOnly()
 					filtered := make([]*mcp.Tool, 0, len(lr.Tools))
 					for _, t := range lr.Tools {
-						if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(t.Name, s.globalReadOnly()) == domain.PolicyHidden {
+						if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(t.Name, globalRO) == domain.PolicyHidden {
 							continue
 						}
 						if !mcpToolAllowedForPrincipal(t.Name, principal) {

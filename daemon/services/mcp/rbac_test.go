@@ -278,6 +278,10 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create ups operator token: %v", err)
 	}
+	systemOpTok, err := store.Create(domain.CreateTokenInput{Name: "sys-op", Role: domain.AuthRoleOperator, Domains: []string{"system"}})
+	if err != nil {
+		t.Fatalf("create system operator token: %v", err)
+	}
 	unscopedOpTok, err := store.Create(domain.CreateTokenInput{Name: "ops-all", Role: domain.AuthRoleOperator})
 	if err != nil {
 		t.Fatalf("create unscoped operator token: %v", err)
@@ -289,7 +293,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 
 	const (
 		legacyToken = "legacy-admin-api-token-123456"
-		mcpSecret   = "mcp_secret_rbac_test_0123456789abcdef"
+		mcpSecret   = "mcp_secret_rbac_test_0123456789abcdef" // pragma: allowlist secret
 	)
 
 	transports := []struct {
@@ -303,14 +307,18 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 
 	for _, tr := range transports {
 		t.Run(tr.name, func(t *testing.T) {
-			ts, _, _ := mountRBACMCPTestServer(t, domain.Config{
-				APIToken:         legacyToken,
-				MCPConnectSecret: mcpSecret,
-			}, store, nil)
 			client := &http.Client{Timeout: 5 * time.Second}
-			endpoint := ts.URL + tr.path
+			newEndpoint := func(t *testing.T) string {
+				t.Helper()
+				ts, _, _ := mountRBACMCPTestServer(t, domain.Config{
+					APIToken:         legacyToken,
+					MCPConnectSecret: mcpSecret,
+				}, store, nil)
+				return ts.URL + tr.path
+			}
 
 			t.Run("read_only token filters tools/list and blocks writes", func(t *testing.T) {
+				endpoint := newEndpoint(t)
 				tools := listToolsOverHTTP(t, client, endpoint, roTok.Token, tr.stateful)
 				if !tools["get_system_info"] || !tools["list_containers"] {
 					t.Error("expected read-only monitoring tools to be visible to read_only token")
@@ -369,7 +377,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 				// Dual-mode confirm=true execution is rejected for read_only token.
 				isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, roTok.Token, tr.stateful, "system_health_report", map[string]any{
 					"confirm": true,
-					"actions": []map[string]any{{"action": "restart_container", "target": "abc123def456"}},
+					"actions": []map[string]any{{"action": "restart_container", "target": "abc123def456"}}, // pragma: allowlist secret
 				})
 				if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
 					t.Errorf("system_health_report confirm=true for read_only: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
@@ -384,6 +392,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 			})
 
 			t.Run("domain-scoped docker operator enforces domain allowlist and blocks admin tools", func(t *testing.T) {
+				endpoint := newEndpoint(t)
 				tools := listToolsOverHTTP(t, client, endpoint, dockerOpTok.Token, tr.stateful)
 				for _, wantVisible := range []string{"get_system_info", "container_action", "update_container", "prepare_community_app_install", "system_health_report", "run_runbook"} {
 					if !tools[wantVisible] {
@@ -413,17 +422,33 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 				// Dual-mode system_health_report: docker action passes RBAC, vm action is rejected.
 				isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, tr.stateful, "system_health_report", map[string]any{
 					"confirm": true,
+					"actions": []map[string]any{{"action": "stop_container", "target": "abc123def456"}}, // pragma: allowlist secret
+				})
+				if rpcErr != nil || isErr || strings.Contains(strings.ToLower(text), "permission denied") || !strings.Contains(text, `"executed": true`) {
+					t.Errorf("system_health_report with docker action should pass RBAC for docker operator: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+				}
+
+				isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, tr.stateful, "system_health_report", map[string]any{
+					"confirm": true,
 					"actions": []map[string]any{{"action": "restart_vm", "target": "win11"}},
 				})
 				if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
 					t.Errorf("system_health_report with vm action should be denied for docker operator: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
 				}
 
+				isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, tr.stateful, "system_health_report", map[string]any{
+					"confirm": true,
+					"actions": []map[string]any{{"action": "force_stop_vm", "target": "win11"}},
+				})
+				if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+					t.Errorf("system_health_report with force_stop_vm should be denied for docker operator: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+				}
+
 				// Dual-mode run_runbook: docker runbook allowed for docker operator, rejected for vm operator.
 				isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, tr.stateful, "run_runbook", map[string]any{
 					"name":    "update_outdated_containers",
 					"confirm": true,
-					"targets": []string{"abc123def456"},
+					"targets": []string{"abc123def456"}, // pragma: allowlist secret
 				})
 				if rpcErr != nil || isErr || !strings.Contains(text, `"executed": true`) {
 					t.Errorf("run_runbook docker runbook should pass RBAC for docker operator: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
@@ -438,7 +463,34 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 				}
 			})
 
+			t.Run("system-only operator cannot bypass docker/vm domain isolation via dual-mode tools", func(t *testing.T) {
+				endpoint := newEndpoint(t)
+				for _, action := range []map[string]any{
+					{"action": "stop_container", "target": "abc123def456"}, // pragma: allowlist secret
+					{"action": "force_stop_vm", "target": "win11"},
+				} {
+					isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, systemOpTok.Token, tr.stateful, "system_health_report", map[string]any{
+						"confirm": true,
+						"actions": []map[string]any{action},
+					})
+					if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+						t.Errorf("system-only operator system_health_report(%v): isErr=%v rpcErr=%v text=%q, want permission denied", action["action"], isErr, rpcErr, text)
+					}
+				}
+
+				for _, runbook := range []string{"restart_unhealthy_containers", "update_outdated_containers"} {
+					isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, systemOpTok.Token, tr.stateful, "run_runbook", map[string]any{
+						"name":    runbook,
+						"confirm": true,
+					})
+					if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+						t.Errorf("system-only operator run_runbook(%q): isErr=%v rpcErr=%v text=%q, want permission denied", runbook, isErr, rpcErr, text)
+					}
+				}
+			})
+
 			t.Run("ups domain operator can access update_ups_config but not update_ssh_settings", func(t *testing.T) {
+				endpoint := newEndpoint(t)
 				tools := listToolsOverHTTP(t, client, endpoint, upsOpTok.Token, tr.stateful)
 				if !tools["update_ups_config"] {
 					t.Error("expected update_ups_config visible to ups operator")
@@ -449,6 +501,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 			})
 
 			t.Run("unscoped operator sees all operator tools but stays blocked from all 6 admin tools", func(t *testing.T) {
+				endpoint := newEndpoint(t)
 				tools := listToolsOverHTTP(t, client, endpoint, unscopedOpTok.Token, tr.stateful)
 				for _, wantVisible := range []string{"container_action", "vm_action", "array_action", "service_action", "update_ups_config", "execute_user_script"} {
 					if !tools[wantVisible] {
@@ -475,6 +528,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 			})
 
 			t.Run("admin managed token and legacy API_TOKEN see all tools and pass RBAC for admin tools", func(t *testing.T) {
+				endpoint := newEndpoint(t)
 				for _, tc := range []struct {
 					label string
 					tok   string
@@ -507,7 +561,7 @@ func TestHTTPMCPRBACRoleAndDomainEnforcement(t *testing.T) {
 			MCPConnectSecret: mcpSecret,
 		}, store, nil)
 		client := &http.Client{Timeout: 5 * time.Second}
-		secretEndpoint := ts.URL + "/mcp/" + mcpSecret
+		secretEndpoint := ts.URL + "/mcp/" + mcpSecret // pragma: allowlist secret
 		tools := listToolsOverHTTP(t, client, secretEndpoint, "", true)
 		if !tools["get_system_info"] || !tools["container_action"] || !tools["backup_flash_drive"] {
 			t.Error("expected MCP_CONNECT_SECRET to keep ADR 0005 MCP tool access")
@@ -554,14 +608,14 @@ func TestHTTPMCPRBACMostRestrictiveIntersection(t *testing.T) {
 
 		// PolicyAllow cannot escalate read_only token on container_action or system_health_report.
 		isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, roTok.Token, false, "container_action", map[string]any{
-			"container_id": "abc123def456",
+			"container_id": "abc123def456", // pragma: allowlist secret
 			"action":       "stop",
 		})
 		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
 			t.Errorf("PolicyAllow must not escalate read_only on container_action: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
 		}
 		isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, roTok.Token, false, "system_health_report", map[string]any{
-			"actions": []map[string]any{{"action": "restart_container", "target": "abc123def456"}},
+			"actions": []map[string]any{{"action": "restart_container", "target": "abc123def456"}}, // pragma: allowlist secret
 		})
 		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
 			t.Errorf("PolicyAllow must not escalate read_only on system_health_report actions: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
@@ -594,7 +648,7 @@ func TestHTTPMCPRBACMostRestrictiveIntersection(t *testing.T) {
 
 		// PolicyReadOnly still blocks in-scope docker operator.
 		_, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, false, "update_container", map[string]any{
-			"container_id": "abc123def456",
+			"container_id": "abc123def456", // pragma: allowlist secret
 			"confirm":      true,
 		})
 		if rpcErr != nil || !strings.Contains(text, "set to read-only") {
@@ -603,7 +657,7 @@ func TestHTTPMCPRBACMostRestrictiveIntersection(t *testing.T) {
 
 		// PolicyAsk still demands confirm=true from in-scope docker operator.
 		_, text, rpcErr = callToolOverHTTP(t, client, endpoint, dockerOpTok.Token, false, "update_containers", map[string]any{
-			"containers": []string{"abc123def456"},
+			"containers": []string{"abc123def456"}, // pragma: allowlist secret
 		})
 		if rpcErr != nil || !strings.Contains(text, "Confirmation required") {
 			t.Errorf("PolicyAsk must still require confirm=true for in-scope docker operator: rpcErr=%v text=%q", rpcErr, text)
@@ -622,7 +676,7 @@ func TestHTTPMCPRBACMostRestrictiveIntersection(t *testing.T) {
 			{label: "admin", tok: adminTok.Token},
 		} {
 			_, text, rpcErr := callToolOverHTTP(t, client, endpoint, tc.tok, false, "container_action", map[string]any{
-				"container_id": "abc123def456",
+				"container_id": "abc123def456", // pragma: allowlist secret
 				"action":       "stop",
 			})
 			if rpcErr != nil || text != readOnlyBlockedMessage {
