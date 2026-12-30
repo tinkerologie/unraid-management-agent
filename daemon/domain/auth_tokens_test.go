@@ -958,13 +958,18 @@ func TestTokenStoreDefensiveErrorPaths(t *testing.T) {
 	}
 
 	// Create returns error when configDir is read-only (CreateTemp fails).
-	roDir := t.TempDir()
-	if err := os.Chmod(roDir, 0o500); err != nil {
-		t.Fatalf("chmod 0500: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
-	sRO := NewTokenStore(roDir)
-	if _, err := sRO.Create(CreateTokenInput{Name: "fail-ro", Role: AuthRoleReadOnly}); err == nil {
-		t.Fatal("Create() in read-only dir succeeded, want error")
-	}
+	t.Run("read-only configDir fails CreateTemp", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses 0500 directory permissions")
+		}
+		roDir := t.TempDir()
+		if err := os.Chmod(roDir, 0o500); err != nil {
+			t.Fatalf("chmod 0500: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+		sRO := NewTokenStore(roDir)
+		if _, err := sRO.Create(CreateTokenInput{Name: "fail-ro", Role: AuthRoleReadOnly}); err == nil {
+			t.Fatal("Create() in read-only dir succeeded, want error")
+		}
+	})
 }
