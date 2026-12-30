@@ -21,6 +21,22 @@ func NewRemediator() *Remediator {
 	return &Remediator{}
 }
 
+// OnFailRequiredDomain returns any additional canonical operator domain beyond
+// "watchdog" required to configure or trigger a health check's on_fail action.
+// Empty, "notify", and "webhook:*" actions require no extra domain ("", false, true).
+// "restart_container:*" requires "docker" ("docker", true, true). Unknown actions
+// return ("", true, false) so callers fail closed and require admin.
+func OnFailRequiredDomain(onFail string) (domainName string, requiresExtra bool, known bool) {
+	switch {
+	case onFail == "", onFail == "notify", strings.HasPrefix(onFail, "webhook:"):
+		return "", false, true
+	case strings.HasPrefix(onFail, "restart_container:"):
+		return "docker", true, true
+	default:
+		return "", true, false
+	}
+}
+
 // Execute runs the remediation action specified in the health check's OnFail field.
 // Supported actions: "notify", "restart_container:<id>", "webhook:<url>".
 func (r *Remediator) Execute(ctx context.Context, check dto.HealthCheck, result ProbeResult) error {

@@ -1,12 +1,15 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/gorilla/mux"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
 type rbacLevel uint8
@@ -366,4 +369,59 @@ func rbacMiddleware(next http.Handler) http.Handler {
 			return
 		}
 	})
+}
+
+// checkAlertChannelsRBAC enforces token domain scopes for action:// alert channels.
+// Non-admin principals must hold the canonical domain corresponding to every action
+// channel; unknown action channels fail closed and require admin.
+func checkAlertChannelsRBAC(w http.ResponseWriter, r *http.Request, channels []string) bool {
+	principal := AuthPrincipalFromContext(r.Context())
+	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
+		return true
+	}
+	for _, ch := range channels {
+		dom, isAction, known := alerting.ActionChannelRequiredDomain(ch)
+		if !isAction {
+			continue
+		}
+		if !known {
+			setAuthNoCacheHeaders(w)
+			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: unknown alert action channel requires admin role"})
+			return false
+		}
+		if !principal.CanAccessOperatorDomain(dom) {
+			setAuthNoCacheHeaders(w)
+			respondJSON(w, http.StatusForbidden, map[string]string{
+				"error": fmt.Sprintf("Forbidden: alert action channel requires operator domain %q (or admin role)", dom),
+			})
+			return false
+		}
+	}
+	return true
+}
+
+// checkWatchdogOnFailRBAC enforces token domain scopes for health check remediation
+// actions beyond the base "watchdog" domain. Unknown actions fail closed (admin-only).
+func checkWatchdogOnFailRBAC(w http.ResponseWriter, r *http.Request, onFail string) bool {
+	principal := AuthPrincipalFromContext(r.Context())
+	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
+		return true
+	}
+	dom, requiresExtra, known := watchdog.OnFailRequiredDomain(onFail)
+	if !requiresExtra {
+		return true
+	}
+	if !known {
+		setAuthNoCacheHeaders(w)
+		respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: unknown watchdog remediation action requires admin role"})
+		return false
+	}
+	if !principal.CanAccessOperatorDomain(dom) {
+		setAuthNoCacheHeaders(w)
+		respondJSON(w, http.StatusForbidden, map[string]string{
+			"error": fmt.Sprintf("Forbidden: watchdog remediation action requires operator domain %q (or admin role)", dom),
+		})
+		return false
+	}
+	return true
 }

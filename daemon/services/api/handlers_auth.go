@@ -11,6 +11,7 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -168,7 +169,7 @@ func (s *Server) handleAuthTokenCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	logger.Info("API: Created managed API token id=%s name=%q role=%s", created.Metadata.ID, created.Metadata.Name, created.Metadata.Role)
+	logger.Info("API: Created managed API token id=%s name=%q role=%s", created.Metadata.ID, lib.Redact(created.Metadata.Name), created.Metadata.Role)
 
 	respondJSON(w, http.StatusCreated, dto.CreateTokenResponse{
 		Token:     created.Token,
@@ -218,13 +219,13 @@ func (s *Server) handleAuthTokenRevoke(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, domain.ErrLastAdminToken):
 			respondWithError(w, http.StatusConflict, err.Error())
 		default:
-			logger.Error("API: Failed to revoke managed API token %s: %v", id, err)
+			logger.Error("API: Failed to revoke managed API token %s: %v", lib.Redact(id), err)
 			respondWithError(w, http.StatusInternalServerError, "Failed to revoke API token")
 		}
 		return
 	}
 
-	logger.Info("API: Revoked managed API token id=%s name=%q role=%s", meta.ID, meta.Name, meta.Role)
+	logger.Info("API: Revoked managed API token id=%s name=%q role=%s", meta.ID, lib.Redact(meta.Name), meta.Role)
 
 	respondJSON(w, http.StatusOK, dto.RevokeTokenResponse{
 		Success:   true,

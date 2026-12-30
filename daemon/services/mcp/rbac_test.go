@@ -14,7 +14,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent/llm"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent/memory"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent/tools"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/api"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
 type httpMCPResponse struct {
@@ -731,5 +738,244 @@ func TestHTTPMCPDynamicNetworkWriteLock(t *testing.T) {
 	_, text, rpcErr = callToolOverHTTP(t, client, endpoint, "", false, "update_all_containers", map[string]any{"confirm": false})
 	if rpcErr != nil || text != writesLockedBlockedMessage {
 		t.Fatalf("tokenless write tool after revocation: rpcErr=%v text=%q, want %q", rpcErr, text, writesLockedBlockedMessage)
+	}
+}
+
+func TestHTTPMCPAlertAndWatchdogActionDomainRBAC(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	alertsOnly, err := store.Create(domain.CreateTokenInput{Name: "alerts-only", Role: domain.AuthRoleOperator, Domains: []string{"alerts"}})
+	if err != nil {
+		t.Fatalf("create alerts-only: %v", err)
+	}
+	alertsVM, err := store.Create(domain.CreateTokenInput{Name: "alerts-vm", Role: domain.AuthRoleOperator, Domains: []string{"alerts", "vm"}})
+	if err != nil {
+		t.Fatalf("create alerts-vm: %v", err)
+	}
+	wdOnly, err := store.Create(domain.CreateTokenInput{Name: "wd-only", Role: domain.AuthRoleOperator, Domains: []string{"watchdog"}})
+	if err != nil {
+		t.Fatalf("create wd-only: %v", err)
+	}
+	wdDocker, err := store.Create(domain.CreateTokenInput{Name: "wd-docker", Role: domain.AuthRoleOperator, Domains: []string{"watchdog", "docker"}})
+	if err != nil {
+		t.Fatalf("create wd-docker: %v", err)
+	}
+
+	ts, apiServer, mcpServer := mountRBACMCPTestServer(t, domain.Config{}, store, nil)
+	alertStore := alerting.NewStore(t.TempDir())
+	alertEngine := alerting.NewEngine(alertStore, apiServer)
+	mcpServer.SetAlertEngine(alertEngine, alertStore)
+
+	wdStore := watchdog.NewStore(t.TempDir())
+	wdRunner := watchdog.NewRunner(wdStore)
+	mcpServer.SetWatchdog(wdRunner, wdStore)
+
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer okSrv.Close()
+	if err := wdStore.CreateCheck(dto.HealthCheck{
+		ID: "hc-docker-mcp", Name: "Docker MCP", Type: dto.HealthCheckHTTP, Target: okSrv.URL, OnFail: "restart_container:plex", Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed hc-docker-mcp: %v", err)
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	endpoint := ts.URL + "/mcp-stateless"
+
+	// alerts-only CANNOT create_alert_rule or enable_alert_template with vm/docker/unknown action channels.
+	for _, ch := range []string{"action://stop_vm/win11", "action://restart_container/plex", "action://custom/x"} {
+		isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, alertsOnly.Token, false, "create_alert_rule", map[string]any{
+			"id":         "r-" + ch,
+			"name":       "Action Rule",
+			"expression": "CPU > 90",
+			"channels":   []string{ch},
+			"enabled":    true,
+		})
+		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+			t.Errorf("alerts-only create_alert_rule(%s): isErr=%v rpcErr=%v text=%q, want permission denied", ch, isErr, rpcErr, text)
+		}
+
+		isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, alertsOnly.Token, false, "enable_alert_template", map[string]any{
+			"template_id": "tmpl-array-fill",
+			"channels":    []string{ch},
+		})
+		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+			t.Errorf("alerts-only enable_alert_template(%s): isErr=%v rpcErr=%v text=%q, want permission denied", ch, isErr, rpcErr, text)
+		}
+	}
+
+	// alerts+vm CAN create/enable vm action, but NOT docker action.
+	isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, alertsVM.Token, false, "create_alert_rule", map[string]any{
+		"id":         "r-vm-ok",
+		"name":       "Stop VM",
+		"expression": "CPU > 90",
+		"channels":   []string{"action://stop_vm/win11"},
+		"enabled":    true,
+	})
+	if rpcErr != nil || isErr || !strings.Contains(text, "created successfully") {
+		t.Errorf("alerts+vm create_alert_rule(stop_vm): isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, alertsVM.Token, false, "create_alert_rule", map[string]any{
+		"id":         "r-vm-no-docker",
+		"name":       "Restart Plex",
+		"expression": "CPU > 90",
+		"channels":   []string{"action://restart_container/plex"},
+		"enabled":    true,
+	})
+	if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+		t.Errorf("alerts+vm create_alert_rule(restart_container): isErr=%v rpcErr=%v text=%q, want permission denied", isErr, rpcErr, text)
+	}
+
+	// watchdog-only CANNOT create_health_check with restart_container/unknown or run_health_check on hc-docker-mcp.
+	for _, onFail := range []string{"restart_container:plex", "exec:reboot"} {
+		isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, wdOnly.Token, false, "create_health_check", map[string]any{
+			"id":      "hc-denied-" + onFail,
+			"name":    "Denied",
+			"type":    "http",
+			"target":  okSrv.URL,
+			"on_fail": onFail,
+			"enabled": true,
+		})
+		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+			t.Errorf("wd-only create_health_check(%s): isErr=%v rpcErr=%v text=%q, want permission denied", onFail, isErr, rpcErr, text)
+		}
+	}
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, wdOnly.Token, false, "run_health_check", map[string]any{
+		"check_id": "hc-docker-mcp",
+	})
+	if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+		t.Errorf("wd-only run_health_check(hc-docker-mcp): isErr=%v rpcErr=%v text=%q, want permission denied", isErr, rpcErr, text)
+	}
+
+	// watchdog+docker CAN create and run restart_container check.
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, wdDocker.Token, false, "create_health_check", map[string]any{
+		"id":      "hc-docker-new",
+		"name":    "Allowed Docker",
+		"type":    "http",
+		"target":  okSrv.URL,
+		"on_fail": "restart_container:plex",
+		"enabled": true,
+	})
+	if rpcErr != nil || isErr || !strings.Contains(text, "created") {
+		t.Errorf("wd+docker create_health_check: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, wdDocker.Token, false, "run_health_check", map[string]any{
+		"check_id": "hc-docker-mcp",
+	})
+	if rpcErr != nil || isErr || !strings.Contains(text, `"healthy": true`) {
+		t.Errorf("wd+docker run_health_check: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+}
+
+type mcpAgentTestState struct{}
+
+func (mcpAgentTestState) SystemJSON() (any, bool) { return map[string]string{"host": "tower"}, true }
+func (mcpAgentTestState) ArrayJSON() (any, bool)  { return map[string]string{"state": "STARTED"}, true }
+func (mcpAgentTestState) DockerJSON() (any, bool) { return []string{"plex"}, true }
+
+type mcpAgentTestDocker struct{ restarts []string }
+
+func (d *mcpAgentTestDocker) Restart(id string) error {
+	d.restarts = append(d.restarts, id)
+	return nil
+}
+
+func TestHTTPMCPAgentDomainScopeEnforcement(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	sysOnly, err := store.Create(domain.CreateTokenInput{Name: "sys-only", Role: domain.AuthRoleOperator, Domains: []string{"system"}})
+	if err != nil {
+		t.Fatalf("create sys-only: %v", err)
+	}
+	sysDocker, err := store.Create(domain.CreateTokenInput{Name: "sys-docker", Role: domain.AuthRoleOperator, Domains: []string{"system", "docker"}})
+	if err != nil {
+		t.Fatalf("create sys-docker: %v", err)
+	}
+	adminTok, err := store.Create(domain.CreateTokenInput{Name: "admin", Role: domain.AuthRoleAdmin})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+
+	ts, apiServer, mcpServer := mountRBACMCPTestServer(t, domain.Config{}, store, nil)
+	docker := &mcpAgentTestDocker{}
+	cfg := dto.DefaultAgentConfig()
+	cfg.Enabled = true
+	cfg.Autonomy[dto.RiskLow] = dto.ModeApprove
+	p := llm.NewMockProvider(
+		// 1. sys-only start session -> restart_container refused by scope (does not pause or execute)
+		&llm.ChatResponse{Text: "[]"},
+		&llm.ChatResponse{ToolCalls: []llm.ToolCall{{ID: "s1", Name: "restart_container", Args: `{"container_id":"0123456789ab"}`}}},
+		&llm.ChatResponse{Text: "Refused by scope."},
+		// 2. admin start session -> pauses for approval on restart_container
+		&llm.ChatResponse{Text: "[]"},
+		&llm.ChatResponse{ToolCalls: []llm.ToolCall{{ID: "a1", Name: "restart_container", Args: `{"container_id":"0123456789ab"}`}}},
+		&llm.ChatResponse{Text: "Restarted after approval."},
+	)
+	mem := memory.NewStore(t.TempDir(), 0)
+	mem.AddPreference(dto.AgentPreference{
+		ID:      "pref-mcp-1",
+		Kind:    dto.KindAutoApproveTool,
+		Subject: "restart_container",
+		Status:  dto.PreferencePending,
+	})
+	reg := tools.BuildDefault(mcpAgentTestState{}, docker)
+	agentSvc := agent.NewService(cfg, p, reg, agent.NewStore(t.TempDir()), mem, apiServer)
+	mcpServer.SetAgent(agentSvc)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	endpoint := ts.URL + "/mcp-stateless"
+
+	// 1. system-only starts session -> restart_container is refused, never hits Docker.
+	isErr, text, rpcErr := callToolOverHTTP(t, client, endpoint, sysOnly.Token, false, "agent_start_session", map[string]any{
+		"goal": "restart plex",
+	})
+	if rpcErr != nil || isErr || !strings.Contains(text, `"completed"`) {
+		t.Fatalf("sys-only agent_start_session: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+	if len(docker.restarts) != 0 {
+		t.Fatalf("sys-only must not restart container via MCP agent, got %v", docker.restarts)
+	}
+
+	// 2. Admin starts session -> pauses awaiting approval on restart_container.
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, adminTok.Token, false, "agent_start_session", map[string]any{
+		"goal": "restart plex",
+	})
+	if rpcErr != nil || isErr {
+		t.Fatalf("admin agent_start_session: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+	var paused dto.AgentSession
+	if err := json.Unmarshal([]byte(text), &paused); err != nil || paused.Status != dto.SessionAwaitingApproval {
+		t.Fatalf("expected awaiting_approval, got %q (err=%v)", text, err)
+	}
+
+	// 3. system-only CANNOT approve restart_container via MCP -> IsError permission error.
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, sysOnly.Token, false, "agent_approve_action", map[string]any{
+		"session_id": paused.ID,
+		"action_id":  "a1",
+		"approve":    true,
+	})
+	if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+		t.Errorf("sys-only agent_approve_action: isErr=%v rpcErr=%v text=%q, want permission denied", isErr, rpcErr, text)
+	}
+
+	// 4. system-only CANNOT confirm auto_approve_tool for restart_container via MCP -> IsError permission error.
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, sysOnly.Token, false, "agent_confirm_preference", map[string]any{
+		"preference_id": "pref-mcp-1",
+	})
+	if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+		t.Errorf("sys-only agent_confirm_preference: isErr=%v rpcErr=%v text=%q, want permission denied", isErr, rpcErr, text)
+	}
+
+	// 5. system+docker CAN approve and confirm preference.
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, sysDocker.Token, false, "agent_approve_action", map[string]any{
+		"session_id": paused.ID,
+		"action_id":  "a1",
+		"approve":    true,
+	})
+	if rpcErr != nil || isErr || len(docker.restarts) != 1 {
+		t.Fatalf("sys+docker agent_approve_action: isErr=%v rpcErr=%v restarts=%v text=%q", isErr, rpcErr, docker.restarts, text)
+	}
+	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, sysDocker.Token, false, "agent_confirm_preference", map[string]any{
+		"preference_id": "pref-mcp-1",
+	})
+	if rpcErr != nil || isErr || !strings.Contains(text, "Preference confirmed") {
+		t.Fatalf("sys+docker agent_confirm_preference: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
 	}
 }

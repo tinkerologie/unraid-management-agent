@@ -33,8 +33,13 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
     Scripts, Alerts, Watchdog, Collectors). An optional canonical `domains` allowlist drawn from 15 exact
     domain identifiers (`alerts`, `array`, `collectors`, `disks`, `docker`, `logs`, `notifications`,
     `scripts`, `services`, `settings`, `shares`, `system`, `ups`, `vm`, `watchdog`) narrows write access to
-    matching domains (`PUT /api/v1/settings/ups` accepts either `ups` or `settings`). Explicitly denied
-    `admin`-only endpoints (`403 Forbidden`).
+    matching domains (`PUT /api/v1/settings/ups` accepts either `ups` or `settings`). Delegated automation
+    paths also enforce target token domain scopes (failing closed to `admin` for unknown actions/tools):
+    alert `action://` channels require the target controller's domain (`docker` or `vm`), watchdog `on_fail`
+    remediation actions (e.g. `restart_container:*`) require the target domain (`docker`) on create, update,
+    and manual run, and embedded autonomous agent sessions bind the caller's token scope so tool execution,
+    action approval, and `auto_approve_tool` preference confirmation cannot exceed the token's permitted
+    domains. Explicitly denied `admin`-only endpoints (`403 Forbidden`).
   - `admin`: full access across all REST and MCP endpoints, including token management
     (`/api/v1/auth/tokens*`), `/boot` flash backups (`GET`/`POST /api/v1/system/flash/backup`), ADR 0007
     plugin lifecycle mutations, array slot assignment (`PUT`/`DELETE /api/v1/array/slots/{slot}`), and MCP
@@ -44,8 +49,8 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
 realm="unraid-management-agent"` on missing, invalid, expired, or revoked credentials) activates whenever
     either legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed
     token exists. When neither exists, ADR 0005's unauthenticated monitoring reads and network write-lock
-    behavior remain unchanged; both HTTP write-lock middleware and startup mDNS/MCP wiring evaluate active
-    managed tokens dynamically.
+    behavior remain unchanged; HTTP write-lock middleware, MCP write locking, and mDNS `mcp_auth=bearer|none`
+    advertisement all track managed token creation, revocation, and expiration dynamically at runtime.
   - Legacy `API_TOKEN` always authenticates as an implicit `admin` principal (`legacy: true`) and cannot be
     revoked via the token store.
   - `MCP_CONNECT_SECRET` continues authorizing only `/mcp/<secret>` per ADR 0005 with a connect-secret

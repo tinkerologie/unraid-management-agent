@@ -16,6 +16,7 @@ func (s *Service) RegisterLearningTools(reg *tools.Registry) {
 		Name:        "propose_preference",
 		Description: "Propose an operator preference for review (e.g. always auto-approve restarting a specific container). Stored PENDING — never takes effect until the operator confirms it.",
 		RiskTier:    dto.RiskReadOnly,
+		Domain:      "system",
 		Schema:      []byte(`{"type":"object","properties":{"kind":{"type":"string"},"subject":{"type":"string"},"note":{"type":"string"}},"required":["kind","subject"]}`),
 		Invoke: func(_ context.Context, argsJSON string) (string, error) {
 			var a struct {
@@ -44,6 +45,7 @@ func (s *Service) RegisterLearningTools(reg *tools.Registry) {
 		Name:        "propose_runbook",
 		Description: "Propose a named remediation runbook for operator review. Does not execute anything.",
 		RiskTier:    dto.RiskReadOnly,
+		Domain:      "system",
 		Schema:      []byte(`{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"}},"required":["name","description"]}`),
 		Invoke: func(_ context.Context, argsJSON string) (string, error) {
 			var a struct {

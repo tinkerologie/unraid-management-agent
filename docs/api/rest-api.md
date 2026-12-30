@@ -54,23 +54,23 @@ Legacy `API_TOKEN` always authenticates as an implicit `admin` principal (`legac
 
 Canonical `operator` domains (`15` exact values):
 
-| Domain          | Scope                                                                                                                              |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `docker`        | Container lifecycle, updates, autostart, networks, and Community Applications install plans                                        |
-| `vm`            | VM lifecycle, cloning, and snapshots                                                                                               |
-| `array`         | Array start/stop, parity check controls, and clear-disk-stats                                                                      |
-| `disks`         | Disk spin-up / spin-down                                                                                                           |
-| `shares`        | Share config edits and Unassigned Devices remote share mount/unmount                                                               |
-| `services`      | Transient system service start/stop/restart                                                                                        |
-| `notifications` | Notification create, archive, unarchive, and purge                                                                                 |
-| `settings`      | System settings, persistent time/NTP, SSH settings, and UPS settings (`PUT /api/v1/settings/ups` accepts `ups` or `settings`)      |
-| `ups`           | Built-in `apcupsd` UPS configuration (`PUT /api/v1/settings/ups` and MCP `update_ups_config`)                                      |
-| `system`        | Reboot/shutdown, fan control, CPU governor, kernel tuning, plugin update refresh, MQTT publish/test, and autonomous agent sessions |
-| `scripts`       | User Scripts execution                                                                                                             |
-| `alerts`        | Alert rule/template management                                                                                                     |
-| `watchdog`      | Health check management and execution                                                                                              |
-| `collectors`    | Runtime collector enable/disable and interval updates                                                                              |
-| `logs`          | Reserved canonical domain (all current log endpoints are `GET` / `read_only`)                                                      |
+| Domain          | Scope                                                                                                                                                                                                                                                             |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `docker`        | Container lifecycle, updates, autostart, networks, and Community Applications install plans                                                                                                                                                                       |
+| `vm`            | VM lifecycle, cloning, and snapshots                                                                                                                                                                                                                              |
+| `array`         | Array start/stop, parity check controls, and clear-disk-stats                                                                                                                                                                                                     |
+| `disks`         | Disk spin-up / spin-down                                                                                                                                                                                                                                          |
+| `shares`        | Share config edits and Unassigned Devices remote share mount/unmount                                                                                                                                                                                              |
+| `services`      | Transient system service start/stop/restart                                                                                                                                                                                                                       |
+| `notifications` | Notification create, archive, unarchive, and purge                                                                                                                                                                                                                |
+| `settings`      | System settings, persistent time/NTP, SSH settings, and UPS settings (`PUT /api/v1/settings/ups` accepts `ups` or `settings`)                                                                                                                                     |
+| `ups`           | Built-in `apcupsd` UPS configuration (`PUT /api/v1/settings/ups` and MCP `update_ups_config`)                                                                                                                                                                     |
+| `system`        | Reboot/shutdown, fan control, CPU governor, kernel tuning, plugin update refresh, MQTT publish/test, and autonomous agent sessions (mutating agent tools, approvals, and `auto_approve_tool` confirmations also require each tool's target domain, e.g. `docker`) |
+| `scripts`       | User Scripts execution                                                                                                                                                                                                                                            |
+| `alerts`        | Alert rule/template management (`action://` channels also require the target domain, e.g. `docker` or `vm`, or `admin` for unknown actions)                                                                                                                       |
+| `watchdog`      | Health check management and execution (`on_fail` remediation actions such as `restart_container:*` also require the target domain, e.g. `docker`, or `admin` for unknown actions)                                                                                 |
+| `collectors`    | Runtime collector enable/disable and interval updates                                                                                                                                                                                                             |
+| `logs`          | Reserved canonical domain (all current log endpoints are `GET` / `read_only`)                                                                                                                                                                                     |
 
 ### Token Management & Principal Inspection Endpoints
 

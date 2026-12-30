@@ -932,3 +932,55 @@ func TestWriteLockMiddlewareSkipsLockCheckForSafeMethodsAndMCP(t *testing.T) {
 	}
 	assertNoStoreHeaders(t, rr)
 }
+
+func TestAuthTokenNameSecretsRedactedInLogs(t *testing.T) {
+	const (
+		legacyToken = "legacy-admin-name-redact-token-123456"
+		leakedTok   = "uma_leaked_in_name_1234567890abcdef" // pragma: allowlist secret
+	)
+
+	var logBuf bytes.Buffer
+	origWriter := log.Writer()
+	origLevel := logger.GetLevel()
+	log.SetOutput(&logBuf)
+	logger.SetLevel(logger.LevelInfo)
+	t.Cleanup(func() {
+		logger.SetLevel(origLevel)
+		log.SetOutput(origWriter)
+	})
+
+	server, _, _ := newAuthTestServer(t, domain.Config{APIToken: legacyToken}, true)
+
+	payload, err := json.Marshal(dto.CreateTokenRequest{
+		Name: "oops " + leakedTok,
+		Role: "read_only",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rrCreate := doAuthRequest(server, http.MethodPost, "/api/v1/auth/tokens", legacyToken, string(payload))
+	if rrCreate.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, want 201 (body=%s)", rrCreate.Code, rrCreate.Body.String())
+	}
+	var created dto.CreateTokenResponse
+	if err := json.Unmarshal(rrCreate.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	rrRevoke := doAuthRequest(server, http.MethodDelete, "/api/v1/auth/tokens/"+created.ID, legacyToken, "")
+	if rrRevoke.Code != http.StatusOK {
+		t.Fatalf("revoke status = %d, want 200 (body=%s)", rrRevoke.Code, rrRevoke.Body.String())
+	}
+
+	captured := logBuf.String()
+	if !strings.Contains(captured, "Created managed API token") || !strings.Contains(captured, "Revoked managed API token") {
+		t.Fatalf("expected create and revoke audit logs to be captured, got: %s", captured)
+	}
+	if strings.Contains(captured, leakedTok) {
+		t.Errorf("agent logs leaked raw secret embedded in token name: %s", captured)
+	}
+	if !strings.Contains(captured, "[REDACTED]") {
+		t.Errorf("expected redacted placeholder in token audit logs, got: %s", captured)
+	}
+}

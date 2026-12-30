@@ -279,6 +279,7 @@ type TokenStore struct {
 	filePath      string
 	records       []tokenRecord
 	lastPersisted map[string]time.Time
+	onChange      func()
 	nowFn         func() time.Time
 	chmodFn       func(*os.File, os.FileMode) error
 	syncFileFn    func(*os.File) error
@@ -304,6 +305,45 @@ func (s *TokenStore) now() time.Time {
 		return s.nowFn().UTC()
 	}
 	return time.Now().UTC()
+}
+
+// SetOnChange registers a callback invoked outside all TokenStore locks after
+// a token is successfully created or revoked. Passing nil clears the callback.
+func (s *TokenStore) SetOnChange(fn func()) {
+	s.mu.Lock()
+	s.onChange = fn
+	s.mu.Unlock()
+}
+
+func (s *TokenStore) notifyOnChange() {
+	s.mu.RLock()
+	fn := s.onChange
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// NextExpiration returns the earliest future expiration timestamp among all
+// active (non-revoked, non-expired) managed tokens.
+func (s *TokenStore) NextExpiration() (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := s.now()
+	var earliest time.Time
+	found := false
+	for i := range s.records {
+		rec := &s.records[i]
+		if rec.ExpiresAt == nil || !rec.isActive(now) {
+			continue
+		}
+		if !found || rec.ExpiresAt.Before(earliest) {
+			earliest = *rec.ExpiresAt
+			found = true
+		}
+	}
+	return earliest, found
 }
 
 // Load reads persisted token records from disk. A missing file starts cleanly with zero tokens.
@@ -400,6 +440,13 @@ func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
 		return nil, err
 	}
 
+	changed := false
+	defer func() {
+		if changed {
+			s.notifyOnChange()
+		}
+	}()
+
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
@@ -459,6 +506,7 @@ func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
 	s.mu.Lock()
 	s.records = append(s.records, rec)
 	s.mu.Unlock()
+	changed = true
 
 	return &CreatedToken{
 		Token:    plaintext,
@@ -612,6 +660,13 @@ func (s *TokenStore) recordLastUsed(id string, now time.Time) {
 // false and revoking this token would remove the last active non-expired admin
 // token, ErrLastAdminToken is returned without mutating the store.
 func (s *TokenStore) Revoke(id string, legacyAPITokenConfigured bool) (*TokenMetadata, error) {
+	changed := false
+	defer func() {
+		if changed {
+			s.notifyOnChange()
+		}
+	}()
+
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 
@@ -665,6 +720,7 @@ func (s *TokenStore) Revoke(id string, legacyAPITokenConfigured bool) (*TokenMet
 	}
 	meta := s.records[idx].metadata()
 	s.mu.Unlock()
+	changed = true
 
 	return &meta, nil
 }

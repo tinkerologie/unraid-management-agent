@@ -9069,6 +9069,15 @@ const docTemplate = `{
                 "answer": {
                     "type": "string"
                 },
+                "auth_domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "auth_role": {
+                    "type": "string"
+                },
                 "ended_at": {
                     "type": "string"
                 },

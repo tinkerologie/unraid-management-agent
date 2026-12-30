@@ -11,6 +11,9 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
 // TestRBACRoutePolicyCoversAllRoutes ensures every registered REST route has an
@@ -543,4 +546,300 @@ func TestRBACMiddlewareFailClosedAndDefenseInDepth(t *testing.T) {
 			t.Fatalf("unexpected REST principal: %+v", captured)
 		}
 	})
+}
+
+func TestRESTAlertActionChannelsEnforceDomainRBAC(t *testing.T) {
+	dir := t.TempDir()
+	tokenStore := domain.NewTokenStore(dir)
+
+	alertsOnly, err := tokenStore.Create(domain.CreateTokenInput{
+		Name:    "alerts-only",
+		Role:    domain.AuthRoleOperator,
+		Domains: []string{"alerts"},
+	})
+	if err != nil {
+		t.Fatalf("create alerts-only token: %v", err)
+	}
+	alertsVM, err := tokenStore.Create(domain.CreateTokenInput{
+		Name:    "alerts-vm",
+		Role:    domain.AuthRoleOperator,
+		Domains: []string{"alerts", "vm"},
+	})
+	if err != nil {
+		t.Fatalf("create alerts-vm token: %v", err)
+	}
+	adminTok, err := tokenStore.Create(domain.CreateTokenInput{
+		Name: "admin",
+		Role: domain.AuthRoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create admin token: %v", err)
+	}
+
+	server := NewServer(&domain.Context{
+		Config: domain.Config{Port: 8043, WebSocketDisabled: true},
+	})
+	t.Cleanup(server.Stop)
+	server.SetTokenStore(tokenStore)
+
+	alertStore := alerting.NewStore(t.TempDir())
+	alertEngine := alerting.NewEngine(alertStore, server)
+	server.SetAlertEngine(alertEngine, alertStore)
+
+	// Seed a baseline rule with a safe channel and an admin-created docker action rule.
+	if err := alertStore.CreateRule(dto.AlertRule{
+		ID: "safe-rule", Name: "Safe", Expression: "CPU > 90", Severity: "warning",
+		Channels: []string{"unraid"}, Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed safe rule: %v", err)
+	}
+	if err := alertStore.CreateRule(dto.AlertRule{
+		ID: "admin-docker-rule", Name: "Admin Docker", Expression: "CPU > 99", Severity: "warning",
+		Channels: []string{"action://restart_container/plex"}, Enabled: false,
+	}); err != nil {
+		t.Fatalf("seed admin docker rule: %v", err)
+	}
+
+	doJSON := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rr := httptest.NewRecorder()
+		server.GetRouter().ServeHTTP(rr, req)
+		return rr
+	}
+
+	// alerts-only CANNOT create/update/enable rules with vm, docker, or unknown action channels.
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{
+			name:   "create vm action",
+			method: http.MethodPost,
+			path:   "/api/v1/alerts/rules",
+			body:   `{"id":"r-vm","name":"Stop VM","expression":"CPU > 90","channels":["action://stop_vm/win11"],"enabled":true}`,
+		},
+		{
+			name:   "create docker action",
+			method: http.MethodPost,
+			path:   "/api/v1/alerts/rules",
+			body:   `{"id":"r-docker","name":"Restart Plex","expression":"CPU > 90","channels":["action://restart_container/plex"],"enabled":true}`,
+		},
+		{
+			name:   "create unknown action fails closed",
+			method: http.MethodPost,
+			path:   "/api/v1/alerts/rules",
+			body:   `{"id":"r-unk","name":"Unknown","expression":"CPU > 90","channels":["action://unknown_op/x"],"enabled":true}`,
+		},
+		{
+			name:   "update safe rule to add docker action",
+			method: http.MethodPut,
+			path:   "/api/v1/alerts/rules/safe-rule",
+			body:   `{"name":"Safe","expression":"CPU > 90","channels":["action://restart_container/plex"],"enabled":true}`,
+		},
+		{
+			name:   "update admin docker rule keeping docker action",
+			method: http.MethodPut,
+			path:   "/api/v1/alerts/rules/admin-docker-rule",
+			body:   `{"name":"Admin Docker","expression":"CPU > 1","channels":["action://restart_container/plex"],"enabled":true}`,
+		},
+		{
+			name:   "enable template with vm action",
+			method: http.MethodPost,
+			path:   "/api/v1/alerts/templates/tmpl-array-fill/enable",
+			body:   `{"channels":["action://stop_vm/win11"]}`,
+		},
+		{
+			name:   "enable template with docker action",
+			method: http.MethodPost,
+			path:   "/api/v1/alerts/templates/tmpl-array-fill/enable",
+			body:   `{"channels":["action://restart_container/plex"]}`,
+		},
+	} {
+		t.Run("alerts-only denied: "+tc.name, func(t *testing.T) {
+			rr := doJSON(tc.method, tc.path, alertsOnly.Token, tc.body)
+			if rr.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+		})
+	}
+
+	// alerts-only CAN create a normal notification rule.
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/rules", alertsOnly.Token,
+		`{"id":"r-notify","name":"Notify","expression":"CPU > 90","channels":["unraid"],"enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("alerts-only unraid rule status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// alerts+vm CAN create/update/enable a VM action rule, but STILL CANNOT create a docker action rule or unknown action.
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/rules", alertsVM.Token,
+		`{"id":"r-vm-ok","name":"Stop VM","expression":"CPU > 90","channels":["action://stop_vm/win11"],"enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("alerts+vm stop_vm rule status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPut, "/api/v1/alerts/rules/r-vm-ok", alertsVM.Token,
+		`{"name":"Restart VM","expression":"CPU > 95","channels":["action://restart_vm/win11"],"enabled":true}`); rr.Code != http.StatusOK {
+		t.Fatalf("alerts+vm update vm rule status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/templates/tmpl-array-fill/enable", alertsVM.Token,
+		`{"channels":["action://stop_vm/win11"]}`); rr.Code != http.StatusOK {
+		t.Fatalf("alerts+vm enable template vm action status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/rules", alertsVM.Token,
+		`{"id":"r-vm-no-docker","name":"Restart Plex","expression":"CPU > 90","channels":["action://restart_container/plex"],"enabled":true}`); rr.Code != http.StatusForbidden {
+		t.Errorf("alerts+vm docker action status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/rules", alertsVM.Token,
+		`{"id":"r-vm-no-unk","name":"Unknown","expression":"CPU > 90","channels":["action://custom/x"],"enabled":true}`); rr.Code != http.StatusForbidden {
+		t.Errorf("alerts+vm unknown action status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// Admin CAN create any action channel (including unknown/future ones).
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/rules", adminTok.Token,
+		`{"id":"r-admin-ok","name":"Admin Action","expression":"CPU > 90","channels":["action://restart_container/plex"],"enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("admin docker action status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
+}
+
+func TestRESTWatchdogOnFailEnforcesDomainRBAC(t *testing.T) {
+	tokenStore := domain.NewTokenStore(t.TempDir())
+
+	wdOnly, err := tokenStore.Create(domain.CreateTokenInput{
+		Name:    "wd-only",
+		Role:    domain.AuthRoleOperator,
+		Domains: []string{"watchdog"},
+	})
+	if err != nil {
+		t.Fatalf("create wd-only token: %v", err)
+	}
+	wdDocker, err := tokenStore.Create(domain.CreateTokenInput{
+		Name:    "wd-docker",
+		Role:    domain.AuthRoleOperator,
+		Domains: []string{"watchdog", "docker"},
+	})
+	if err != nil {
+		t.Fatalf("create wd-docker token: %v", err)
+	}
+	adminTok, err := tokenStore.Create(domain.CreateTokenInput{
+		Name: "admin",
+		Role: domain.AuthRoleAdmin,
+	})
+	if err != nil {
+		t.Fatalf("create admin token: %v", err)
+	}
+
+	server := NewServer(&domain.Context{
+		Config: domain.Config{Port: 8043, WebSocketDisabled: true},
+	})
+	t.Cleanup(server.Stop)
+	server.SetTokenStore(tokenStore)
+
+	wdStore := watchdog.NewStore(t.TempDir())
+	wdRunner := watchdog.NewRunner(wdStore)
+	server.SetWatchdog(wdRunner, wdStore)
+
+	// Seed a safe notify check and an admin-created restart_container check.
+	if err := wdStore.CreateCheck(dto.HealthCheck{
+		ID: "hc-safe", Name: "Safe", Type: dto.HealthCheckTCP, Target: "127.0.0.1:1", OnFail: "notify", Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed hc-safe: %v", err)
+	}
+	if err := wdStore.CreateCheck(dto.HealthCheck{
+		ID: "hc-docker", Name: "Docker Check", Type: dto.HealthCheckTCP, Target: "127.0.0.1:1", OnFail: "restart_container:plex", Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed hc-docker: %v", err)
+	}
+
+	doJSON := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rr := httptest.NewRecorder()
+		server.GetRouter().ServeHTTP(rr, req)
+		return rr
+	}
+
+	// watchdog-only CANNOT create/update/run a check with restart_container or unknown on_fail.
+	for _, tc := range []struct {
+		name   string
+		method string
+		path   string
+		body   string
+	}{
+		{
+			name:   "create restart_container",
+			method: http.MethodPost,
+			path:   "/api/v1/healthchecks",
+			body:   `{"id":"hc-new","name":"Plex","type":"tcp","target":"127.0.0.1:32400","on_fail":"restart_container:plex","enabled":true}`,
+		},
+		{
+			name:   "create unknown on_fail fails closed",
+			method: http.MethodPost,
+			path:   "/api/v1/healthchecks",
+			body:   `{"id":"hc-unk","name":"Unknown","type":"tcp","target":"127.0.0.1:32400","on_fail":"exec:reboot","enabled":true}`,
+		},
+		{
+			name:   "update safe check to restart_container",
+			method: http.MethodPut,
+			path:   "/api/v1/healthchecks/hc-safe",
+			body:   `{"name":"Safe","type":"tcp","target":"127.0.0.1:1","on_fail":"restart_container:plex","enabled":true}`,
+		},
+		{
+			name:   "run saved restart_container check",
+			method: http.MethodPost,
+			path:   "/api/v1/healthchecks/hc-docker/run",
+			body:   ``,
+		},
+	} {
+		t.Run("watchdog-only denied: "+tc.name, func(t *testing.T) {
+			rr := doJSON(tc.method, tc.path, wdOnly.Token, tc.body)
+			if rr.Code != http.StatusForbidden {
+				t.Errorf("status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+			}
+			if got := rr.Header().Get("Cache-Control"); got != "no-store" {
+				t.Errorf("Cache-Control = %q, want no-store", got)
+			}
+		})
+	}
+
+	// watchdog-only CAN create/run a notify or webhook check.
+	if rr := doJSON(http.MethodPost, "/api/v1/healthchecks", wdOnly.Token,
+		`{"id":"hc-notify-ok","name":"Notify","type":"tcp","target":"127.0.0.1:1","on_fail":"notify","enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("watchdog-only notify check status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// watchdog+docker CAN create, update, and run restart_container check, but NOT unknown on_fail.
+	if rr := doJSON(http.MethodPost, "/api/v1/healthchecks", wdDocker.Token,
+		`{"id":"hc-docker-ok","name":"Plex OK","type":"tcp","target":"127.0.0.1:1","on_fail":"restart_container:plex","enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("watchdog+docker create status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPut, "/api/v1/healthchecks/hc-docker-ok", wdDocker.Token,
+		`{"name":"Plex OK Updated","type":"tcp","target":"127.0.0.1:1","on_fail":"restart_container:plex","enabled":true}`); rr.Code != http.StatusOK {
+		t.Fatalf("watchdog+docker update status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	// Run against a fast-succeeding local TCP listener so remediation isn't triggered, proving RBAC allowed it.
+	ln, err := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })), error(nil)
+	defer ln.Close()
+	if err := wdStore.CreateCheck(dto.HealthCheck{
+		ID: "hc-docker-http", Name: "HTTP OK", Type: dto.HealthCheckHTTP, Target: ln.URL, OnFail: "restart_container:plex", Enabled: true,
+	}); err != nil {
+		t.Fatalf("seed hc-docker-http: %v", err)
+	}
+	if rr := doJSON(http.MethodPost, "/api/v1/healthchecks/hc-docker-http/run", wdDocker.Token, ""); rr.Code != http.StatusOK {
+		t.Fatalf("watchdog+docker run status = %d, want 200 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if rr := doJSON(http.MethodPost, "/api/v1/healthchecks", wdDocker.Token,
+		`{"id":"hc-docker-unk","name":"Unknown","type":"tcp","target":"127.0.0.1:1","on_fail":"exec:reboot","enabled":true}`); rr.Code != http.StatusForbidden {
+		t.Errorf("watchdog+docker unknown on_fail status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// Admin CAN create any check.
+	if rr := doJSON(http.MethodPost, "/api/v1/healthchecks", adminTok.Token,
+		`{"id":"hc-admin-ok","name":"Admin Check","type":"tcp","target":"127.0.0.1:1","on_fail":"restart_container:plex","enabled":true}`); rr.Code != http.StatusCreated {
+		t.Fatalf("admin create status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
+	}
 }

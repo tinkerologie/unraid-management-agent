@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -112,6 +113,17 @@ func (o *Orchestrator) Run() error {
 	// (e.g. Home Assistant) can auto-discover it. Best-effort and optional.
 	if o.ctx.DiscoveryConfig.Enabled {
 		o.initializeDiscovery(ctx)
+		if o.discoveryService != nil && o.tokenStore != nil {
+			svc := o.discoveryService
+			wg.Go(func() {
+				defer func() {
+					if r := recover(); r != nil {
+						logger.LogPanicWithStack("Discovery auth watcher goroutine", r)
+					}
+				}()
+				o.watchDiscoveryAuth(ctx, svc)
+			})
+		}
 	}
 
 	// Initialize the MCP server for both Streamable HTTP transports
@@ -608,6 +620,68 @@ func (o *Orchestrator) initializeDiscovery(ctx context.Context) {
 		return
 	}
 	o.discoveryService = svc
+}
+
+// watchDiscoveryAuth keeps mDNS mcp_auth=bearer|none synchronized with runtime
+// managed token creations, revocations, and expirations.
+func (o *Orchestrator) watchDiscoveryAuth(ctx context.Context, svc *discovery.Service) {
+	if svc == nil || o.tokenStore == nil {
+		return
+	}
+
+	changed := make(chan struct{}, 1)
+	o.tokenStore.SetOnChange(func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})
+	defer o.tokenStore.SetOnChange(nil)
+
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
+
+	syncState := func() {
+		stopTimer()
+		authEnabled := o.ctx.AuthEnabled(o.tokenStore.HasActiveTokens())
+		svc.SetAuthEnabled(authEnabled)
+		if strings.TrimSpace(o.ctx.APIToken) == "" {
+			if nextExp, ok := o.tokenStore.NextExpiration(); ok {
+				wait := max(time.Until(nextExp)+50*time.Millisecond, 10*time.Millisecond)
+				timer = time.NewTimer(wait)
+				timerCh = timer.C
+			}
+		}
+	}
+
+	syncState()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+			syncState()
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
+			syncState()
+		}
+	}
 }
 
 // initializeMQTT sets up the MQTT client and starts publishing events.

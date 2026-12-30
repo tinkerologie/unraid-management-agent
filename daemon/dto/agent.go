@@ -154,6 +154,9 @@ const (
 	PreferenceActive  PreferenceStatus = "active"
 )
 
+// KindAutoApproveTool is the preference kind that auto-approves a named tool.
+const KindAutoApproveTool = "auto_approve_tool"
+
 // AgentPreference is a learned, suggest-not-mutate operator preference.
 type AgentPreference struct {
 	ID      string           `json:"id"`
@@ -178,4 +181,6 @@ type AgentSession struct {
 	PendingApproval *ApprovalRequest   `json:"pending_approval,omitempty"`
 	Transcript      []AgentMessage     `json:"transcript,omitempty"`
 	Plan            []PlanStep         `json:"plan,omitempty"`
+	AuthRole        string             `json:"auth_role,omitempty"`
+	AuthDomains     []string           `json:"auth_domains,omitempty"`
 }

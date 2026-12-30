@@ -251,7 +251,7 @@ func TestLoopForbidTierRefusesToolCall(t *testing.T) {
 			svc := NewService(cfg, p, tools.BuildDefault(fakeState{}, docker), NewStore(t.TempDir()), mem, nil)
 			if tc.autoPreference {
 				mem.AddPreference(dto.AgentPreference{ID: "p1", Kind: "auto_approve_tool", Subject: toolName, Status: dto.PreferencePending})
-				if err := svc.ConfirmPreference("p1"); err != nil {
+				if err := svc.ConfirmPreference(context.Background(), "p1"); err != nil {
 					t.Fatalf("confirm preference: %v", err)
 				}
 			}
