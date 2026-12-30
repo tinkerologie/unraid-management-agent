@@ -16,6 +16,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -108,6 +109,12 @@ func redactMCPPath(path string) string {
 	return path
 }
 
+// redactLogPath redacts both /mcp/<secret> segments and any standalone uma_ tokens
+// that a misconfigured client may accidentally include in a request URL path.
+func redactLogPath(path string) string {
+	return lib.Redact(redactMCPPath(path))
+}
+
 // mcpRejectionLogLimiter rate-limits info-level MCP rejection logs so a
 // misconfigured polling client cannot flood the log file.
 var mcpRejectionLogLimiter = rate.NewLimiter(rate.Every(5*time.Second), 5)
@@ -193,7 +200,7 @@ func authMiddlewareWithStore(token, mcpConnectSecret string, tokenStoreFn func()
 				}
 			}
 
-			safePath := redactMCPPath(r.URL.Path)
+			safePath := redactLogPath(r.URL.Path)
 			if isMCPPath(r.URL) {
 				RecordMCPConnectionEvent("auth_rejected")
 				logMCPRejection("auth", r.Method, safePath)
@@ -259,7 +266,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		logger.Debug("%s %s %d %v", r.Method, redactMCPPath(r.URL.Path), rec.status, time.Since(start))
+		logger.Debug("%s %s %d %v", r.Method, redactLogPath(r.URL.Path), rec.status, time.Since(start))
 	})
 }
 
@@ -409,7 +416,7 @@ func rateLimitMiddleware(p *perClientRateLimiter) mux.MiddlewareFunc {
 			if !p.allow(key) {
 				// Log rejections so clients hitting the limit are diagnosable;
 				// rate-limited requests short-circuit before loggingMiddleware.
-				logger.Debug("Rate limit exceeded for client %s: %s %s", key, r.Method, redactMCPPath(r.URL.Path))
+				logger.Debug("Rate limit exceeded for client %s: %s %s", key, r.Method, redactLogPath(r.URL.Path))
 				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 				return
 			}

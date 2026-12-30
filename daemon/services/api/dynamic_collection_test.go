@@ -698,6 +698,8 @@ var routesWithoutCollectors = map[string]bool{
 	"/api/v1/community-applications/{reference}":           true,
 	"/api/v1/community-applications/install-attempts/{id}": true,
 
+	"/api/v1/auth/me":                     true,
+	"/api/v1/auth/tokens":                 true,
 	"/api/v1/health":                      true,
 	"/api/v1/diagnostics/self-test":       true,
 	"/api/v1/capabilities":                true,

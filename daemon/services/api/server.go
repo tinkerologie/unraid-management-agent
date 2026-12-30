@@ -265,6 +265,12 @@ func (s *Server) setupRoutes() {
 
 	api := s.router.PathPrefix("/api/v1").Subrouter()
 
+	// Authentication endpoints
+	api.HandleFunc("/auth/me", s.handleAuthMe).Methods(http.MethodGet)
+	api.HandleFunc("/auth/tokens", s.handleAuthTokensList).Methods(http.MethodGet)
+	api.HandleFunc("/auth/tokens", s.handleAuthTokenCreate).Methods(http.MethodPost)
+	api.HandleFunc("/auth/tokens/{id}", s.handleAuthTokenRevoke).Methods(http.MethodDelete)
+
 	// Health check
 	api.HandleFunc("/health", s.handleHealth).Methods("GET")
 	api.HandleFunc("/health/report", s.handleHealthReport).Methods("GET")
