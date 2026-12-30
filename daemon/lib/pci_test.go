@@ -203,6 +203,8 @@ func TestParseLspciRecord(t *testing.T) {
 		{"numeric class", `0000:00:04.0 "Class 0380" "Intel Corporation" "Device 0002"`, true, "Class 0380"},
 		{"audio device with Display in device name", `0000:03:00.1 "Audio device" "Advanced Micro Devices, Inc. [AMD/ATI]" "Navi 31 HDMI/DP Audio [Display Audio]"`, true, "Audio device"},
 		{"VGA only in subsystem fields", `0000:00:1f.4 "SMBus" "Intel Corporation" "Device 7f23" -r10 "VGA Corp" "VGA compatible controller"`, true, "SMBus"},
+		{"Intel VMD domain", `10000:e1:00.0 "Non-Volatile memory controller" "Intel Corporation" "Device 0a54"`, true, "Non-Volatile memory controller"},
+		{"domain longer than 32 bits", `100000000:e1:00.0 "Non-Volatile memory controller" "Intel Corporation" "Device 0a54"`, false, ""},
 		{"empty line", "", false, ""},
 		{"fewer than three quoted fields", `0000:00:02.0 "VGA compatible controller" "Intel Corporation"`, false, ""},
 		{"unterminated quote", `0000:00:02.0 "VGA compatible controller" "Intel Corporation" "Arc`, false, ""},

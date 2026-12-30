@@ -443,6 +443,10 @@ func TestOwningPCIFunction(t *testing.T) {
 	if got := owningPCIFunction(filepath.Join(s.root, "a")); got != "0000:03:00.0" {
 		t.Errorf("phy = %q", got)
 	}
+	s.link("vmd", s.mkdir("devices/pci0000:00/0000:00:0e.0/pci10000:e0/10000:e1:00.0"))
+	if got := owningPCIFunction(filepath.Join(s.root, "vmd")); got != "10000:e1:00.0" {
+		t.Errorf("vmd = %q", got)
+	}
 	if got := owningPCIFunction(filepath.Join(s.root, "b")); got != "" {
 		t.Errorf("platform = %q", got)
 	}

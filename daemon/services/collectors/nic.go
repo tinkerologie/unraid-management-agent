@@ -25,7 +25,8 @@ const (
 
 var (
 	// pciAddressRe matches a PCI function address (domain:bus:device.function).
-	pciAddressRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
+	// Domains have at least four digits; Intel VMD domains start at 10000.
+	pciAddressRe = regexp.MustCompile(`^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	// representorPortRe matches the phys_port_name of switchdev VF/SF representors
 	// ("pf0vf1", "c1pf0sf2"), which share the PF's PCI device but are not ports.
 	representorPortRe = regexp.MustCompile(`pf\d+(vf|sf)\d+`)

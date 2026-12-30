@@ -4414,10 +4414,10 @@ Create a pure-Go ZIP archive of `/boot` and atomically save it with `0600` permi
 }
 ```
 
-| Field               | Type    | Required | Description                                                                           |
-| ------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
-| `destination_dir`   | string  | Yes      | Existing directory whose symlink-resolved canonical path lies strictly inside `/mnt/` |
-| `compression_level` | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate; defaults to `6`)            |
+| Field               | Type    | Required | Description                                                                                                                                                    |
+| ------------------- | ------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `destination_dir`   | string  | Yes      | Existing directory whose symlink-resolved canonical path lies strictly inside `/mnt/` on a mounted, persistent filesystem (not `tmpfs`, `ramfs`, or `overlay`) |
+| `compression_level` | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate; defaults to `6`)                                                                                     |
 
 **Response (200 OK)**:
 
@@ -4434,16 +4434,16 @@ Create a pure-Go ZIP archive of `/boot` and atomically save it with `0600` permi
 
 **Status Codes**:
 
-| Code  | Meaning                                                                         |
-| ----- | ------------------------------------------------------------------------------- |
-| `200` | Backup archive saved atomically and verified; returns metadata JSON             |
-| `400` | Invalid JSON, invalid `compression_level`, or `destination_dir` outside `/mnt/` |
-| `401` | Missing or invalid bearer token when `API_TOKEN` is configured                  |
-| `403` | No verified bearer `API_TOKEN` configured or agent is in read-only mode         |
-| `409` | Another flash backup is already in progress (shared single-flight lock)         |
-| `413` | Request body exceeds maximum size                                               |
-| `503` | `/boot` is missing or unreadable                                                |
-| `507` | Destination available space (`statfs`) is below 1.5x the included `/boot` size  |
+| Code  | Meaning                                                                                                           |
+| ----- | ----------------------------------------------------------------------------------------------------------------- |
+| `200` | Backup archive saved atomically and verified; returns metadata JSON                                               |
+| `400` | Invalid JSON, invalid `compression_level`, or `destination_dir` outside `/mnt/` or not on a persistent filesystem |
+| `401` | Missing or invalid bearer token when `API_TOKEN` is configured                                                    |
+| `403` | No verified bearer `API_TOKEN` configured or agent is in read-only mode                                           |
+| `409` | Another flash backup is already in progress (shared single-flight lock)                                           |
+| `413` | Request body exceeds maximum size                                                                                 |
+| `503` | `/boot` is missing or unreadable                                                                                  |
+| `507` | Destination available space (`statfs`) is below 1.5x the included `/boot` size                                    |
 
 **Example**:
 

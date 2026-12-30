@@ -191,9 +191,10 @@ func readRAPLZone(zonePath string) *RAPLZone {
 }
 
 // parseRAPLPackageID extracts the numeric socket ID from a RAPL package zone name
-// such as "package-0". Falls back to fallbackIdx when the suffix is non-numeric.
+// such as "package-0" or "package-0-die-1". Falls back to fallbackIdx when the suffix is non-numeric.
 func parseRAPLPackageID(name string, fallbackIdx int) int {
 	if suffix, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(name)), "package-"); ok {
+		suffix, _, _ = strings.Cut(suffix, "-die-")
 		if id, err := strconv.Atoi(suffix); err == nil && id >= 0 {
 			return id
 		}
@@ -242,9 +243,16 @@ func CalculateRAPLPower(prev, curr *RAPLReading) *RAPLPower {
 		deltaUJ := energyDelta(prevZone.EnergyUJ, currZone.EnergyUJ, maxRange)
 		watts := float64(deltaUJ) / (elapsed * 1_000_000) // µJ → J/s (watts)
 		totalPackageWatts += watts
+
+		// Multi-die CPUs have one zone per die; report their sum as one package.
+		name, _, _ := strings.Cut(currZone.Name, "-die-")
+		if j := slices.IndexFunc(power.Packages, func(p RAPLPackagePower) bool { return p.Name == name }); j >= 0 {
+			power.Packages[j].Watts += watts
+			continue
+		}
 		power.Packages = append(power.Packages, RAPLPackagePower{
 			ID:    parseRAPLPackageID(currZone.Name, i),
-			Name:  currZone.Name,
+			Name:  name,
 			Watts: watts,
 		})
 	}
