@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -339,6 +340,38 @@ func TestSetAutostartOrder_BatchAtomic(t *testing.T) {
 		// Must never create or touch userprefs.cfg
 		if _, err := os.Stat(filepath.Join(filepath.Dir(path), "userprefs.cfg")); !os.IsNotExist(err) {
 			t.Fatalf("userprefs.cfg should not exist")
+		}
+	})
+
+	t.Run("preserves omitted waits and reports removed unlisted containers", func(t *testing.T) {
+		path, ctrl := useFakeAutostartEnv(t)
+		if err := os.WriteFile(path, []byte("sonarr 30\nplex 60\nradarr 5\nstale\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		waitZero := 0
+
+		res, err := ctrl.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{
+			{ID: "plex", AutoStart: true},
+			{ID: "radarr", AutoStart: true, WaitSeconds: &waitZero},
+		})
+		if err != nil {
+			t.Fatalf("SetAutostartOrder failed: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "plex 60\nradarr\n" {
+			t.Fatalf("file content = %q (err=%v), want omitted wait kept and explicit 0 cleared", got, err)
+		}
+		if res.Containers[0].AutoStartWait != 60 || res.Containers[1].AutoStartWait != 0 {
+			t.Errorf("applied waits = %+v, want 60 and 0", res.Containers)
+		}
+		if !slices.Equal(res.Removed, []string{"sonarr", "stale"}) {
+			t.Errorf("Removed = %v, want [sonarr stale]", res.Removed)
+		}
+
+		// A listed auto_start=false entry is reported in Containers, not Removed.
+		res, err = ctrl.SetAutostartOrder(context.Background(), []dto.DockerAutostartEntry{{ID: "plex", AutoStart: false}})
+		if err != nil || !res.FileRemoved || !slices.Equal(res.Removed, []string{"radarr"}) {
+			t.Fatalf("disable result = %+v (err=%v), want file removed and Removed=[radarr]", res, err)
 		}
 	})
 

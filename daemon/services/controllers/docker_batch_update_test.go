@@ -419,8 +419,9 @@ func TestUpdateContainersCancelsMidBatch(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("UpdateContainers() err = %v, want context.Canceled (res=%+v)", err, res)
 	}
-	if res != nil {
-		t.Fatalf("expected nil result on cancellation, got %+v", res)
+	// The interrupted container may have been touched, so it must be reported for the refresh.
+	if res == nil || res.Failed != 1 || len(res.Results) != 1 || res.Results[0].ContainerName != "app1" {
+		t.Fatalf("expected app1 recorded as failed on cancellation, got %+v", res)
 	}
 	mu.Lock()
 	gotInspected := slices.Clone(inspected)

@@ -596,10 +596,12 @@ func (s *Server) tailLogFile(
 			if _, seekErr := currentFile.Seek(0, io.SeekStart); seekErr != nil {
 				return &logFileIOError{err: seekErr}
 			}
+			if err := acc.Flush(emit); err != nil {
+				return err
+			}
 			curInfo = fdInfo
 			offset = 0
 			fp = fileFingerprint{}
-			acc.Reset()
 
 			if err := sse.SendRotated(filename, "truncated", time.Now().UTC()); err != nil {
 				return err

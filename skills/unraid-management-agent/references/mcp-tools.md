@@ -174,7 +174,7 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | W | `container_action` | start / stop / restart / pause / unpause a container |
 | W ⚠️ | `container_action` (remove) | remove a container (+optional image) — requires confirm |
 | W | `set_container_autostart` | Enable/disable a container's auto-start at boot with optional `wait_seconds` (0–3600) |
-| W | `set_docker_autostart_order` | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) |
+| W ⚠️ | `set_docker_autostart_order` | Atomically replace the whole autostart list, in order, with per-container `wait_seconds` (0–3600; omitted preserves existing). List every container that must keep autostarting: unlisted ones are removed and returned in `removed`. No `confirm` argument; get explicit user approval first |
 | W | `vm_action` | start / stop / restart / pause / resume / hibernate / force-stop a VM |
 | W ⚠️ | `vm_action` (reset) | hard-reset a running VM (power-cycle) — requires confirm |
 | W ⚠️ | `update_container` | Update one container to latest image |

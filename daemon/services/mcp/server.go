@@ -530,7 +530,7 @@ type writeDeadlineControllerKey struct{}
 
 // extendPostWriteDeadline gives POST requests a bounded, longer write deadline
 // and attaches the http.ResponseController to the request context so
-// long-running tools (such as local flash backups) can clear the write deadline
+// long-running tools (such as local flash backups and image pulls) can clear the write deadline
 // after auth, confirmation, validation, and preflight succeed.
 // Writers without deadline support keep the server default.
 func extendPostWriteDeadline(next http.Handler) http.Handler {
@@ -2132,6 +2132,9 @@ func (s *Server) registerNewControlTools() {
 			pull = *args.Pull
 		}
 		recreate := args.Recreate || args.Force
+		if !args.DryRun {
+			clearHTTPWriteDeadline(ctx)
+		}
 		logger.Info("MCP: Updating container '%s' (pull=%v, recreate=%v, dry_run=%v)", args.ContainerID, pull, recreate, args.DryRun)
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
@@ -2218,10 +2221,11 @@ func (s *Server) registerNewControlTools() {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: new(true),
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerUpdateArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerUpdateArgs) (*mcp.CallToolResult, any, error) {
 		if !args.Confirm {
 			return textResult("Bulk container update requires confirm=true. This will update ALL containers with available updates."), nil, nil
 		}
+		clearHTTPWriteDeadline(ctx)
 		logger.Info("MCP: Updating all containers")
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
