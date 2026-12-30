@@ -41,7 +41,7 @@ var (
 	errLspciInFlight = errors.New("lspci: previous invocation has not exited yet; skipped")
 	errLsusbInFlight = errors.New("lsusb: previous invocation has not exited yet; skipped")
 
-	pciFullAddressRe  = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
+	pciFullAddressRe  = regexp.MustCompile(`^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	pciShortAddressRe = regexp.MustCompile(`^[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	hexID4Re          = regexp.MustCompile(`^[0-9a-f]{4}$`)
 	lsusbLineRe       = regexp.MustCompile(`^Bus\s+(\d+)\s+Device\s+(\d+):\s+ID\s+([0-9a-fA-F]{4}):([0-9a-fA-F]{4})(?:\s+(.*))?$`)

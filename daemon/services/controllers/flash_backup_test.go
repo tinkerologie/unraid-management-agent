@@ -610,6 +610,63 @@ func TestFlashBackupSaveDestinationValidation(t *testing.T) {
 	})
 }
 
+// setStatfsType sets Statfs_t.Type, whose integer type differs per platform.
+func setStatfsType[T ~uint32 | ~int64](field *T, magic uint32) { *field = T(magic) }
+
+func TestFlashBackupSaveRequiresPersistentFilesystem(t *testing.T) {
+	bootDir := t.TempDir()
+	createTestFile(t, bootDir, "bzimage", []byte("kernel"))
+
+	for _, tt := range []struct {
+		name    string
+		magic   uint32
+		wantErr bool
+	}{
+		{"tmpfs", 0x01021994, true},
+		{"ramfs", 0x858458f6, true},
+		{"overlay", 0x794c7630, true},
+		{"fuse", 0x65735546, false},
+		{"xfs", 0x58465342, false},
+		{"btrfs", 0x9123683e, false},
+		{"zfs", 0x2fc12fc1, false},
+		{"vfat", 0x4d44, false},
+		{"ntfs3", 0x7366746e, false},
+		{"exfat", 0x2011bab0, false},
+		{"cifs", 0xff534d42, false},
+		{"smb2", 0xfe534d42, false},
+		{"nfs", 0x6969, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mntRoot := t.TempDir()
+			destDir := filepath.Join(mntRoot, "disks", "x")
+			if err := os.MkdirAll(destDir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			ctrl := NewFlashBackupController(FlashBackupOptions{
+				BootDir:   bootDir,
+				MountRoot: mntRoot,
+				StatfsFn: func(path string, st *syscall.Statfs_t) error {
+					setStatfsType(&st.Type, tt.magic)
+					return fakeStatfsWithAvailable(10*1024*1024)(path, st)
+				},
+			})
+			_, err := ctrl.SaveBackup(context.Background(), &dto.FlashBackupRequest{DestinationDir: destDir})
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("SaveBackup error = %v", err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "persistent") {
+				t.Fatalf("err = %v, want ErrInvalidRequest about a persistent filesystem", err)
+			}
+			if entries, _ := os.ReadDir(destDir); len(entries) != 0 {
+				t.Errorf("destination has %d files, want 0", len(entries))
+			}
+		})
+	}
+}
+
 func TestFlashBackupSaveFreeSpaceCheck(t *testing.T) {
 	bootDir := t.TempDir()
 	// Included bytes: 1001 bytes -> ceil(1.5 * 1001) = 1502 bytes required.

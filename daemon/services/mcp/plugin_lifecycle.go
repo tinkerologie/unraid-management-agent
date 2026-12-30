@@ -36,7 +36,7 @@ type installPluginArgs struct {
 
 type updatePluginArgs struct {
 	Name    string `json:"name" jsonschema:"Installed plugin manifest name, runtime .plg symlink filename, or stem"`
-	Force   bool   `json:"force,omitempty" jsonschema:"Set true to override update_incompatible or validation_failed checks (protected plugins are still rejected)"`
+	Force   bool   `json:"force,omitempty" jsonschema:"Set true to override a validation_failed check (incompatible versions and protected plugins are still rejected)"`
 	Confirm bool   `json:"confirm,omitempty" jsonschema:"Required to execute this destructive action (must be true unless tool policy is allow)"`
 }
 
@@ -109,7 +109,7 @@ func (s *Server) registerPluginLifecycleTools() {
 
 	addPluginLifecycleWriteTool(s, &mcp.Tool{
 		Name:        "update_plugin",
-		Description: "Resolve an installed Unraid user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Refuses incompatible or validation-failed candidates unless force=true. Requires a verified HTTP bearer API token and confirm=true (unless tool policy is allow). Protected plugins are rejected.",
+		Description: "Resolve an installed Unraid user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update, checking for a new version first when none is cached. Refuses incompatible versions, and validation-failed candidates unless force=true. Requires a verified HTTP bearer API token and confirm=true (unless tool policy is allow). Protected plugins are rejected.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, args updatePluginArgs) (*mcp.CallToolResult, any, error) {
 		if s.pluginLifecycleService == nil {
@@ -169,7 +169,7 @@ func (s *Server) registerPluginLifecycleTools() {
 
 	addPluginLifecycleWriteTool(s, &mcp.Tool{
 		Name:        "remove_plugin",
-		Description: "Resolve an installed Unraid user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal. Requires a verified HTTP bearer API token and confirm=true (unless tool policy is allow). Protected plugins are rejected.",
+		Description: "Resolve an installed Unraid user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal, which cannot be cancelled once it is running. Requires a verified HTTP bearer API token and confirm=true (unless tool policy is allow). Protected plugins are rejected.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(true)},
 	}, func(ctx context.Context, args removePluginArgs) (*mcp.CallToolResult, any, error) {
 		if s.pluginLifecycleService == nil {
@@ -190,7 +190,7 @@ func (s *Server) registerPluginLifecycleTools() {
 
 	addPluginLifecycleWriteTool(s, &mcp.Tool{
 		Name:        "cancel_plugin_operation",
-		Description: "Cancel a running plugin lifecycle operation by id or operation_id and terminate its child process group cleanly. Requires a verified HTTP bearer API token.",
+		Description: "Cancel a running plugin lifecycle operation by id or operation_id and terminate its child process group. A removal can only be cancelled while it is queued. Requires a verified HTTP bearer API token.",
 		Annotations: &mcp.ToolAnnotations{DestructiveHint: new(false)},
 	}, func(_ context.Context, args cancelPluginOperationArgs) (*mcp.CallToolResult, any, error) {
 		if s.pluginLifecycleService == nil {

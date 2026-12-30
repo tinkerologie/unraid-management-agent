@@ -172,7 +172,7 @@ func TestPluginLifecycleUpdateValidationProtectedNotFoundAndForceGuard(t *testin
 		t.Fatalf("UpdatePlugin(not-installed) err = %v, want ErrPluginNotFound", err)
 	}
 
-	// Incompatible and validation_failed updates are blocked unless force=true.
+	// Incompatible and validation_failed updates are blocked.
 	if _, err := svc.UpdatePlugin(t.Context(), "incompat", false); !errors.Is(err, ErrPluginUpdateBlocked) {
 		t.Fatalf("UpdatePlugin(incompat, false) err = %v, want ErrPluginUpdateBlocked", err)
 	}
@@ -182,26 +182,28 @@ func TestPluginLifecycleUpdateValidationProtectedNotFoundAndForceGuard(t *testin
 		t.Fatalf("expected validation message in error, got %q", err.Error())
 	}
 
+	// The plugin CLI always refuses an incompatible version, so force cannot override it.
+	if _, err := svc.UpdatePlugin(t.Context(), "incompat", true); !errors.Is(err, ErrPluginUpdateBlocked) {
+		t.Fatalf("UpdatePlugin(incompat, true) err = %v, want ErrPluginUpdateBlocked", err)
+	}
+
 	if len(ranArgs) != 0 {
 		t.Fatalf("runner should not have been called for rejected updates, got %v", ranArgs)
 	}
 
-	// Force=true overrides compatibility/validation guard and passes only validated link filename.
-	for _, target := range []string{"incompat", "invalid"} {
-		op, err := svc.UpdatePlugin(t.Context(), target, true)
-		if err != nil {
-			t.Fatalf("UpdatePlugin(%q, force=true) failed: %v", target, err)
-		}
-		if !op.Forced {
-			t.Fatalf("expected op.Forced = true for %q", target)
-		}
-		done := waitForOperationDone(t, svc, op.ID)
-		if done.Status != dto.PluginOperationStatusSucceeded {
-			t.Fatalf("status for %q = %q, want succeeded", target, done.Status)
-		}
+	// Force=true overrides the validation guard and passes only the validated link filename.
+	op, err := svc.UpdatePlugin(t.Context(), "invalid", true)
+	if err != nil {
+		t.Fatalf("UpdatePlugin(invalid, force=true) failed: %v", err)
 	}
-	wantArgs := [][]string{{"update", "incompat.plg"}, {"update", "invalid.plg"}}
-	if len(ranArgs) != len(wantArgs) || !slices.Equal(ranArgs[0], wantArgs[0]) || !slices.Equal(ranArgs[1], wantArgs[1]) {
+	if !op.Forced {
+		t.Fatal("expected op.Forced = true")
+	}
+	if done := waitForOperationDone(t, svc, op.ID); done.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("status = %q, want succeeded", done.Status)
+	}
+	wantArgs := [][]string{{"update", "invalid.plg"}}
+	if len(ranArgs) != 1 || !slices.Equal(ranArgs[0], wantArgs[0]) {
 		t.Fatalf("ranArgs = %v, want %v", ranArgs, wantArgs)
 	}
 }
@@ -377,7 +379,8 @@ func TestPluginLifecycleRemoveProtectedInvalidNotFoundAndOutcomes(t *testing.T) 
 		t.Fatalf("timeoutDone = %+v, want failed with timeout message", timeoutDone)
 	}
 
-	// Concurrent mutation rejected with OperationInProgressError, and cancel succeeds.
+	// Concurrent mutation rejected with OperationInProgressError. A running remove
+	// refuses cancellation and outlives the ordinary command timeout.
 	mode = "block"
 	blockOp, err := svc.RemovePlugin(t.Context(), "removable")
 	if err != nil {
@@ -391,14 +394,138 @@ func TestPluginLifecycleRemoveProtectedInvalidNotFoundAndOutcomes(t *testing.T) 
 		t.Fatalf("concurrent UpdatePlugin err = %v, want OperationInProgressError(%q)", err, blockOp.ID)
 	}
 
-	if _, err := svc.CancelOperation(blockOp.ID); err != nil {
-		t.Fatalf("CancelOperation failed: %v", err)
+	if _, err := svc.CancelOperation(blockOp.ID); !errors.Is(err, ErrOperationNotCancellable) {
+		t.Fatalf("CancelOperation(running remove) err = %v, want ErrOperationNotCancellable", err)
 	}
-	cancelDone := waitForOperationDone(t, svc, blockOp.ID)
-	if cancelDone.Status != dto.PluginOperationStatusCancelled {
-		t.Fatalf("cancelDone status = %q, want cancelled", cancelDone.Status)
+	time.Sleep(80 * time.Millisecond) // twice CommandTimeout
+	if running, err := svc.GetOperation(blockOp.ID); err != nil || running.Status != dto.PluginOperationStatusRunning {
+		t.Fatalf("remove after CommandTimeout = %+v, err=%v, want still running", running, err)
 	}
 	close(release)
+	if done := waitForOperationDone(t, svc, blockOp.ID); done.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("remove status = %q (err=%q), want succeeded", done.Status, done.Error)
+	}
+}
+
+func TestPluginLifecycleWaitLetsRunningRemoveFinish(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	f.addInstalled(t, "slow.plg", "slow", "2026.01.01", "https://example.com/slow.plg")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     make(chan struct{}, 1),
+		Runner: func(ctx context.Context, _ func(string, bool), _ string, _ ...string) error {
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > constants.PluginRemoveTimeout {
+				t.Errorf("remove deadline = %v (set=%v), want one within %v", deadline, ok, constants.PluginRemoveTimeout)
+			}
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		},
+	})
+	op, err := svc.RemovePlugin(t.Context(), "slow")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	svc.Close() // must not block: shutdown restores hardware state after it
+	closed := make(chan struct{})
+	go func() {
+		svc.Wait()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Wait returned while the remove was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-closed
+	if done, err := svc.GetOperation(op.ID); err != nil || done.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("remove = %+v, err=%v, want succeeded", done, err)
+	}
+}
+
+func TestPluginLifecycleUpdateChecksFirstWhenNoNewerCandidateIsCached(t *testing.T) {
+	checkThenUpdate := [][]string{{"check", "foo.plg"}, {"update", "foo.plg"}}
+	tests := []struct {
+		name       string
+		cached     string // candidate version cached before the update; empty after a reboot
+		published  string // version the check downloads; empty makes the check fail
+		minOS      string
+		force      bool
+		wantArgs   [][]string
+		wantStatus string
+		wantText   string
+	}{
+		{"empty cache after reboot", "", "2026.02.01", "7.0.0", false, checkThenUpdate, dto.PluginOperationStatusSucceeded, "plugin: foo.plg updated"},
+		{"cached candidate is not newer", "2026.01.01", "2026.02.01", "7.0.0", false, checkThenUpdate, dto.PluginOperationStatusSucceeded, "plugin: foo.plg updated"},
+		{"newer candidate already cached", "2026.02.01", "2026.02.01", "7.0.0", false, checkThenUpdate[1:], dto.PluginOperationStatusSucceeded, "plugin: foo.plg updated"},
+		{"already up to date", "", "2026.01.01", "7.0.0", false, checkThenUpdate[:1], dto.PluginOperationStatusSucceeded, "already up to date"},
+		{"check finds an incompatible version", "", "2026.02.01", "9.0.0", true, checkThenUpdate[:1], dto.PluginOperationStatusFailed, "installed Unraid version"},
+		{"check fails", "", "", "7.0.0", false, checkThenUpdate[:1], dto.PluginOperationStatusFailed, "exit status 1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newPluginLifecycleFixture(t)
+			f.addInstalled(t, "foo.plg", "foo", "2026.01.01", "https://example.com/foo.plg")
+			if tt.cached != "" {
+				f.addCandidate(t, "foo.plg", tt.cached, tt.minOS)
+			}
+			var ran [][]string
+			svc := NewPluginLifecycleService(PluginLifecycleOptions{
+				Resolver: &f.resolver,
+				Slot:     make(chan struct{}, 1),
+				// Mirrors the output and exit codes of Unraid 7.4.1's plugin script.
+				Runner: func(_ context.Context, onLine func(string, bool), _ string, args ...string) error {
+					ran = append(ran, slices.Clone(args))
+					if args[0] == "check" {
+						onLine("plugin: checking: foo.plg ...", false)
+						if tt.published == "" {
+							onLine("plugin: foo.plg download failure: Network failure", false)
+							return errors.New("command failed: exit status 1")
+						}
+						f.addCandidate(t, "foo.plg", tt.published, tt.minOS)
+						onLine(tt.published, false)
+						return nil
+					}
+					onLine("plugin: updating: foo.plg", false)
+					if _, err := os.Stat(filepath.Join(f.candidateDir, "foo.plg")); err != nil {
+						onLine("plugin: /tmp/plugins/foo.plg does not exist, check for updates first", false)
+						return errors.New("command failed: exit status 1")
+					}
+					if tt.cached == "2026.01.01" && len(ran) == 1 {
+						onLine("Not reinstalling same version", false)
+						return errors.New("command failed: exit status 1")
+					}
+					onLine("plugin: foo.plg updated", false)
+					return nil
+				},
+			})
+			t.Cleanup(svc.Close)
+
+			op, err := svc.UpdatePlugin(t.Context(), "foo", tt.force)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := waitForOperationDone(t, svc, op.ID)
+			if done.Status != tt.wantStatus {
+				t.Fatalf("status = %q (err=%q), want %q", done.Status, done.Error, tt.wantStatus)
+			}
+			if text := strings.Join(done.Output, "\n") + done.Error; !strings.Contains(text, tt.wantText) {
+				t.Fatalf("output and error = %q, want %q", text, tt.wantText)
+			}
+			if !slices.EqualFunc(ran, tt.wantArgs, slices.Equal[[]string]) {
+				t.Fatalf("commands = %v, want %v", ran, tt.wantArgs)
+			}
+		})
+	}
 }
 
 func TestPluginLifecycleUpdateAndRemoveRecheckEligibilityUnderSlot(t *testing.T) {

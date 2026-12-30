@@ -207,12 +207,16 @@ func TestDockerCollectorEnrichesTemplateMetadataAndManagementOrigin(t *testing.T
 		t.Errorf("composeapp metadata = %+v", composeApp)
 	}
 
-	for _, name := range []string{"orphan", "deletedtpl", "ambiguous"} {
+	for _, name := range []string{"orphan", "deletedtpl"} {
 		ci := byName[name]
 		if ci.ManagedBy != dto.ContainerManagedByOther || !ci.IsOrphaned || ci.TemplatePath != "" {
 			t.Errorf("%s origin = (%q, orphaned=%v, path=%q), want (%q, true, empty)",
 				name, ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, dto.ContainerManagedByOther)
 		}
+	}
+	if ci := byName["ambiguous"]; ci.ManagedBy != dto.ContainerManagedByDockerMan || ci.IsOrphaned || ci.TemplatePath != "" || ci.ProjectURL != "" {
+		t.Errorf("ambiguous origin = (%q, orphaned=%v, path=%q, project=%q), want (%q, false, empty, empty)",
+			ci.ManagedBy, ci.IsOrphaned, ci.TemplatePath, ci.ProjectURL, dto.ContainerManagedByDockerMan)
 	}
 
 	unmapped := byName["unmapped"]
@@ -983,5 +987,50 @@ func TestDockerCollectorCanceledDuringNetworkListDoesNotPublish(t *testing.T) {
 	case msg := <-updates:
 		t.Fatalf("expected no published snapshot on canceled Refresh, got %#v", msg)
 	default:
+	}
+}
+
+func TestTemplateOriginAmbiguousLabelledAndFailedIndex(t *testing.T) {
+	dupDir := t.TempDir()
+	for _, name := range []string{"my-plex.xml", "my-plex-backup.xml", "my-plex-old.xml"} {
+		if err := os.WriteFile(filepath.Join(dupDir, name), []byte(`<Container><Name>plex</Name><Shell>bash</Shell></Container>`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	emptyDir := t.TempDir()
+	missingDir := filepath.Join(emptyDir, "missing")
+	managed := map[string]string{"net.unraid.docker.managed": "dockerman"}
+
+	tests := []struct {
+		name         string
+		dir          string
+		labels       map[string]string
+		wantManaged  string
+		wantOrphaned bool
+	}{
+		{"several templates share the name", dupDir, nil, dto.ContainerManagedByDockerMan, false},
+		{"managed label without template", emptyDir, managed, dto.ContainerManagedByOther, true},
+		{"no template or label", emptyDir, nil, dto.ContainerManagedByOther, true},
+		{"failed index", missingDir, nil, dto.ContainerManagedByOther, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			check := func(source string, info dto.ContainerInfo) {
+				t.Helper()
+				if info.ManagedBy != tt.wantManaged || info.IsOrphaned != tt.wantOrphaned || info.TemplatePath != "" || info.Shell != "" {
+					t.Errorf("%s origin = (%q, orphaned=%v, path=%q, shell=%q), want (%q, %v, empty, empty)",
+						source, info.ManagedBy, info.IsOrphaned, info.TemplatePath, info.Shell, tt.wantManaged, tt.wantOrphaned)
+				}
+			}
+
+			single := dto.ContainerInfo{Name: "plex"}
+			EnrichContainerFromTemplates(t.Context(), &single, tt.labels, tt.dir, nil)
+			check("single lookup", single)
+
+			listed := &dto.ContainerInfo{Name: "plex", FullID: "plex-id"}
+			c := &DockerCollector{templatesDir: tt.dir}
+			c.enrichDockerTemplates(t.Context(), []*dto.ContainerInfo{listed}, []container.Summary{{ID: "plex-id", Labels: tt.labels}}, true)
+			check("collector index", *listed)
+		})
 	}
 }

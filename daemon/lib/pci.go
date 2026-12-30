@@ -14,7 +14,8 @@ const gpuLspciTimeout = 5 * time.Second
 
 var (
 	// pciAddressRe matches a PCI function address (domain:bus:device.function).
-	pciAddressRe = regexp.MustCompile(`^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
+	// Domains have at least four digits; Intel VMD domains start at 10000.
+	pciAddressRe = regexp.MustCompile(`^[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$`)
 	// lspciQuotedFieldRe extracts the quoted fields of an `lspci -Dmm` record.
 	lspciQuotedFieldRe = regexp.MustCompile(`"([^"]*)"`)
 )

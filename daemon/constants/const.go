@@ -66,6 +66,8 @@ const (
 
 	// DynamixCfg is the path to the dynamix plugin configuration (contains temp thresholds).
 	DynamixCfg = "/boot/config/plugins/dynamix/dynamix.cfg"
+	// DynamixDefaultCfg holds the stock dynamix settings that DynamixCfg overrides.
+	DynamixDefaultCfg = "/usr/local/emhttp/plugins/dynamix/default.cfg"
 	// TimezonesKeyPath is the path to Unraid's selectable timezone table (IANA|Display Label).
 	TimezonesKeyPath = "/usr/local/emhttp/plugins/dynamix/include/timezones.key"
 	// ResetTZScript is Unraid's best-effort timezone watcher reset script.
@@ -83,6 +85,8 @@ const (
 	ProcUptime = "/proc/uptime"
 	// ProcStat is the path to the /proc/stat file.
 	ProcStat = "/proc/stat"
+	// ProcMdstat is the md driver's live status, including mdState on Unraid.
+	ProcMdstat = "/proc/mdstat"
 	// ProcNetTCP is the path to the IPv4 TCP socket table.
 	ProcNetTCP = "/proc/net/tcp"
 	// ProcNetTCP6 is the path to the IPv6 TCP socket table.
@@ -257,8 +261,10 @@ const (
 	// downloads full candidate archives during `plugin check` (issue #397).
 	PluginCheckTimeout = 3*time.Minute + 30*time.Second
 	// PluginOperationTimeout bounds a single plugin lifecycle command
-	// (`plugin install`, `plugin update`, or `plugin remove`).
+	// (`plugin install`, `plugin check`, or `plugin update`).
 	PluginOperationTimeout = 5 * time.Minute
+	// PluginRemoveTimeout bounds `plugin remove`, which must not be killed partway.
+	PluginRemoveTimeout = 30 * time.Minute
 	// PluginOperationMaxOutputLines caps retained output lines per plugin operation.
 	PluginOperationMaxOutputLines = 500
 	// PluginOperationMaxLineBytes caps retained byte length per output line.

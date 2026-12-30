@@ -21,7 +21,7 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
   atomically (`CreateTemp` → `Chmod(0600)` tolerating FAT32 `EPERM`/`ENOTSUP` on `/boot` → `Sync` →
   `Rename` → best-effort parent directory sync). Verification computes the SHA-256 digest of the presented
   bearer token once and compares against every stored hash in constant time (`crypto/subtle`) without early
-  exit. `last_used_at` updates in memory on match and persists on first use or at most once per minute per
+  exit. `last_used_at` updates in memory on match and persists on first use or at most once per hour per
   token to avoid USB flash write amplification.
 - **Three-tier role model with optional operator domain allowlist:**
   - `read_only`: permits monitoring `GET` endpoints, `/metrics`, `/api/v1/ws`, `/api/v1/auth/me`, and
@@ -47,10 +47,15 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
 - **Dynamic authentication activation and ADR 0005/0007 composition:**
   - Network bearer authentication (`401 Unauthorized` with `WWW-Authenticate: Bearer
 realm="unraid-management-agent"` on missing, invalid, expired, or revoked credentials) activates whenever
-    either legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed
+    either legacy `API_TOKEN` is configured **or** at least one non-revoked managed
     token exists. When neither exists, ADR 0005's unauthenticated monitoring reads and network write-lock
     behavior remain unchanged; HTTP write-lock middleware, MCP write locking, and mDNS `mcp_auth=bearer|none`
-    advertisement all track managed token creation, revocation, and expiration dynamically at runtime.
+    advertisement all track managed token creation and revocation dynamically at runtime.
+  - Expiry ends a credential's access but never turns authentication off: expired tokens still count until they
+    are revoked. If every admin token has expired, set `API_TOKEN` to regain access. WebSocket and SSE log
+    streams re-check their managed token before every write and close once it is revoked or expired (#466, #467).
+  - Non-admin tokens cannot publish to the agent's own `cmd/*` MQTT topics (#464) or read unredacted container
+    environment values with `include_secrets` (#465), because both would exceed the token's scope.
   - Legacy `API_TOKEN` always authenticates as an implicit `admin` principal (`legacy: true`) and cannot be
     revoked via the token store.
   - `MCP_CONNECT_SECRET` continues authorizing only `/mcp/<secret>` per ADR 0005 with a connect-secret

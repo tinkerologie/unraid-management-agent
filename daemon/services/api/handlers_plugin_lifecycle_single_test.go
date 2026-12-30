@@ -197,6 +197,7 @@ func TestPluginUpdateAndRemoveRESTValidationProtectedForceAndConcurrency(t *test
 	f.addInvalidMarker(t, "bad-hash.plg", "2026.02.01", "sha256 mismatch")
 
 	f.addInstalled(t, "blocking.plg", "blocking", "2026.01.01", "https://example.com/blocking.plg")
+	f.addCandidate(t, "blocking.plg", "2026.02.01", "7.0.0")
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -327,7 +328,7 @@ func TestPluginUpdateAndRemoveRESTValidationProtectedForceAndConcurrency(t *test
 		}
 	}
 
-	// update_incompatible and validation_failed -> 409 unless {"force": true}.
+	// update_incompatible -> always 409; validation_failed -> 409 unless {"force": true}.
 	for _, blocked := range []string{"incompat", "bad-hash"} {
 		recDefault := doReq(http.MethodPost, "/api/v1/plugins/"+blocked+"/update", "")
 		if recDefault.Code != http.StatusConflict {
@@ -344,6 +345,12 @@ func TestPluginUpdateAndRemoveRESTValidationProtectedForceAndConcurrency(t *test
 		}
 
 		recForce := doReq(http.MethodPost, "/api/v1/plugins/"+blocked+"/update", `{"force":true}`)
+		if blocked == "incompat" {
+			if err := json.Unmarshal(recForce.Body.Bytes(), &errResp); err != nil || recForce.Code != http.StatusConflict || errResp.Code != "plugin_update_blocked" {
+				t.Fatalf("POST update incompat (force=true) = %d %s, want 409 plugin_update_blocked", recForce.Code, recForce.Body)
+			}
+			continue
+		}
 		if recForce.Code != http.StatusAccepted {
 			t.Fatalf("POST update %s (force=true) = %d, want 202 (body=%s)", blocked, recForce.Code, recForce.Body)
 		}
@@ -378,9 +385,9 @@ func TestPluginUpdateAndRemoveRESTValidationProtectedForceAndConcurrency(t *test
 	}
 
 	// Concurrent mutation rejected with 409 + active operation_id.
-	recFirst := doReq(http.MethodPost, "/api/v1/plugins/blocking/update", "")
+	recFirst := doReq(http.MethodDelete, "/api/v1/plugins/blocking", "")
 	if recFirst.Code != http.StatusAccepted {
-		t.Fatalf("blocking update = %d, want 202", recFirst.Code)
+		t.Fatalf("blocking remove = %d, want 202", recFirst.Code)
 	}
 	var firstResp dto.PluginOperationAccepted
 	if err := json.Unmarshal(recFirst.Body.Bytes(), &firstResp); err != nil {
@@ -399,8 +406,16 @@ func TestPluginUpdateAndRemoveRESTValidationProtectedForceAndConcurrency(t *test
 		t.Fatalf("conflict body = %s, want code=operation_in_progress operation_id=%q", recConcurrent.Body, firstResp.OperationID)
 	}
 
+	// A running remove cannot be cancelled.
+	recCancel := doReq(http.MethodPost, "/api/v1/plugins/operations/"+firstResp.OperationID+"/cancel", "")
+	if err := json.Unmarshal(recCancel.Body.Bytes(), &conflict); err != nil || recCancel.Code != http.StatusConflict || conflict.Code != "operation_not_cancellable" {
+		t.Fatalf("cancel running remove = %d %s, want 409 operation_not_cancellable", recCancel.Code, recCancel.Body)
+	}
+
 	close(release)
-	waitRESTPluginOpDone(t, server, bearer, firstResp.OperationID)
+	if done := waitRESTPluginOpDone(t, server, bearer, firstResp.OperationID); done.Status != dto.PluginOperationStatusSucceeded {
+		t.Fatalf("remove status = %q, want succeeded", done.Status)
+	}
 }
 
 func TestPluginUpdateAndRemoveWebSocketBroadcastsAndCacheRefresh(t *testing.T) {

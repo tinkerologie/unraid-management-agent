@@ -46,6 +46,19 @@ func AuthPrincipalFromContext(ctx context.Context) *domain.AuthPrincipal {
 	return p.Clone()
 }
 
+// streamAuthorization returns a check that a stream's managed token is still
+// active, or nil when the request did not use a managed token.
+func (s *Server) streamAuthorization(ctx context.Context) func() bool {
+	principal := AuthPrincipalFromContext(ctx)
+	if principal == nil || principal.Source != domain.AuthSourceManagedToken {
+		return nil
+	}
+	return func() bool {
+		store := s.TokenStore()
+		return store != nil && store.IsActive(principal.ID)
+	}
+}
+
 func hasVerifiedCredential(ctx context.Context) bool {
 	if ctx == nil {
 		return false

@@ -228,20 +228,20 @@ Thus, the sum of the counts can be less than the number of disk entries.
 
 ### Docker Tools
 
-| Tool                        | Description                                                                                                                                                                                                                                                        |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status, autostart order/wait, local Tailscale status, native DockerMan template metadata, `managed_by`/`is_orphaned`, and Compose labels) |
-| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                                                                                |
-| `get_container_info`        | Detailed information about a specific container (includes update status, autostart order/wait, local Tailscale status, native template metadata, and `managed_by`/`is_orphaned`)                                                                                   |
-| `get_container_config`      | Live inspected container configuration (`security`, `image_info`, `health`, `env`, `labels`, `cmd`, `entrypoint`, normalized `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true` (read-only)     |
-| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                                                                                  |
-| `search_containers`         | Search containers by name or state                                                                                                                                                                                                                                 |
-| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                                                                               |
-| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                                                                          |
-| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                                                                            |
-| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                                                                       |
-| `get_container_size`        | Get disk usage of a container (`size_rw_bytes`, `size_root_fs_bytes`, `image_size_bytes`, and nullable `size_log_bytes` summing primary + rotated log files on local Docker sockets)                                                                               |
-| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                                                                        |
+| Tool                        | Description                                                                                                                                                                                                                                                                                                    |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_containers`           | Docker containers, optionally filtered by state or `compose_project`, or grouped via `group_by_compose` (includes update status, autostart order/wait, local Tailscale status, native DockerMan template metadata, `managed_by`/`is_orphaned`, and Compose labels)                                             |
+| `list_compose_projects`     | Group Docker containers by their label-derived Compose project (`com.docker.compose.*`) with standalone container count (read-only)                                                                                                                                                                            |
+| `get_container_info`        | Detailed information about a specific container (includes update status, autostart order/wait, local Tailscale status, native template metadata, and `managed_by`/`is_orphaned`)                                                                                                                               |
+| `get_container_config`      | Live inspected container configuration (`security`, `image_info`, `health`, `env`, `labels`, `cmd`, `entrypoint`, normalized `mounts`, `networks`, `restart_policy`, `healthcheck`), redacting secret-like env vars unless `include_secrets: true`, which needs the admin role with a scoped token (read-only) |
+| `get_container_logs`        | Container stdout/stderr logs supporting legacy `tail` mode and forward-window pagination (`until`, `contains`, `limit`, `cursor`)                                                                                                                                                                              |
+| `search_containers`         | Search containers by name or state                                                                                                                                                                                                                                                                             |
+| `get_docker_settings`       | Docker daemon configuration settings                                                                                                                                                                                                                                                                           |
+| `check_container_updates`   | Synchronous on-demand check of all containers for available image updates                                                                                                                                                                                                                                      |
+| `check_container_update`    | Synchronous on-demand check of a specific container for an image update                                                                                                                                                                                                                                        |
+| `refresh_container_updates` | Force an immediate registry digest re-check for all containers and publish the result (updates cache, WebSocket, and alerts)                                                                                                                                                                                   |
+| `get_container_size`        | Get disk usage of a container (`size_rw_bytes`, `size_root_fs_bytes`, `image_size_bytes`, and nullable `size_log_bytes` summing primary + rotated log files on local Docker sockets)                                                                                                                           |
+| `list_docker_networks`      | List all Docker networks with driver, scope, IPAM subnet/gateway, and connected container names (read-only)                                                                                                                                                                                                    |
 
 > **Update status fields:** `list_containers` and `get_container_info` now include the following fields populated from the cached update check results:
 >
@@ -366,17 +366,17 @@ listed and report that no data is available.
 
 ### Plugin Tools
 
-| Tool                      | Description                                                                                                                                         |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `check_plugin_updates`    | Return cached installable plugin updates (read-only)                                                                                                |
-| `refresh_plugin_updates`  | Refresh native update metadata and publish installable plugin updates                                                                               |
-| `list_plugin_operations`  | List active and recently completed in-memory plugin lifecycle operations, newest first (read-only)                                                  |
-| `get_plugin_operation`    | Inspect status, bounded output lines, timestamps, and batch results for one plugin operation by `id` or `operation_id` (read-only)                  |
-| `install_plugin`          | Validate an HTTPS `.plg` URL and start an async plugin install (`forced: true` to reinstall; requires verified HTTP credential + `confirm: true`)   |
-| `update_plugin`           | Start an async update for an installed user plugin (`force: true` to override incompatible/validation blocks; verified HTTP cred + `confirm: true`) |
-| `update_all_plugins`      | Sequentially update all plugins with `update_available` in one async op, skipping protected/blocked ones (verified HTTP cred + `confirm: true`)     |
-| `remove_plugin`           | Start an async removal for an installed user plugin (refuses protected plugins; requires verified HTTP credential + `confirm: true`)                |
-| `cancel_plugin_operation` | Cancel a running plugin operation by `id` or `operation_id` and terminate its process group cleanly (requires verified HTTP credential)             |
+| Tool                      | Description                                                                                                                                           |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check_plugin_updates`    | Return cached installable plugin updates (read-only)                                                                                                  |
+| `refresh_plugin_updates`  | Refresh native update metadata and publish installable plugin updates                                                                                 |
+| `list_plugin_operations`  | List active and recently completed in-memory plugin lifecycle operations, newest first (read-only)                                                    |
+| `get_plugin_operation`    | Inspect status, bounded output lines, timestamps, and batch results for one plugin operation by `id` or `operation_id` (read-only)                    |
+| `install_plugin`          | Validate an HTTPS `.plg` URL and start an async plugin install (`forced: true` to reinstall; requires verified HTTP credential + `confirm: true`)     |
+| `update_plugin`           | Start an async update, checking for a new version first (`force: true` overrides validation blocks only; verified HTTP cred + `confirm: true`)        |
+| `update_all_plugins`      | Sequentially update all plugins with `update_available` in one async op, skipping protected/blocked ones (verified HTTP cred + `confirm: true`)       |
+| `remove_plugin`           | Start an async removal, not cancellable once running (refuses protected plugins; requires verified HTTP credential + `confirm: true`)                 |
+| `cancel_plugin_operation` | Cancel a plugin operation by `id` or `operation_id` and terminate its process group; a running removal is refused (requires verified HTTP credential) |
 
 > **Security & self-protection (ADR 0007):** All five plugin lifecycle mutation tools (`install_plugin`, `update_plugin`, `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`) require Streamable HTTP MCP with a verified credential (`API_TOKEN` bearer or configured connect secret) and refuse STDIO or unauthenticated HTTP requests even when `ALLOW_UNAUTHENTICATED_WRITES=true`. Protected plugins (`unraid-management-agent`, `unRAIDServer`, `unRAIDServer-`, `dynamix`) are rejected for single-plugin mutations and skipped automatically in `update_all_plugins`. Read-only tools (`list_plugin_operations`, `get_plugin_operation`) remain available in read-only mode.
 
@@ -496,7 +496,7 @@ Supported actions: `start_container`, `stop_container`, `restart_container`, `st
 | ------------------------------- | ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------- |
 | `container_action`              | Docker container control                                                                               | start, stop, restart, pause, unpause                       |
 | `set_container_autostart`       | Enable/disable container autostart with optional `wait_seconds` (0–3600; omitted preserves existing)   | Non-destructive (`idempotentHint: true`)                   |
-| `set_docker_autostart_order`    | Atomically set ordered batch autostart and per-container `wait_seconds` (0–3600) in `unraid-autostart` | Non-destructive (`idempotentHint: true`)                   |
+| `set_docker_autostart_order`    | Replace the autostart list in order; unlisted containers are removed, omitted waits are preserved      | Destructive (`idempotentHint: true`), no confirmation      |
 | `update_container`              | Pull and/or recreate a container (`pull`, `recreate`, `dry_run`, `expected_digest`)                    | Requires `confirm: true` (unless `dry_run: true`)          |
 | `update_containers`             | Sequentially update a selected subset of 1–100 containers (`containers`, optional `force`)             | Requires `confirm: true`                                   |
 | `docker_compose_recreate`       | Recreate a Compose-managed container from its label-derived Compose definition                         | Requires `confirm: true`                                   |
@@ -597,13 +597,14 @@ get_os_update, get_mover_status, get_storage_topology, get_network_cards,
 list_alert_templates, query_metric_history, list_runbooks, find_root_cause
 ```
 
-### Destructive Tools (35 tools) — `destructiveHint: true`
+### Destructive Tools (36 tools) — `destructiveHint: true`
 
 These tools make changes that may be difficult or impossible to reverse:
 
 | Tool                            | Additional Hints       | Confirmation Required                               |
 | ------------------------------- | ---------------------- | --------------------------------------------------- |
 | `container_action`              | `idempotentHint: true` | No                                                  |
+| `set_docker_autostart_order`    | `idempotentHint: true` | No                                                  |
 | `update_container`              | `idempotentHint: true` | Yes (`confirm: true`, optional for `dry_run: true`) |
 | `update_containers`             | —                      | Yes (`confirm: true`)                               |
 | `docker_compose_recreate`       | —                      | Yes (`confirm: true`)                               |
@@ -637,30 +638,29 @@ These tools make changes that may be difficult or impossible to reverse:
 
 > **Note:** `system_health_report` carries `destructiveHint: true` because it can execute remediation actions when `confirm=true` and an `actions` list are supplied. Without those arguments it operates as a read-only health check.
 
-### Non-Destructive Control Tools (31 tools) — `destructiveHint: false`
+### Non-Destructive Control Tools (30 tools) — `destructiveHint: false`
 
 These tools make changes that are safe and easily reversible:
 
-| Tool                         | Additional Hints       |
-| ---------------------------- | ---------------------- |
-| `set_container_autostart`    | `idempotentHint: true` |
-| `set_docker_autostart_order` | `idempotentHint: true` |
-| `parity_check_action`        | `idempotentHint: true` |
-| `parity_check_stop`          | `idempotentHint: true` |
-| `parity_check_pause`         | `idempotentHint: true` |
-| `parity_check_resume`        | `idempotentHint: true` |
-| `disk_spin_down`             | `idempotentHint: true` |
-| `disk_spin_up`               | `idempotentHint: true` |
-| `collector_action`           | `idempotentHint: true` |
-| `update_collector_interval`  | `idempotentHint: true` |
-| `refresh_plugin_updates`     | `idempotentHint: true` |
-| `cancel_plugin_operation`    | —                      |
-| `enable_alert_template`      | `idempotentHint: true` |
-| `update_system_time`         | —                      |
-| `create_notification`        | —                      |
-| `archive_notifications`      | —                      |
-| `unarchive_notifications`    | —                      |
-| `backup_flash_drive`         | —                      |
+| Tool                        | Additional Hints       |
+| --------------------------- | ---------------------- |
+| `set_container_autostart`   | `idempotentHint: true` |
+| `parity_check_action`       | `idempotentHint: true` |
+| `parity_check_stop`         | `idempotentHint: true` |
+| `parity_check_pause`        | `idempotentHint: true` |
+| `parity_check_resume`       | `idempotentHint: true` |
+| `disk_spin_down`            | `idempotentHint: true` |
+| `disk_spin_up`              | `idempotentHint: true` |
+| `collector_action`          | `idempotentHint: true` |
+| `update_collector_interval` | `idempotentHint: true` |
+| `refresh_plugin_updates`    | `idempotentHint: true` |
+| `cancel_plugin_operation`   | —                      |
+| `enable_alert_template`     | `idempotentHint: true` |
+| `update_system_time`        | —                      |
+| `create_notification`       | —                      |
+| `archive_notifications`     | —                      |
+| `unarchive_notifications`   | —                      |
+| `backup_flash_drive`        | —                      |
 
 > **How AI agents use annotations:** When an AI agent receives these annotations,
 > it can automatically decide whether to ask for user confirmation before calling

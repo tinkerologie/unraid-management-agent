@@ -91,7 +91,7 @@ func (s *PluginLifecycleService) runBatchUpdates(
 			return
 		}
 		handle.RecordAffectedLink(item.Link)
-		err := handle.RunCommand(opCtx, "update", item.Link)
+		err := handle.runUpdateCommand(opCtx, item.Link)
 		if err != nil {
 			if errors.Is(opCtx.Err(), context.Canceled) {
 				handle.AddResult(dto.PluginOperationItem{

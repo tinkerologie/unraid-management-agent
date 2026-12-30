@@ -1365,3 +1365,79 @@ func TestDockerLogStream_HelperAndStreamEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestDockerLogStream_StripsRepeatedPartialTimestamps(t *testing.T) {
+	const (
+		ts1 = "2026-05-01T10:00:01.123456789Z"
+		ts2 = "2026-05-01T10:00:02.000000001Z"
+	)
+	chunk := strings.Repeat("x", 16*1024)
+	frames := func(payloads ...string) []byte {
+		var b bytes.Buffer
+		for _, p := range payloads {
+			b.Write(encodeDockerFrame(1, []byte(p)))
+		}
+		return b.Bytes()
+	}
+
+	tests := []struct {
+		name       string
+		tty        bool
+		wire       []byte
+		timestamps bool
+		want       []dto.LogStreamEvent
+	}{
+		{"multiplexed partials", false, frames(ts1+" "+chunk, ts1+" "+chunk, ts1+" tail\n", ts2+" next\n"), true, []dto.LogStreamEvent{
+			{Stream: "stdout", Timestamp: ts1, Line: chunk + chunk + "tail"},
+			{Stream: "stdout", Timestamp: ts2, Line: "next"},
+		}},
+		{"multiplexed partials with differing timestamps", false, frames(ts1+" part-1 ", "2026-05-01T10:00:02+02:00 part-2\n"), true, []dto.LogStreamEvent{
+			{Stream: "stdout", Timestamp: ts1, Line: "part-1 part-2"},
+		}},
+		{"multiplexed empty final chunk", false, frames(ts1+" "+chunk, ts1+" \n"), true, []dto.LogStreamEvent{
+			{Stream: "stdout", Timestamp: ts1, Line: chunk},
+		}},
+		{"multiplexed log text keeps its own timestamps", false, frames(ts1+" "+ts1+" app "+ts2+" msg\n", ts1+" "+chunk, ts1+" "+ts1+" tail\n"), true, []dto.LogStreamEvent{
+			{Stream: "stdout", Timestamp: ts1, Line: ts1 + " app " + ts2 + " msg"},
+			{Stream: "stdout", Timestamp: ts1, Line: chunk + ts1 + " tail"},
+		}},
+		{"multiplexed without timestamps is untouched", false, frames("part ", ts1+" tail\n"), false, []dto.LogStreamEvent{
+			{Stream: "stdout", Line: "part " + ts1 + " tail"},
+		}},
+		{"tty partials", true, []byte(ts1 + " " + chunk + ts1 + " " + chunk + ts1 + " tail\r\n"), true, []dto.LogStreamEvent{
+			{Stream: "tty", Timestamp: ts1, Line: chunk + chunk + "tail"},
+		}},
+		{"tty log text keeps its own timestamps", true, []byte(ts1 + " " + ts1 + " app " + chunk[:16*1024-len(ts1)-5] + ts1 + " at " + ts2 + " tail\r\n"), true, []dto.LogStreamEvent{
+			{Stream: "tty", Timestamp: ts1, Line: ts1 + " app " + chunk[:16*1024-len(ts1)-5] + "at " + ts2 + " tail"},
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := make(chan dockerStreamItem, 8)
+			if tt.tty {
+				readDockerTTYStream(t.Context(), bytes.NewReader(tt.wire), tt.timestamps, defaultSSEMaxLineBytes, out)
+			} else {
+				readDockerMultiplexedStream(t.Context(), bytes.NewReader(tt.wire), tt.timestamps, defaultSSEMaxLineBytes, out)
+			}
+			close(out)
+
+			var got []dto.LogStreamEvent
+			eof := false
+			for item := range out {
+				if item.logEvent != nil {
+					got = append(got, *item.logEvent)
+				}
+				eof = eof || item.eof
+			}
+			if !eof || len(got) != len(tt.want) {
+				t.Fatalf("got %d events (eof=%v), want %d and eof", len(got), eof, len(tt.want))
+			}
+			for i := range tt.want {
+				if got[i] != tt.want[i] {
+					t.Errorf("event[%d]: ts=%q len=%d tail=%q, want ts=%q len=%d", i, got[i].Timestamp, len(got[i].Line),
+						got[i].Line[max(0, len(got[i].Line)-80):], tt.want[i].Timestamp, len(tt.want[i].Line))
+				}
+			}
+		})
+	}
+}

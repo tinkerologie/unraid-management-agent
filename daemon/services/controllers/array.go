@@ -106,6 +106,10 @@ func NewArrayController(ctx *domain.Context) *ArrayController {
 func (c *ArrayController) StartArray() error {
 	logger.Info("Array: Starting array...")
 
+	// Hold the slot assignment lock while the md driver starts, so no slot
+	// change can pass its stopped-array check in the meantime.
+	defer lib.LockConfigFilePath(lib.EmhttpdSocket)()
+
 	if err := c.mdcmdExec("start"); err != nil {
 		logger.Error("Array: Failed to start array: %v", err)
 		return fmt.Errorf("failed to start array: %w", err)
@@ -119,6 +123,10 @@ func (c *ArrayController) StartArray() error {
 // Uses direct /proc/mdcmd write for zero shell overhead with fallback to mdcmd binary.
 func (c *ArrayController) StopArray() error {
 	logger.Info("Array: Stopping array...")
+
+	// Wait for a slot change in progress, but do not hold the lock during a stop
+	// that may be slow: slot changes are refused until the array is stopped.
+	lib.LockConfigFilePath(lib.EmhttpdSocket)()
 
 	if err := c.mdcmdExec("stop"); err != nil {
 		logger.Error("Array: Failed to stop array: %v", err)

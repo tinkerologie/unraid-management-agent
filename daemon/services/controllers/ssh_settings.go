@@ -100,6 +100,9 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 			if err := checkSSHPortCollision(effectivePort, baseline, c.agentPort); err != nil {
 				return nil, err
 			}
+			if c.sshPortTaken(effectivePort) {
+				return nil, fmt.Errorf("%w: SSH port %d is already in use by another service", ErrConflict, effectivePort)
+			}
 		}
 
 		useSSHValue := "no"
@@ -274,22 +277,22 @@ func extractManagementAccessBaseline(varIni map[string]string) (*managementAcces
 }
 
 func checkSSHPortCollision(sshPort int, baseline *managementAccessBaseline, agentPort int) error {
-	if strings.EqualFold(baseline.useSSL, "no") {
-		httpPort := baseline.httpPort
-		if httpPort == 0 {
-			httpPort = defaultHTTPPort
-		}
-		if sshPort == httpPort {
-			return fmt.Errorf("%w: SSH port %d collides with active HTTP Management Access port", ErrConflict, sshPort)
-		}
-	} else {
-		httpsPort := baseline.httpsPort
-		if httpsPort == 0 {
-			httpsPort = defaultHTTPSPort
-		}
-		if sshPort == httpsPort {
-			return fmt.Errorf("%w: SSH port %d collides with active HTTPS Management Access port", ErrConflict, sshPort)
-		}
+	// Both web ports are reserved whatever USE_SSL says: nginx redirects from the HTTP port when
+	// SSL is on, and the HTTPS port is needed as soon as SSL is turned on.
+	httpPort := baseline.httpPort
+	if httpPort == 0 {
+		httpPort = defaultHTTPPort
+	}
+	if sshPort == httpPort {
+		return fmt.Errorf("%w: SSH port %d collides with HTTP Management Access port", ErrConflict, sshPort)
+	}
+
+	httpsPort := baseline.httpsPort
+	if httpsPort == 0 {
+		httpsPort = defaultHTTPSPort
+	}
+	if sshPort == httpsPort {
+		return fmt.Errorf("%w: SSH port %d collides with HTTPS Management Access port", ErrConflict, sshPort)
 	}
 
 	if strings.EqualFold(baseline.useTelnet, "yes") {

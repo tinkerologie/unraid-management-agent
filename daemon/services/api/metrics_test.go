@@ -443,7 +443,7 @@ func TestMetricsArrayDegradationAndConditionalSystemHealthGauges(t *testing.T) {
 		SafeMode:    new(true),
 		StartMode:   "Maintenance",
 		ConfigValid: new(false),
-		ConfigError: "ERROR_KEY_MISSING",
+		ConfigError: "invalid",
 	})
 
 	body = getMetricsBody(t, server)
@@ -639,8 +639,7 @@ mdResyncPos="0"
 			varIni: `version="7.3.1"
 safeMode="no"
 startMode="Normal"
-configValid="no"
-configError="ERROR_KEY_INVALID"
+configValid="invalid"
 mdState="STARTED"
 mdNumDisks="6"
 mdNumDisabled="0"
@@ -666,7 +665,7 @@ mdResyncPos="0"
 				"safe_mode":    false,
 				"start_mode":   "Normal",
 				"config_valid": false,
-				"config_error": "ERROR_KEY_INVALID",
+				"config_error": "invalid",
 			},
 			wantMetricsPresent: []string{
 				"unraid_system_safe_mode 0\n",

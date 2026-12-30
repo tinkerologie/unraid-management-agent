@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -324,7 +325,7 @@ func TestDocker7xParityMCPToolsRegistered(t *testing.T) {
 		destructive bool
 	}{
 		{"set_container_autostart", false, false},
-		{"set_docker_autostart_order", false, false},
+		{"set_docker_autostart_order", false, true},
 		{"update_containers", false, true},
 		{"get_container_size", true, false},
 	} {
@@ -418,5 +419,51 @@ func TestMCPUpdateContainers_CanceledAfterPartialWorkTriggersRefresh(t *testing.
 	}
 	if got := listCalls.Load(); got != 1 {
 		t.Fatalf("background update refresh list calls after partial cancel = %d, want 1", got)
+	}
+}
+
+func TestMCPContainerUpdates_ClearHTTPWriteDeadline(t *testing.T) {
+	server, _, _ := setupMCPBatchUpdateEnv(t, &domain.Context{Version: "test"})
+
+	tests := []struct {
+		name      string
+		tool      string
+		args      map[string]any
+		wantClear bool
+	}{
+		{"batch update", "update_containers", map[string]any{"containers": []string{"currentapp"}, "confirm": true}, true},
+		{"batch update without confirm", "update_containers", map[string]any{"containers": []string{"currentapp"}}, false},
+		{"batch update with invalid ref", "update_containers", map[string]any{"containers": []string{"../escape"}, "confirm": true}, false},
+		{"update all", "update_all_containers", map[string]any{"confirm": true}, true},
+		{"update all without confirm", "update_all_containers", map[string]any{"confirm": false}, false},
+		{"single update", "update_container", map[string]any{"container_id": "currentapp", "confirm": true}, true},
+		{"single update dry run", "update_container", map[string]any{"container_id": "currentapp", "dry_run": true}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": tt.tool, "arguments": tt.args},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/mcp-stateless", bytes.NewReader(payload))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			rec := &mcpDeadlineTrackingRecorder{ResponseRecorder: httptest.NewRecorder()}
+			server.GetStatelessHTTPHandler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+			}
+
+			deadlines := rec.snapshotDeadlines()
+			if len(deadlines) == 0 || deadlines[0].IsZero() {
+				t.Fatalf("deadlines = %v, want a bounded POST deadline first", deadlines)
+			}
+			if cleared := deadlines[len(deadlines)-1].IsZero(); cleared != tt.wantClear {
+				t.Errorf("deadline cleared = %v, want %v (body=%s)", cleared, tt.wantClear, rec.Body.String())
+			}
+		})
 	}
 }

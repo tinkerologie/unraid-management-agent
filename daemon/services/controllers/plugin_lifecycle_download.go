@@ -3,12 +3,15 @@ package controllers
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -86,12 +89,12 @@ func (s *PluginLifecycleService) downloadPluginManifest(ctx context.Context, raw
 			if len(via) > maxPluginInstallRedirects {
 				return fmt.Errorf("%w: too many redirects (maximum %d)", ErrInvalidPluginURL, maxPluginInstallRedirects)
 			}
-			nextURL := req.URL.String()
-			nextFilename, err := lib.PluginInstallFilenameFromURL(nextURL)
-			if err != nil {
+			// Release assets redirect to signed URLs without a .plg path, so only the
+			// scheme, credentials and host are checked here and the IP at dial time.
+			if err := lib.ValidatePluginRedirectURL(req.URL); err != nil {
 				return fmt.Errorf("%w: disallowed redirect target: %w", ErrInvalidPluginURL, err)
 			}
-			if lib.IsProtectedPluginName(nextFilename) {
+			if nextFilename := path.Base(req.URL.Path); lib.IsProtectedPluginName(nextFilename) {
 				return fmt.Errorf("%w: redirect target %q cannot be installed or overwritten through the Management Agent", ErrProtectedPlugin, nextFilename)
 			}
 			return nil
@@ -103,8 +106,13 @@ func (s *PluginLifecycleService) downloadPluginManifest(ctx context.Context, raw
 		return "", nil, fmt.Errorf("%w: build manifest request: %w", ErrInvalidPluginURL, err)
 	}
 
-	resp, err := client.Do(req) // #nosec G704 -- URL and all redirects are validated HTTPS .plg URLs dialed over a pinned-IP SSRF-safe transport.
+	resp, err := client.Do(req) // #nosec G704 -- URL and all redirects are validated HTTPS URLs dialed over a pinned-IP SSRF-safe transport.
 	if err != nil {
+		// Drop the URL from the error: a redirect target can carry a signed query.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		return "", nil, fmt.Errorf("download plugin manifest: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()

@@ -205,6 +205,7 @@ func systemSettingsContracts() []contractCapture {
 		t.Helper()
 		h := newAPIFakeEmhttpd(t, timeVarIni, "", tzTable)
 		s.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			IdentCfgPath:      h.identCfgPath,
 			TimezonesKeyPath:  h.timezonesKeyPath,
@@ -223,6 +224,7 @@ func systemSettingsContracts() []contractCapture {
 		t.Helper()
 		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
 		s.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			IdentCfgPath:      h.identCfgPath,
 			EmhttpdSocketPath: h.sockPath,
@@ -647,7 +649,7 @@ func operationalHealthContracts() []contractCapture {
 		SafeMode:     new(true),
 		StartMode:    "Normal",
 		ConfigValid:  new(false),
-		ConfigError:  "invalid_key",
+		ConfigError:  "invalid",
 		Fans:         []dto.FanInfo{},
 		Timestamp:    contractTime,
 	}

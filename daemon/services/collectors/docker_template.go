@@ -66,6 +66,9 @@ func (c *dockerTemplateCache) read(path string, entry fs.DirEntry) (usertemplate
 	}
 
 	tpl, readErr := usertemplate.Read(path)
+	if usertemplate.IsReadFailure(readErr) {
+		return usertemplate.Template{}, readErr // not cached: the file itself may be fine
+	}
 	rec := cachedUserTemplate{
 		size:     info.Size(),
 		modTime:  info.ModTime(),
@@ -143,13 +146,14 @@ func (c *DockerCollector) enrichDockerTemplates(
 		templates      map[string]usertemplate.Entry
 		networkDrivers map[string]string
 		getLANIP       func() string
+		indexErr       error
 	)
 	if isLocal {
 		var readFn usertemplate.ReadFunc
 		if c.templateCache != nil {
 			readFn = c.templateCache.read
 		}
-		templates = usertemplate.Index(ctx, c.templatesDir, readFn)
+		templates, indexErr = usertemplate.Index(ctx, c.templatesDir, readFn)
 		networkDrivers = c.listNetworkDrivers(ctx)
 
 		lanIPResolved := false
@@ -185,6 +189,10 @@ func (c *DockerCollector) enrichDockerTemplates(
 			entry, hasTemplate = templates[cont.Name]
 		}
 		applyDockerTemplateMetadata(cont, labelsByID[cont.FullID], networkMode, entry, hasTemplate, getLANIP, networkDrivers, isLocal)
+		if indexErr != nil {
+			// Without the index, a missing template proves nothing.
+			cont.IsOrphaned = false
+		}
 	}
 }
 
@@ -204,11 +212,15 @@ func EnrichContainerFromTemplates(
 	var (
 		entry       usertemplate.Entry
 		hasTemplate bool
+		err         error
 	)
 	if templatesDir != "" && info.ComposeProject == "" && info.Name != "" {
-		entry, hasTemplate = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
+		entry, hasTemplate, err = usertemplate.FindWithPath(ctx, templatesDir, info.Name, nil)
 	}
 	EnrichContainerFromTemplateEntry(info, labels, entry, hasTemplate, lanIPFn)
+	if err != nil {
+		info.IsOrphaned = false
+	}
 }
 
 // EnrichContainerFromTemplateEntry populates management origin, orphan status,

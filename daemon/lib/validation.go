@@ -829,14 +829,37 @@ func ValidatePluginInstallURL(rawURL string) error {
 	if err != nil {
 		return fmt.Errorf("invalid plugin install URL: %w", err)
 	}
+	if err := ValidatePluginRedirectURL(u); err != nil {
+		return err
+	}
+	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(rawURL, "?#") {
+		return errors.New("invalid plugin install URL: query strings and fragments are not allowed")
+	}
+	if hasTraversalSegment(u.Path) || (u.RawPath != "" && hasTraversalSegment(u.RawPath)) {
+		return errors.New("invalid plugin install URL: path must not contain traversal segments")
+	}
+	if strings.Contains(u.Path, "\\") || strings.Contains(u.RawPath, "\\") {
+		return errors.New("invalid plugin install URL: path must not contain backslashes")
+	}
+	if !strings.HasSuffix(strings.ToLower(u.Path), ".plg") {
+		return errors.New("invalid plugin install URL: path must end with .plg")
+	}
+	filename := path.Base(u.Path)
+	if !pluginInstallFilenameRegex.MatchString(filename) {
+		return fmt.Errorf("invalid plugin install URL: invalid plugin filename %q", filename)
+	}
+	return nil
+}
+
+// ValidatePluginRedirectURL validates the scheme, credentials and host of a URL
+// reached while downloading a plugin manifest. Unlike the install URL, a
+// redirect target may have any path and a query string.
+func ValidatePluginRedirectURL(u *url.URL) error {
 	if u.Scheme != "https" {
 		return errors.New("invalid plugin install URL: scheme must be https")
 	}
 	if u.User != nil {
 		return errors.New("invalid plugin install URL: embedded credentials are not allowed")
-	}
-	if u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(rawURL, "?#") {
-		return errors.New("invalid plugin install URL: query strings and fragments are not allowed")
 	}
 	if strings.Contains(u.Host, "%") {
 		return errors.New("invalid plugin install URL: host must not contain percent-encoding or zone identifiers")
@@ -853,20 +876,6 @@ func ValidatePluginInstallURL(rawURL string) error {
 	}
 	if ip := net.ParseIP(host); ip != nil && isDisallowedPluginInstallIP(ip) {
 		return fmt.Errorf("invalid plugin install URL: target IP %q is not allowed", host)
-	}
-
-	if hasTraversalSegment(u.Path) || (u.RawPath != "" && hasTraversalSegment(u.RawPath)) {
-		return errors.New("invalid plugin install URL: path must not contain traversal segments")
-	}
-	if strings.Contains(u.Path, "\\") || strings.Contains(u.RawPath, "\\") {
-		return errors.New("invalid plugin install URL: path must not contain backslashes")
-	}
-	if !strings.HasSuffix(strings.ToLower(u.Path), ".plg") {
-		return errors.New("invalid plugin install URL: path must end with .plg")
-	}
-	filename := path.Base(u.Path)
-	if !pluginInstallFilenameRegex.MatchString(filename) {
-		return fmt.Errorf("invalid plugin install URL: invalid plugin filename %q", filename)
 	}
 	return nil
 }

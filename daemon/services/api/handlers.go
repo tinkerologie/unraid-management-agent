@@ -2908,6 +2908,7 @@ func (s *Server) handleMQTTTest(w http.ResponseWriter, _ *http.Request) {
 //	@Param			message	body		dto.MQTTPublishRequest	true	"Message to publish"
 //	@Success		200		{object}	dto.Response			"Message published"
 //	@Failure		400		{object}	dto.Response			"Invalid request"
+//	@Failure		403		{object}	dto.Response			"Command topics require the admin role"
 //	@Failure		500		{object}	dto.Response			"Failed to publish"
 //	@Router			/mqtt/publish [post]
 func (s *Server) handleMQTTPublish(w http.ResponseWriter, r *http.Request) {
@@ -2938,6 +2939,13 @@ func (s *Server) handleMQTTPublish(w http.ResponseWriter, r *http.Request) {
 			Message:   "Topic is required",
 			Timestamp: time.Now(),
 		})
+		return
+	}
+
+	// The agent executes cmd/* itself, without knowing who published it, so a
+	// scoped token could otherwise act outside its domains.
+	if p := AuthPrincipalFromContext(r.Context()); strings.HasPrefix(req.Topic, "cmd/") && p.IsAuthenticated() && !p.IsAdmin() {
+		respondWithError(w, http.StatusForbidden, "Publishing to command topics requires the admin role")
 		return
 	}
 

@@ -534,7 +534,8 @@ func computeTargetUPSConfig(current *dto.UPSConfig, req *dto.UPSConfigUpdateRequ
 		}
 	}
 	if target.UPSType != "usb" {
-		if strings.TrimSpace(target.Device) == "" {
+		// An empty DEVICE makes apcupsd autodetect a MODBUS UPS over USB.
+		if strings.TrimSpace(target.Device) == "" && target.UPSType != "modbus" {
 			return nil, fmt.Errorf("%w: device is required when ups_type is %q", ErrInvalidRequest, target.UPSType)
 		}
 		if err := validateUPSDirectiveValue("device", target.Device, maxUPSDeviceLength); err != nil {

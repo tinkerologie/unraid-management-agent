@@ -43,7 +43,7 @@ func (s *Server) requireArraySlotCredential(w http.ResponseWriter, r *http.Reque
 //	@Failure		401		{object}	dto.Response					"Unauthorized"
 //	@Failure		403		{object}	dto.Response					"Verified bearer API token required or read-only mode active"
 //	@Failure		404		{object}	dto.Response					"Canonical array slot not found in disks.ini"
-//	@Failure		409		{object}	dto.Response					"Array is not STOPPED, slot is non-array (Flash/Boot/Cache), slot is occupied without force=true, or Parity slot requires allow_parity=true"
+//	@Failure		409		{object}	dto.Response					"Array is not STOPPED, slot is non-array (Flash/Boot/Cache), slot is occupied without force=true, Parity slot requires allow_parity=true, or a parity disk would be smaller than a data disk"
 //	@Failure		413		{object}	dto.Response					"Request body too large"
 //	@Failure		502		{object}	dto.Response					"emhttpd rejected or failed to confirm slot assignment"
 //	@Failure		503		{object}	dto.Response					"var.ini, disks.ini, devs.ini, or emhttpd socket unavailable"

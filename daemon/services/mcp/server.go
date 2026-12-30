@@ -530,7 +530,7 @@ type writeDeadlineControllerKey struct{}
 
 // extendPostWriteDeadline gives POST requests a bounded, longer write deadline
 // and attaches the http.ResponseController to the request context so
-// long-running tools (such as local flash backups) can clear the write deadline
+// long-running tools (such as local flash backups and image pulls) can clear the write deadline
 // after auth, confirmation, validation, and preflight succeed.
 // Writers without deadline support keep the server default.
 func extendPostWriteDeadline(next http.Handler) http.Handler {
@@ -719,11 +719,16 @@ func (s *Server) registerMonitoringTools() {
 	// Get live container configuration tool
 	addToolDirect(s, &mcp.Tool{
 		Name:        "get_container_config",
-		Description: "Get live inspected effective configuration (security controls, resolved image digest/platform, runtime health, env, labels, cmd, entrypoint, user, working_dir, normalized mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true.", // pragma: allowlist secret
+		Description: "Get live inspected effective configuration (security controls, resolved image digest/platform, runtime health, env, labels, cmd, entrypoint, user, working_dir, normalized mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true, which requires the admin role when using a scoped API token.", // pragma: allowlist secret
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerConfigArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPContainerConfigArgs) (*mcp.CallToolResult, any, error) {
 		if args.ContainerID == "" {
 			return textResult("container_id is required"), nil, nil
+		}
+		if p := mcpRequestPrincipal(req); args.IncludeSecrets && p.IsAuthenticated() && !p.IsAdmin() {
+			res := textResult("Permission denied: include_secrets=true requires the admin role")
+			res.IsError = true
+			return res, nil, nil
 		}
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
@@ -2127,6 +2132,9 @@ func (s *Server) registerNewControlTools() {
 			pull = *args.Pull
 		}
 		recreate := args.Recreate || args.Force
+		if !args.DryRun {
+			clearHTTPWriteDeadline(ctx)
+		}
 		logger.Info("MCP: Updating container '%s' (pull=%v, recreate=%v, dry_run=%v)", args.ContainerID, pull, recreate, args.DryRun)
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
@@ -2213,10 +2221,11 @@ func (s *Server) registerNewControlTools() {
 		Annotations: &mcp.ToolAnnotations{
 			DestructiveHint: new(true),
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerUpdateArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerUpdateArgs) (*mcp.CallToolResult, any, error) {
 		if !args.Confirm {
 			return textResult("Bulk container update requires confirm=true. This will update ALL containers with available updates."), nil, nil
 		}
+		clearHTTPWriteDeadline(ctx)
 		logger.Info("MCP: Updating all containers")
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck

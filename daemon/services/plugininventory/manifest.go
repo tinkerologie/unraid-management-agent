@@ -26,6 +26,7 @@ type ManifestInfo struct {
 	URL     string
 	Min     string
 	Max     string
+	Files   []string // Name of each FILE element that has one
 }
 
 // ParseManifestFile parses a local .plg regular file using the same 1 MiB size
@@ -35,6 +36,12 @@ func ParseManifestFile(path string) (ManifestInfo, error) {
 	if err != nil {
 		return ManifestInfo{}, err
 	}
+	var files []string
+	for _, file := range m.Files {
+		if file.Name != "" {
+			files = append(files, file.Name)
+		}
+	}
 	return ManifestInfo{
 		Name:    m.Name,
 		Author:  m.Author,
@@ -42,6 +49,7 @@ func ParseManifestFile(path string) (ManifestInfo, error) {
 		URL:     m.URL,
 		Min:     m.Min,
 		Max:     m.Max,
+		Files:   files,
 	}, nil
 }
 
@@ -54,6 +62,9 @@ type manifest struct {
 	Icon    string `xml:"icon,attr"`
 	Min     string `xml:"min,attr"`
 	Max     string `xml:"max,attr"`
+	Files   []struct {
+		Name string `xml:"Name,attr"`
+	} `xml:"FILE"`
 }
 
 func openRegular(path string) (*os.File, os.FileInfo, error) {

@@ -333,6 +333,7 @@ func (h *fakeArraySlotEmhttpd) newController(onUpdated func()) *ArraySlotControl
 		VarIniPath:        h.varIniPath,
 		DisksIniPath:      h.disksIniPath,
 		DevsIniPath:       h.devsIniPath,
+		MdstatPath:        h.varIniPath + ".mdstat",
 		EmhttpdSocketPath: h.sockPath,
 		PollInterval:      10 * time.Millisecond,
 		PollTimeout:       500 * time.Millisecond,
@@ -529,7 +530,7 @@ func TestArraySlotController_ParityAndOccupiedGuards(t *testing.T) {
 
 func TestArraySlotController_RunningArrayAndNonArrayAndUnknownSlots(t *testing.T) {
 	t.Run("non-STOPPED array fails closed with ErrConflict", func(t *testing.T) {
-		for _, state := range []string{"STARTED", "STARTING", "STOPPING", "NEW_ARRAY"} {
+		for _, state := range []string{"STARTED", "STARTING", "STOPPING"} {
 			t.Run(state, func(t *testing.T) {
 				varIni := fmt.Sprintf("mdState=%q\ncsrf_token=%q\n", state, "TEST_CSRF")
 				h := newFakeArraySlotEmhttpd(t, varIni, sampleDisksIni, sampleDevsIni)
@@ -829,6 +830,192 @@ func TestArraySlotController_SerializedWriteLockAcrossInstances(t *testing.T) {
 	}
 	if maxInFlight != 1 {
 		t.Fatalf("max concurrent emhttpd requests = %d, want 1 (must be serialized)", maxInFlight)
+	}
+}
+
+func TestArraySlotController_FSStateGate(t *testing.T) {
+	assign := &dto.ArraySlotAssignRequest{DiskID: "WDC_WD120EFBX-68B0EN0_ASSIGN1"}
+
+	for _, mdState := range []string{"STOPPED", "NEW_ARRAY", "RECON_DISK", "DISABLE_DISK", "SWAP_DSBL", "ERROR:PARITY_NOT_BIGGEST", "ERROR:NO_DEVICES", ""} {
+		t.Run("Stopped with mdState "+mdState, func(t *testing.T) {
+			varIni := fmt.Sprintf("mdState=%q\nfsState=\"Stopped\"\ncsrf_token=\"T\"\n", mdState)
+			h := newFakeArraySlotEmhttpd(t, varIni, sampleDisksIni, sampleDevsIni)
+			h.applyDelay = 20 * time.Millisecond
+			ctrl := h.newController(nil)
+			if resp, err := ctrl.AssignSlot(context.Background(), "disk1", assign); err != nil || resp.DiskID != assign.DiskID {
+				t.Fatalf("AssignSlot = %+v, %v; want confirmed assignment", resp, err)
+			}
+			if resp, err := ctrl.UnassignSlot(context.Background(), "disk1", nil); err != nil || resp.DiskID != "" {
+				t.Fatalf("UnassignSlot = %+v, %v; want confirmed unassignment", resp, err)
+			}
+		})
+	}
+
+	rejected := []struct{ fsState, mdState string }{
+		{"Starting", "STOPPED"}, {"Stopping", "STOPPED"}, {"Started", "STOPPED"}, {"Formatting", "STOPPED"},
+		{"Copying", "STOPPED"}, {"", "STOPPED"}, {"Stopped", "STARTED"},
+	}
+	for _, tt := range rejected {
+		t.Run("rejects fsState "+tt.fsState+" with mdState "+tt.mdState, func(t *testing.T) {
+			varIni := fmt.Sprintf("mdState=%q\nfsState=%q\ncsrf_token=\"T\"\n", tt.mdState, tt.fsState)
+			h := newFakeArraySlotEmhttpd(t, varIni, sampleDisksIni, sampleDevsIni)
+			ctrl := h.newController(nil)
+			if _, err := ctrl.AssignSlot(context.Background(), "disk1", assign); !errors.Is(err, ErrConflict) {
+				t.Errorf("AssignSlot err = %v, want ErrConflict", err)
+			}
+			if _, err := ctrl.UnassignSlot(context.Background(), "disk2", nil); !errors.Is(err, ErrConflict) {
+				t.Errorf("UnassignSlot err = %v, want ErrConflict", err)
+			}
+			if len(h.receivedForms) != 0 {
+				t.Errorf("emhttpd received %d forms, want 0", len(h.receivedForms))
+			}
+		})
+	}
+}
+
+func TestArraySlotController_SharesLockWithArrayStartStop(t *testing.T) {
+	h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, sampleDisksIni, sampleDevsIni)
+	origSocket := lib.EmhttpdSocket
+	lib.EmhttpdSocket = h.sockPath
+	t.Cleanup(func() { lib.EmhttpdSocket = origSocket })
+
+	for _, command := range []string{"start", "stop"} {
+		t.Run(command+" waits for a slot change", func(t *testing.T) {
+			written := make(chan struct{})
+			array := &ArrayController{
+				isProcMdcmdAvailable: func() bool { return true },
+				mdcmdWrite:           func(...string) error { close(written); return nil },
+			}
+			run := array.StartArray
+			if command == "stop" {
+				run = array.StopArray
+			}
+			unlock := lib.LockConfigFilePath(h.sockPath)
+			done := make(chan error, 1)
+			go func() { done <- run() }()
+			select {
+			case <-written:
+				t.Error("array command ran while a slot change held the lock")
+			case <-time.After(50 * time.Millisecond):
+			}
+			unlock()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	t.Run("slot change checks state after a running start", func(t *testing.T) {
+		starting, release := make(chan struct{}), make(chan struct{})
+		array := &ArrayController{
+			isProcMdcmdAvailable: func() bool { return true },
+			mdcmdWrite: func(...string) error {
+				close(starting)
+				<-release
+				// Only the md driver knows: emhttpd has not refreshed var.ini yet.
+				return os.WriteFile(h.varIniPath+".mdstat", []byte("sbState=1\nmdState=STARTED\n"), 0o600)
+			},
+		}
+		startDone, slotDone := make(chan error, 1), make(chan error, 1)
+		go func() { startDone <- array.StartArray() }()
+		<-starting
+		go func() {
+			_, err := h.newController(nil).UnassignSlot(context.Background(), "disk2", nil)
+			slotDone <- err
+		}()
+		select {
+		case err := <-slotDone:
+			t.Errorf("slot change finished during array start: %v", err)
+			slotDone <- err
+		case <-time.After(50 * time.Millisecond):
+		}
+		close(release)
+		if err := <-startDone; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-slotDone; !errors.Is(err, ErrConflict) {
+			t.Errorf("UnassignSlot err = %v, want ErrConflict", err)
+		}
+		if err := os.Remove(h.varIniPath + ".mdstat"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("slow stop does not hold the lock", func(t *testing.T) {
+		if err := os.WriteFile(h.varIniPath, []byte("mdState=\"STARTED\"\nfsState=\"Started\"\ncsrf_token=\"T\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stopping, release := make(chan struct{}), make(chan struct{})
+		array := &ArrayController{
+			isProcMdcmdAvailable: func() bool { return true },
+			mdcmdWrite:           func(...string) error { close(stopping); <-release; return nil },
+		}
+		stopDone := make(chan error, 1)
+		go func() { stopDone <- array.StopArray() }()
+		<-stopping
+		slotDone := make(chan error, 1)
+		go func() {
+			_, err := h.newController(nil).UnassignSlot(context.Background(), "disk2", nil)
+			slotDone <- err
+		}()
+		select {
+		case err := <-slotDone:
+			if !errors.Is(err, ErrConflict) {
+				t.Errorf("UnassignSlot err = %v, want ErrConflict", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("slot change blocked behind a slow array stop")
+		}
+		close(release)
+		if err := <-stopDone; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestArraySlotController_ParitySizeGuard(t *testing.T) {
+	const newID = "NEW_DISK_1"
+	size := func(sectors, sectorSize string) string {
+		return fmt.Sprintf("sectors=%q\nsector_size=%q\n", sectors, sectorSize)
+	}
+	tests := []struct {
+		name, slot            string
+		newSize, parity, data string
+		dataID                string
+		wantConflict          bool
+	}{
+		{name: "parity smaller than data", slot: "parity2", newSize: size("999", "512"), data: size("1000", "512"), dataID: "D2", wantConflict: true},
+		{name: "parity equal to data", slot: "parity2", newSize: size("1000", "512"), data: size("1000", "512"), dataID: "D2"},
+		{name: "parity smaller than other parity only", slot: "parity2", newSize: size("1000", "512"), parity: size("2000", "512"), data: size("1000", "512"), dataID: "D2"},
+		{name: "4Kn parity equal in bytes", slot: "parity2", newSize: size("125", "4096"), data: size("1000", "512"), dataID: "D2"},
+		{name: "data larger than parity", slot: "disk1", newSize: size("1001", "512"), parity: size("1000", "512"), wantConflict: true},
+		{name: "data equal to parity", slot: "disk1", newSize: size("1000", "512"), parity: size("1000", "512")},
+		{name: "replaced disk is ignored", slot: "disk2", newSize: size("900", "512"), parity: size("1000", "512"), data: size("2000", "512"), dataID: "D2"},
+		{name: "empty slot is ignored", slot: "parity2", newSize: size("999", "512"), data: size("1000", "512")},
+		{name: "unknown new size", slot: "parity2", data: size("1000", "512"), dataID: "D2"},
+		{name: "unknown assigned size", slot: "disk1", newSize: size("1001", "512"), parity: "size=\"400\"\n"},
+		{name: "invalid sector size", slot: "disk1", newSize: size("1001", "bad"), parity: size("1000", "512")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disks := "[\"parity\"]\nidx=\"0\"\ntype=\"Parity\"\nid=\"P1\"\n" + tt.parity +
+				"[\"disk1\"]\nidx=\"1\"\ntype=\"Data\"\nid=\"\"\n" +
+				"[\"disk2\"]\nidx=\"2\"\ntype=\"Data\"\nid=\"" + tt.dataID + "\"\n" + tt.data +
+				"[\"parity2\"]\nidx=\"29\"\ntype=\"Parity\"\nid=\"\"\n" +
+				"[\"cache\"]\nidx=\"30\"\ntype=\"Cache\"\nid=\"C1\"\n" + size("9000", "512")
+			h := newFakeArraySlotEmhttpd(t, sampleStoppedVarIni, disks, "[\"dev1\"]\nid=\""+newID+"\"\ndevice=\"sde\"\n"+tt.newSize)
+			_, err := h.newController(nil).AssignSlot(context.Background(), tt.slot, &dto.ArraySlotAssignRequest{DiskID: newID, Force: true, AllowParity: true})
+			if tt.wantConflict {
+				if !errors.Is(err, ErrConflict) {
+					t.Errorf("err = %v, want ErrConflict", err)
+				}
+				if len(h.receivedForms) != 0 {
+					t.Errorf("emhttpd received %d forms, want 0", len(h.receivedForms))
+				}
+			} else if err != nil {
+				t.Errorf("err = %v, want nil", err)
+			}
+		})
 	}
 }
 

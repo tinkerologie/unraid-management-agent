@@ -1295,7 +1295,7 @@
       ],
       "origin": "dto-constructed",
       "fixture": "system-boot-health.json",
-      "sha256": "33f6046a4fc1d88475ff0970a01d46d5e34b9db83f2b628a3cf1043273a00a47"
+      "sha256": "380ae327f2c104607e50393af63bb1204868b4adf0bea52aff0bcfc1929668a5"
     },
     {
       "id": "system-boot-health-omitted",

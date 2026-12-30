@@ -452,6 +452,17 @@ func TestSingleMutationsImmediatelyRefreshCache(t *testing.T) {
 		t.Fatalf("cache stale after single archive: %+v", c)
 	}
 
+	// Unarchive single is refused while an unread copy exists.
+	writeRawNotify(t, unreadDir, "single.notify", "warning", "Single", "S", "D", "/s", 1751500001)
+	rr = httptest.NewRecorder()
+	server.router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/single.notify/unarchive", nil))
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("unarchive over unread copy status = %d, want 409", rr.Code)
+	}
+	if err := os.Remove(filepath.Join(unreadDir, "single.notify")); err != nil {
+		t.Fatal(err)
+	}
+
 	// Unarchive single.
 	rr = httptest.NewRecorder()
 	server.router.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/notifications/single.notify/unarchive", nil))

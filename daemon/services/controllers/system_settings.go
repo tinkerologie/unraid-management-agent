@@ -25,6 +25,7 @@ const (
 	defaultSettingsPollInterval = 100 * time.Millisecond
 	defaultSettingsPollTimeout  = 2500 * time.Millisecond
 	resetTZTimeout              = 10 * time.Second
+	manualClockTolerance        = 5 * time.Second
 )
 
 // Typed controller error sentinels mapped to HTTP status codes by API handlers.
@@ -48,6 +49,7 @@ type SystemSettingsOptions struct {
 	EmhttpdSocketPath string
 	AgentPort         int
 	ListProcessNames  func() map[string]struct{}
+	SSHPortTaken      func(port int) bool // whether a process other than sshd listens on port
 	ResetTZ           func(ctx context.Context) error
 	Now               func() time.Time
 	PollInterval      time.Duration
@@ -65,6 +67,7 @@ type SystemSettingsController struct {
 	agentPort         int
 	emhttpd           *lib.EmhttpdClient
 	listProcessNames  func() map[string]struct{}
+	sshPortTaken      func(port int) bool
 	resetTZ           func(ctx context.Context) error
 	now               func() time.Time
 	pollInterval      time.Duration
@@ -86,6 +89,10 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 	timezonesKeyPath := opts.TimezonesKeyPath
 	if timezonesKeyPath == "" {
 		timezonesKeyPath = constants.TimezonesKeyPath
+	}
+	sshPortTaken := opts.SSHPortTaken
+	if sshPortTaken == nil {
+		sshPortTaken = func(port int) bool { return lib.PortHeldByOther("/proc", port, "sshd") }
 	}
 	resetTZ := opts.ResetTZ
 	if resetTZ == nil {
@@ -111,6 +118,7 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 		agentPort:         opts.AgentPort,
 		emhttpd:           lib.NewEmhttpdClient(opts.EmhttpdSocketPath, varIniPath),
 		listProcessNames:  opts.ListProcessNames,
+		sshPortTaken:      sshPortTaken,
 		resetTZ:           resetTZ,
 		now:               nowFn,
 		pollInterval:      pollInterval,
@@ -222,6 +230,17 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			effectiveServers[0] = defaultNTPServer
 		}
 
+		// localNow returns the wall-clock time in the effective timezone.
+		localNow := func() string {
+			now := c.now()
+			if effectiveTZ != "" && !strings.EqualFold(effectiveTZ, "custom") {
+				if loc, loadErr := time.LoadLocation(effectiveTZ); loadErr == nil {
+					now = now.In(loc)
+				}
+			}
+			return now.Format(lib.ManualDateTimeLayout)
+		}
+
 		var effectiveManualDT string
 		if effectiveUseNTP {
 			if req.ManualDateTime != nil {
@@ -237,13 +256,7 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			case current.useNTP:
 				return nil, fmt.Errorf("%w: manual_date_time is required when disabling NTP", ErrInvalidRequest)
 			default:
-				now := c.now()
-				if effectiveTZ != "" && !strings.EqualFold(effectiveTZ, "custom") {
-					if loc, loadErr := time.LoadLocation(effectiveTZ); loadErr == nil {
-						now = now.In(loc)
-					}
-				}
-				effectiveManualDT = now.Format(lib.ManualDateTimeLayout)
+				effectiveManualDT = localNow()
 			}
 		}
 
@@ -261,6 +274,7 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 		form.Set("NTP_SERVER3", effectiveServers[2])
 		form.Set("NTP_SERVER4", effectiveServers[3])
 
+		postedAt := time.Now()
 		if err := c.emhttpd.PostUpdate(ctx, form); err != nil {
 			if errors.Is(err, lib.ErrEmhttpdUnavailable) {
 				return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
@@ -284,6 +298,19 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 			}
 		}
 
+		// var.ini never shows whether emhttpd set the clock, so compare the clock itself.
+		if req.ManualDateTime != nil {
+			clockSet, pollErr := c.pollVarIni(ctx, func(map[string]string) bool {
+				return manualClockMatches(localNow(), effectiveManualDT, time.Since(postedAt))
+			})
+			if pollErr != nil {
+				return nil, fmt.Errorf("%w: %w", ErrUpstream, pollErr)
+			}
+			if !clockSet {
+				return nil, fmt.Errorf("%w: time settings were saved but the system clock did not change to %s", ErrUpstream, effectiveManualDT)
+			}
+		}
+
 		return c.readSystemTime()
 	}()
 
@@ -294,6 +321,18 @@ func (c *SystemSettingsController) UpdateSystemTime(ctx context.Context, req *dt
 		onUpdated()
 	}
 	return updated, nil
+}
+
+// manualClockMatches reports whether the local wall-clock time now is the requested time plus
+// at most the time elapsed since it was submitted.
+func manualClockMatches(now, requested string, elapsed time.Duration) bool {
+	nowTime, nowErr := time.Parse(lib.ManualDateTimeLayout, now)
+	requestedTime, requestedErr := time.Parse(lib.ManualDateTimeLayout, requested)
+	if nowErr != nil || requestedErr != nil {
+		return false
+	}
+	diff := nowTime.Sub(requestedTime)
+	return diff >= -manualClockTolerance && diff <= elapsed+manualClockTolerance
 }
 
 type systemTimeConfig struct {

@@ -711,6 +711,11 @@ func (s *Server) Stop() {
 	}
 }
 
+// WaitPluginRemove blocks until a plugin remove left running by Stop has finished.
+func (s *Server) WaitPluginRemove() {
+	s.pluginLifecycleService.Wait()
+}
+
 func (s *Server) waitDiskArrayRefreshStop() {
 	done := make(chan struct{})
 	go func() {
@@ -791,13 +796,20 @@ func (s *Server) TriggerDockerUpdatesRefresh() {
 }
 
 // TriggerDockerRefresh requests an immediate refresh of the Docker container and
-// network collectors when dynamic collection orchestration is active.
+// network collectors. In Manual mode it uses the collector manager's runners.
 func (s *Server) TriggerDockerRefresh() {
-	if s == nil || s.dynamic == nil {
+	if s == nil {
 		return
 	}
-	s.dynamic.RequestRefresh("docker")
-	s.dynamic.RequestRefresh("docker_networks")
+	if s.dynamic != nil {
+		s.dynamic.RequestRefresh("docker")
+		s.dynamic.RequestRefresh("docker_networks")
+		return
+	}
+	if tr, ok := s.collectorManager.(collectorTriggerer); ok {
+		tr.TriggerCollector("docker")
+		tr.TriggerCollector("docker_networks")
+	}
 }
 
 // TriggerUPSRefresh requests a best-effort asynchronous refresh of the UPS
@@ -1427,11 +1439,11 @@ func (s *Server) TokenStore() *domain.TokenStore {
 }
 
 // AuthActive reports whether bearer authentication is currently enforced via
-// either the legacy API_TOKEN or at least one active managed token.
+// either the legacy API_TOKEN or at least one non-revoked managed token.
 func (s *Server) AuthActive() bool {
 	hasManaged := false
 	if ts := s.TokenStore(); ts != nil {
-		hasManaged = ts.HasActiveTokens()
+		hasManaged = ts.RequiresAuth()
 	}
 	if s.ctx == nil {
 		return hasManaged
@@ -1440,11 +1452,11 @@ func (s *Server) AuthActive() bool {
 }
 
 // WritesLocked reports whether unauthenticated network writes are currently
-// locked (ADR 0005), accounting dynamically for active managed tokens.
+// locked (ADR 0005), accounting dynamically for managed tokens.
 func (s *Server) WritesLocked() bool {
 	hasManaged := false
 	if ts := s.TokenStore(); ts != nil {
-		hasManaged = ts.HasActiveTokens()
+		hasManaged = ts.RequiresAuth()
 	}
 	if s.ctx == nil {
 		return !hasManaged

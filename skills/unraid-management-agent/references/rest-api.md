@@ -52,11 +52,11 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/array/slots/{slot}` (PUT / DELETE) ⚠️ | Assign / unassign stopped-array Data or Parity slot via `emhttpd` (verified bearer token required; REST-only) |
 | `/array/parity-check/start` `/stop` `/pause` `/resume` | Parity check control |
 | `/system/reboot` ⚠️, `/system/shutdown` ⚠️ | Reboot / power off |
-| `/system/flash/backup` (POST) | Atomically save a pure-Go ZIP backup of `/boot` (`0600`) under `/mnt/...` and return metadata + SHA-256 (verified bearer `API_TOKEN` required) |
+| `/system/flash/backup` (POST) | Atomically save a pure-Go ZIP backup of `/boot` (`0600`) under `/mnt/...` (mounted, persistent filesystem only) and return metadata + SHA-256 (verified bearer `API_TOKEN` required) |
 | `/user-scripts/{name}/execute` ⚠️ | Run a user script |
 | `/notifications` (POST) | Create notification (supports `if_unique`) |
 | `/notifications/{id}/archive`, `/notifications/archive/all`, `/notifications/archive/batch` | Archive one / all (optional `importance`) / batch of notifications |
-| `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one / all (optional `importance`) / batch of notifications |
+| `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one (`409` if an unread copy exists) / all (optional `importance`) / batch of notifications |
 | `/notifications/archive` (DELETE) ⚠️ | Purge all archived `.notify` files |
 | `/settings/ups` (PUT) ⚠️ | Persist built-in `apcupsd` UPS configuration (tri-state `override_ups_capacity`, transactional rollback) |
 

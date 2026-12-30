@@ -84,8 +84,8 @@ Only `unraid_system_info` has the `hostname` label. The other families in this d
 | `unraid_parity_valid`                            | Gauge | -      | Parity valid (0=invalid, 1=valid)                                               |
 | `unraid_parity_check_running`                    | Gauge | -      | 1 for any non-empty parity check status except `IDLE` or `idle`, else 0         |
 | `unraid_parity_check_progress`                   | Gauge | -      | Parity check progress (0-100)                                                   |
-| `unraid_array_disabled_disks`                    | Gauge | -      | Number of disabled disks in the array                                           |
-| `unraid_array_invalid_disks`                     | Gauge | -      | Number of invalid disks in the array                                            |
+| `unraid_array_disabled_disks`                    | Gauge | -      | Number of disabled disks in the array, excluding unassigned parity slots        |
+| `unraid_array_invalid_disks`                     | Gauge | -      | Number of invalid disks in the array, excluding unassigned parity slots         |
 | `unraid_array_missing_disks`                     | Gauge | -      | Number of missing disks in the array                                            |
 | `unraid_array_unmountable_disks`                 | Gauge | -      | Number of unmountable disks in the array                                        |
 

@@ -12,7 +12,7 @@ import (
 // handleDockerAutostartOrder godoc
 //
 //	@Summary		Configure Docker autostart order and wait delays
-//	@Description	Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart) in the exact requested order with optional per-container wait delays (0..3600s). Removes the autostart file cleanly when zero entries have auto_start=true. Does not modify WebGUI userprefs.cfg.
+//	@Description	Atomically validate and write Unraid's Docker autostart file (/var/lib/docker/unraid-autostart) in the exact requested order with optional per-container wait delays (0..3600s; an omitted wait_seconds preserves the existing delay). The list replaces the whole autostart configuration: containers it does not name stop autostarting and are returned in removed. Removes the autostart file cleanly when zero entries have auto_start=true. Does not modify WebGUI userprefs.cfg.
 //	@Tags			Docker
 //	@Accept			json
 //	@Produce		json

@@ -178,6 +178,7 @@ func TestSSHSettingsHTTP_GetSSHSettings(t *testing.T) {
 		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
 		server, _ := setupTestServer()
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			IdentCfgPath:      h.identCfgPath,
 			EmhttpdSocketPath: h.sockPath,
@@ -204,6 +205,7 @@ func TestSSHSettingsHTTP_GetSSHSettings(t *testing.T) {
 	t.Run("GET returns 503 when both var.ini and ident.cfg are unreadable", func(t *testing.T) {
 		server, _ := setupTestServer()
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken: func(int) bool { return false },
 			VarIniPath:   filepath.Join(t.TempDir(), "missing-var.ini"),
 			IdentCfgPath: filepath.Join(t.TempDir(), "missing-ident.cfg"),
 		}))
@@ -221,6 +223,7 @@ func TestSSHSettingsHTTP_MiddlewareAuthAndWriteLock(t *testing.T) {
 		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
 		lockedServer := NewServer(&domain.Context{Config: domain.Config{Port: 8043}})
 		lockedServer.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -243,6 +246,7 @@ func TestSSHSettingsHTTP_MiddlewareAuthAndWriteLock(t *testing.T) {
 		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
 		authServer := NewServer(&domain.Context{Config: domain.Config{Port: 8043, APIToken: "ssh-secret"}})
 		authServer.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8043,
@@ -274,6 +278,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 
 		server, _ := setupTestServer()
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8080,
@@ -330,6 +335,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 		h := newAPIFakeSSHEmhttpd(t, apiFullSSHVarIni, "")
 		server, _ := setupTestServer()
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        h.varIniPath,
 			EmhttpdSocketPath: h.sockPath,
 			AgentPort:         8080,
@@ -371,6 +377,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 		hUnconfirmed.skipVarWrite = true
 		var unconfirmedRefreshCalls atomic.Int32
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        hUnconfirmed.varIniPath,
 			EmhttpdSocketPath: hUnconfirmed.sockPath,
 			AgentPort:         8080,
@@ -394,6 +401,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 		incomplete := strings.Replace(apiFullSSHVarIni, `USE_UPNP="no"`+"\n", "", 1)
 		hIncomplete := newAPIFakeSSHEmhttpd(t, incomplete, "")
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        hIncomplete.varIniPath,
 			EmhttpdSocketPath: hIncomplete.sockPath,
 			AgentPort:         8080,
@@ -413,6 +421,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 
 		server, _ := setupTestServer()
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        hOK.varIniPath,
 			EmhttpdSocketPath: hOK.sockPath,
 			AgentPort:         8080,
@@ -440,6 +449,7 @@ func TestSSHSettingsHTTP_UpdateErrorsRecoveryAndCacheRefresh(t *testing.T) {
 		hFail.dropConn = true
 		hFail.writeOnDrop = false
 		server.SetSystemSettingsController(controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+			SSHPortTaken:      func(int) bool { return false },
 			VarIniPath:        hFail.varIniPath,
 			EmhttpdSocketPath: hFail.sockPath,
 			AgentPort:         8080,

@@ -44,17 +44,17 @@ configValid="yes"
 			wantConfigErrorKey: false,
 		},
 		{
-			name: "safe mode and invalid config with error",
+			name: "safe mode and invalid config with explicit error",
 			varIniContent: `version="7.3.1"
 safeMode="yes"
 startMode="Maintenance"
-configValid="no"
-configError="ERROR_KEY_MISSING"
+configValid="error"
+configError="Missing key file"
 `,
 			wantSafeMode:       new(true),
 			wantStartMode:      "Maintenance",
 			wantConfigValid:    new(false),
-			wantConfigError:    "ERROR_KEY_MISSING",
+			wantConfigError:    "Missing key file",
 			wantSafeKey:        true,
 			wantStartKey:       true,
 			wantConfigValidKey: true,
@@ -76,11 +76,11 @@ configError="ERROR_KEY_MISSING"
 			name: "alternate boolean representations",
 			varIniContent: `safeMode="TRUE"
 startMode="Normal"
-configValid="0"
+configValid="YES"
 `,
 			wantSafeMode:       new(true),
 			wantStartMode:      "Normal",
-			wantConfigValid:    new(false),
+			wantConfigValid:    new(true),
 			wantConfigError:    "",
 			wantSafeKey:        true,
 			wantStartKey:       true,
@@ -88,18 +88,19 @@ configValid="0"
 			wantConfigErrorKey: false,
 		},
 		{
-			name: "numeric 1 and false boolean representations",
+			name: "false boolean representation with empty configError",
 			varIniContent: `safeMode="false"
-configValid="1"
+configValid="invalid"
+configError=""
 `,
 			wantSafeMode:       new(false),
 			wantStartMode:      "",
-			wantConfigValid:    new(true),
-			wantConfigError:    "",
+			wantConfigValid:    new(false),
+			wantConfigError:    "invalid",
 			wantSafeKey:        true,
 			wantStartKey:       false,
 			wantConfigValidKey: true,
-			wantConfigErrorKey: false,
+			wantConfigErrorKey: true,
 		},
 		{
 			name:               "missing var.ini omits all boot/config health fields",
@@ -215,6 +216,28 @@ configError=""
 	}
 }
 
+func TestSystemCollectorConfigValidReasons(t *testing.T) {
+	// Values the webGUI's ArrayOperation.page distinguishes for configValid.
+	for _, reason := range []string{"error", "invalid", "ineligible", "nokeyserver", "withdrawn"} {
+		t.Run(reason, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "var.ini")
+			if err := os.WriteFile(p, []byte("configValid=\""+reason+"\"\n"), 0o600); err != nil {
+				t.Fatalf("write var.ini: %v", err)
+			}
+			c := NewSystemCollector(&domain.Context{Hub: domain.NewEventBus(1)})
+			c.varIni = p
+			info := &dto.SystemInfo{}
+			populateBootConfigHealthFromVarIni(info, c.loadVarIni())
+			if info.ConfigValid == nil || *info.ConfigValid {
+				t.Errorf("ConfigValid = %v, want false", info.ConfigValid)
+			}
+			if info.ConfigError != reason {
+				t.Errorf("ConfigError = %q, want %q", info.ConfigError, reason)
+			}
+		})
+	}
+}
+
 func TestSystemCollectorVarIniSeamUsedForVersionAndParitySpeed(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "var.ini")
 	content := "version=\"7.3.1\"\nsbSynced=\"186 MB/s\"\n"
@@ -240,8 +263,7 @@ func TestSystemCollectorSingleVarIniLoadPopulatesAllFields(t *testing.T) {
 sbSynced="195 MB/s"
 safeMode="yes"
 startMode="Maintenance"
-configValid="no"
-configError="ERROR_KEY_MISSING"
+configValid="ineligible"
 `
 	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 		t.Fatalf("write var.ini: %v", err)
@@ -266,8 +288,8 @@ configError="ERROR_KEY_MISSING"
 	if info.ConfigValid == nil || *info.ConfigValid {
 		t.Errorf("ConfigValid = %v, want false", info.ConfigValid)
 	}
-	if info.ConfigError != "ERROR_KEY_MISSING" {
-		t.Errorf("ConfigError = %q, want ERROR_KEY_MISSING", info.ConfigError)
+	if info.ConfigError != "ineligible" {
+		t.Errorf("ConfigError = %q, want ineligible", info.ConfigError)
 	}
 	if _, err := os.Stat("/etc/unraid-version"); os.IsNotExist(err) {
 		if info.Version != "7.3.1" {

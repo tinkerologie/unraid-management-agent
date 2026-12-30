@@ -66,9 +66,11 @@ func (s *Server) registerDockerAutostartTools() {
 		Description: "Atomically configure Unraid Docker autostart order and per-container wait delays (0-3600 seconds) " +
 			"from an ordered list of {id, auto_start, wait_seconds} entries. Validates all entries up front, resolves every " +
 			"reference via Docker Engine, writes /var/lib/docker/unraid-autostart in exact requested order (removing the file " +
-			"cleanly when zero entries have auto_start=true), does not touch userprefs.cfg, and triggers a Docker refresh.",
+			"cleanly when zero entries have auto_start=true). The list replaces the whole autostart configuration: include every " +
+			"container that must keep autostarting, because unlisted ones are removed and returned in removed. An omitted " +
+			"wait_seconds preserves the existing delay; 0 clears it. Does not touch userprefs.cfg, and triggers a Docker refresh.",
 		Annotations: &mcp.ToolAnnotations{
-			DestructiveHint: new(false),
+			DestructiveHint: new(true),
 			IdempotentHint:  true,
 		},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPSetDockerAutostartOrderArgs) (*mcp.CallToolResult, any, error) {

@@ -181,6 +181,7 @@ func (h *mcpFakeEmhttpd) lastForm() url.Values {
 
 func newTestSystemSettingsController(h *mcpFakeEmhttpd, now time.Time, onUpdated func()) *controllers.SystemSettingsController {
 	return controllers.NewSystemSettingsController(controllers.SystemSettingsOptions{
+		SSHPortTaken:      func(int) bool { return false },
 		VarIniPath:        h.varIniPath,
 		IdentCfgPath:      h.identCfgPath,
 		TimezonesKeyPath:  h.timezonesKeyPath,

@@ -37,7 +37,7 @@ const (
 	tokenDisplayPrefixLen      = 12
 	maxTokenNameLen            = 128
 	tokenStoreFormatVersion    = 1
-	lastUsedPersistMinInterval = time.Minute
+	lastUsedPersistMinInterval = time.Hour
 )
 
 // AuthRole defines the authorization tier for an authenticated principal.
@@ -271,7 +271,7 @@ type tokenStoreFile struct {
 //
 // Lock ordering: persistMu MUST always be acquired before mu. Never acquire
 // persistMu while holding mu. Disk I/O (Load/writeFileAtomic) runs under
-// persistMu only so read paths (Authenticate, HasActiveTokens, List) under
+// persistMu only so read paths (Authenticate, RequiresAuth, List) under
 // mu.RLock never stall on slow USB flash fsync operations.
 type TokenStore struct {
 	persistMu     sync.Mutex
@@ -322,28 +322,6 @@ func (s *TokenStore) notifyOnChange() {
 	if fn != nil {
 		fn()
 	}
-}
-
-// NextExpiration returns the earliest future expiration timestamp among all
-// active (non-revoked, non-expired) managed tokens.
-func (s *TokenStore) NextExpiration() (time.Time, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	now := s.now()
-	var earliest time.Time
-	found := false
-	for i := range s.records {
-		rec := &s.records[i]
-		if rec.ExpiresAt == nil || !rec.isActive(now) {
-			continue
-		}
-		if !found || rec.ExpiresAt.Before(earliest) {
-			earliest = *rec.ExpiresAt
-			found = true
-		}
-	}
-	return earliest, found
 }
 
 // Load reads persisted token records from disk. A missing file starts cleanly with zero tokens.
@@ -540,15 +518,30 @@ func (s *TokenStore) Get(id string) (*TokenMetadata, bool) {
 	return nil, false
 }
 
-// HasActiveTokens reports whether at least one non-revoked, non-expired token exists.
-func (s *TokenStore) HasActiveTokens() bool {
+// RequiresAuth reports whether any non-revoked token exists. Expired tokens
+// count: expiry must end a credential's access, not open the API to everyone.
+func (s *TokenStore) RequiresAuth() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for i := range s.records {
+		if !s.records[i].Revoked {
+			return true
+		}
+	}
+	return false
+}
+
+// IsActive reports whether the token with this ID is neither revoked nor
+// expired. Long-lived streams use it to end when their credential does.
+func (s *TokenStore) IsActive(id string) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	now := s.now()
 	for i := range s.records {
-		if s.records[i].isActive(now) {
-			return true
+		if s.records[i].ID == id {
+			return s.records[i].isActive(now)
 		}
 	}
 	return false
@@ -574,7 +567,7 @@ func (s *TokenStore) activeAdminCountLocked(now time.Time) int {
 
 // Authenticate verifies a presented bearer token against all stored SHA-256 hashes
 // in constant time without early exit. On a match for an active token, it updates
-// LastUsedAt in memory and persists it on first use or when at least one minute has
+// LastUsedAt in memory and persists it on first use or when at least one hour has
 // elapsed since the last persisted timestamp.
 func (s *TokenStore) Authenticate(presented string) (*AuthPrincipal, bool) {
 	if presented == "" {

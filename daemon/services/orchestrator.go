@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"reflect"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -289,6 +288,9 @@ func (o *Orchestrator) Run() error {
 
 	// Wait for shutdown signal
 	<-ctx.Done()
+	// scripts/stop repeats SIGTERM every second. Swallow the repeats so they cannot
+	// kill the agent before it restores hardware state; a second SIGINT still does.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGTERM)
 	stop() // unregister signal handler immediately
 
 	logger.Warning("Received shutdown signal, shutting down...")
@@ -439,6 +441,11 @@ func (o *Orchestrator) shutdown(apiServer *api.Server, wg *sync.WaitGroup) {
 	if wg != nil {
 		logger.Info("Waiting for all goroutines to complete...")
 		wg.Wait()
+	}
+
+	// Last, so a slow plugin remove cannot delay restoring hardware state.
+	if apiServer != nil {
+		apiServer.WaitPluginRemove()
 	}
 
 	logger.Success("Shutdown complete")
@@ -597,6 +604,7 @@ func (o *Orchestrator) RunMCPStdio() error {
 	apiServer.Stop()
 	o.shutdownCollectors()
 	wg.Wait()
+	apiServer.WaitPluginRemove()
 	logger.Info("MCP STDIO shutdown complete")
 
 	return err
@@ -612,7 +620,7 @@ func (o *Orchestrator) initializeDiscovery(ctx context.Context) {
 	}
 
 	svc := discovery.NewService(o.ctx.DiscoveryConfig, hostname, o.ctx.Port, o.ctx.Version, o.ctx.BindAddress, o.ctx.TLSEnabled())
-	authEnabled := o.ctx.AuthEnabled(o.tokenStore != nil && o.tokenStore.HasActiveTokens())
+	authEnabled := o.ctx.AuthEnabled(o.tokenStore != nil && o.tokenStore.RequiresAuth())
 	svc.SetAuthEnabled(authEnabled)
 	svc.SetMCPDisabled(o.ctx.MCPDisabled)
 	if err := svc.Start(ctx); err != nil {
@@ -623,7 +631,7 @@ func (o *Orchestrator) initializeDiscovery(ctx context.Context) {
 }
 
 // watchDiscoveryAuth keeps mDNS mcp_auth=bearer|none synchronized with runtime
-// managed token creations, revocations, and expirations.
+// managed token creations and revocations.
 func (o *Orchestrator) watchDiscoveryAuth(ctx context.Context, svc *discovery.Service) {
 	if svc == nil || o.tokenStore == nil {
 		return
@@ -638,48 +646,12 @@ func (o *Orchestrator) watchDiscoveryAuth(ctx context.Context, svc *discovery.Se
 	})
 	defer o.tokenStore.SetOnChange(nil)
 
-	var (
-		timer   *time.Timer
-		timerCh <-chan time.Time
-	)
-	stopTimer := func() {
-		if timer != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer = nil
-			timerCh = nil
-		}
-	}
-	defer stopTimer()
-
-	syncState := func() {
-		stopTimer()
-		authEnabled := o.ctx.AuthEnabled(o.tokenStore.HasActiveTokens())
-		svc.SetAuthEnabled(authEnabled)
-		if strings.TrimSpace(o.ctx.APIToken) == "" {
-			if nextExp, ok := o.tokenStore.NextExpiration(); ok {
-				wait := max(time.Until(nextExp)+50*time.Millisecond, 10*time.Millisecond)
-				timer = time.NewTimer(wait)
-				timerCh = timer.C
-			}
-		}
-	}
-
-	syncState()
 	for {
+		svc.SetAuthEnabled(o.ctx.AuthEnabled(o.tokenStore.RequiresAuth()))
 		select {
 		case <-ctx.Done():
 			return
 		case <-changed:
-			syncState()
-		case <-timerCh:
-			timer = nil
-			timerCh = nil
-			syncState()
 		}
 	}
 }

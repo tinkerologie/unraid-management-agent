@@ -285,6 +285,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		logger.Debug("API: Failed to initialize SSE stream for %s: %v", filename, err)
 		return
 	}
+	sse.authorized = s.streamAuthorization(r.Context())
 
 	acc := newBoundedLineAccumulator(s.getSSEMaxLineBytes())
 	if lines > 0 {
@@ -595,10 +596,12 @@ func (s *Server) tailLogFile(
 			if _, seekErr := currentFile.Seek(0, io.SeekStart); seekErr != nil {
 				return &logFileIOError{err: seekErr}
 			}
+			if err := acc.Flush(emit); err != nil {
+				return err
+			}
 			curInfo = fdInfo
 			offset = 0
 			fp = fileFingerprint{}
-			acc.Reset()
 
 			if err := sse.SendRotated(filename, "truncated", time.Now().UTC()); err != nil {
 				return err

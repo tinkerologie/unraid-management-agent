@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -20,7 +21,11 @@ const (
 	maxBytes   = 1 << 20
 )
 
-var errInvalid = errors.New("invalid native user template")
+var (
+	errInvalid = errors.New("invalid native user template")
+	// errUnreadable marks a walk that finished without some files' templates.
+	errUnreadable = errors.New("unreadable native user template")
+)
 
 // Template is the part of a native user template its readers use.
 type Template struct {
@@ -65,17 +70,19 @@ type ReadFunc func(path string, entry fs.DirEntry) (Template, error)
 // directory, an oversized tree or more than one match finds nothing. A nil
 // read uses Read.
 func Find(ctx context.Context, dir, name string, read ReadFunc) (Template, bool) {
-	entry, ok := FindWithPath(ctx, dir, name, read)
-	if !ok {
+	entry, ok, err := FindWithPath(ctx, dir, name, read)
+	if (err != nil && !errors.Is(err, errUnreadable)) || !ok || entry.Path == "" {
 		return Template{}, false
 	}
 	return entry.Template, true
 }
 
 // FindWithPath returns the sole template below dir named name along with its
-// matched file path. It enforces the same traversal, safety, and ambiguity
-// limits as Find.
-func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, bool) {
+// matched file path. Several templates with that name return an empty Entry and
+// true. It enforces the same traversal and safety limits as Find, and reports a
+// missing directory, cancelled context, or oversized tree as an error. A file
+// that cannot be read is also an error, but a match in another file is returned.
+func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, bool, error) {
 	var found Entry
 	matched := false
 	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
@@ -83,42 +90,42 @@ func FindWithPath(ctx context.Context, dir, name string, read ReadFunc) (Entry, 
 			return nil
 		}
 		if matched {
-			return fs.ErrInvalid
+			found = Entry{}
+			return nil
 		}
 		matched = true
 		found = Entry{Path: path, Template: template}
 		return nil
 	})
-	if err != nil || !matched {
-		return Entry{}, false
+	if err != nil && !errors.Is(err, errUnreadable) {
+		return Entry{}, false, err
 	}
-	return found, true
+	return found, matched, err
 }
 
-// Index walks dir once and returns all unambiguously named native user
-// templates keyed by container name. Duplicate container names are omitted
-// without discarding other templates. A missing directory, cancelled context,
-// or oversized tree returns nil. A nil read uses Read.
-func Index(ctx context.Context, dir string, read ReadFunc) map[string]Entry {
+// Index walks dir once and returns all native user templates keyed by container
+// name. Duplicate container names map to an empty Entry without discarding other
+// templates. A missing directory, cancelled context, or oversized tree returns
+// an error. A file that cannot be read is also an error, but the other templates
+// are returned with it. A nil read uses Read.
+func Index(ctx context.Context, dir string, read ReadFunc) (map[string]Entry, error) {
 	index := make(map[string]Entry)
-	ambiguous := make(map[string]bool)
 	err := walkTemplates(ctx, dir, read, func(path string, template Template) error {
 		name, ok := template.SingleName()
-		if !ok || ambiguous[name] {
+		if !ok {
 			return nil
 		}
 		if _, exists := index[name]; exists {
-			delete(index, name)
-			ambiguous[name] = true
+			index[name] = Entry{}
 			return nil
 		}
 		index[name] = Entry{Path: path, Template: template}
 		return nil
 	})
-	if err != nil {
-		return nil
+	if err != nil && !errors.Is(err, errUnreadable) {
+		return nil, err
 	}
-	return index
+	return index, err
 }
 
 func walkTemplates(ctx context.Context, dir string, read ReadFunc, fn func(path string, template Template) error) error {
@@ -129,7 +136,8 @@ func walkTemplates(ctx context.Context, dir string, read ReadFunc, fn func(path 
 		read = defaultRead
 	}
 	entries := 0
-	return filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+	var unreadable error
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		entries++
 		if err != nil || ctx.Err() != nil || entries > maxEntries {
 			return fs.ErrInvalid
@@ -141,11 +149,25 @@ func walkTemplates(ctx context.Context, dir string, read ReadFunc, fn func(path 
 			return nil
 		}
 		template, err := read(path, entry)
+		if IsReadFailure(err) {
+			unreadable = fmt.Errorf("%w: %w", errUnreadable, err)
+		}
 		if err != nil {
 			return nil
 		}
 		return fn(path, template)
 	})
+	if err != nil {
+		return err
+	}
+	return unreadable
+}
+
+// IsReadFailure reports whether a template could not be read, as opposed to
+// being rejected, replaced by a symlink or deleted during the walk.
+func IsReadFailure(err error) bool {
+	var pathErr *fs.PathError
+	return errors.As(err, &pathErr) && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ELOOP)
 }
 
 func defaultRead(path string, _ fs.DirEntry) (Template, error) {

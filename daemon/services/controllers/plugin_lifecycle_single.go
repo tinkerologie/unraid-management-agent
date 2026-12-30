@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/plugininventory"
@@ -63,11 +65,14 @@ func (s *PluginLifecycleService) reverifySinglePluginTargetByLink(ctx context.Co
 }
 
 func validateSinglePluginUpdateEligibility(installed plugininventory.InstalledPlugin, force bool) error {
-	if force {
-		return nil
-	}
 	switch installed.Info.UpdateStatus {
-	case pluginUpdateStatusIncompatible, pluginUpdateStatusValidationFailed:
+	case pluginUpdateStatusIncompatible:
+		// The plugin CLI always enforces a manifest's min/max version.
+		return fmt.Errorf("%w: the new version of %q does not support the installed Unraid version (force cannot override this)", ErrPluginUpdateBlocked, installed.Info.Name)
+	case pluginUpdateStatusValidationFailed:
+		if force {
+			return nil
+		}
 		detail := ""
 		if installed.Info.ValidationMessage != "" {
 			detail = fmt.Sprintf(" (%s)", installed.Info.ValidationMessage)
@@ -80,7 +85,8 @@ func validateSinglePluginUpdateEligibility(installed plugininventory.InstalledPl
 
 // UpdatePlugin resolves an installed user plugin by manifest name, runtime .plg
 // symlink filename, or symlink stem, enforces protected-plugin and update
-// compatibility/validation guardrails, and launches an asynchronous update.
+// compatibility/validation guardrails, and launches an asynchronous update that
+// first runs "plugin check" when no newer candidate is cached.
 func (s *PluginLifecycleService) UpdatePlugin(ctx context.Context, name string, force bool) (dto.PluginOperation, error) {
 	installed, err := s.resolveSinglePluginTarget(ctx, name)
 	if err != nil {
@@ -103,26 +109,53 @@ func (s *PluginLifecycleService) UpdatePlugin(ctx context.Context, name string, 
 		// Re-verify the exact runtime link and eligibility under pluginCheckSlot so
 		// a concurrent check or removal cannot make the pre-slot guard stale and an
 		// unrelated plugin named after the link filename cannot be substituted.
-		current, err := s.reverifySinglePluginTargetByLink(opCtx, installed.Link)
-		if err != nil {
-			if errors.Is(opCtx.Err(), context.Canceled) {
-				handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+		reverify := func() (plugininventory.InstalledPlugin, bool) {
+			current, err := s.reverifySinglePluginTargetByLink(opCtx, installed.Link)
+			if err == nil {
+				err = validateSinglePluginUpdateEligibility(current, force)
+			}
+			if err != nil {
+				if errors.Is(opCtx.Err(), context.Canceled) {
+					handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+				} else {
+					handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+				}
+				return current, false
+			}
+			return current, true
+		}
+
+		current, ok := reverify()
+		if !ok {
+			return
+		}
+		// "plugin update" only installs a candidate cached by "plugin check", and
+		// that cache is empty after a reboot.
+		switch current.Info.UpdateStatus {
+		case pluginUpdateStatusAvailable, pluginUpdateStatusValidationFailed:
+		default:
+			if err := handle.RunCommand(opCtx, "check", current.Link); err != nil {
+				handle.setCommandOutcome(opCtx, "check", s.commandTimeout, err)
 				return
 			}
-			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
-			return
+			if current, ok = reverify(); !ok {
+				return
+			}
+			if current.Info.UpdateStatus == pluginUpdateStatusCurrent {
+				handle.AppendLine(fmt.Sprintf("plugin: %s is already up to date (%s)", current.Link, current.Info.Version), false)
+				handle.SetOutcome(dto.PluginOperationStatusSucceeded, "")
+				return
+			}
 		}
-		if err := validateSinglePluginUpdateEligibility(current, force); err != nil {
-			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
-			return
-		}
-		s.runSinglePluginCommand(opCtx, handle, "update", current.Link)
+		handle.RecordAffectedLink(current.Link)
+		handle.setCommandOutcome(opCtx, "update", s.commandTimeout, handle.runUpdateCommand(opCtx, current.Link))
 	})
 }
 
 // RemovePlugin resolves an installed user plugin by manifest name, runtime .plg
 // symlink filename, or symlink stem, enforces protected-plugin guardrails, and
-// launches an asynchronous removal.
+// launches an asynchronous removal. Once "plugin remove" runs it cannot be
+// cancelled: it unregisters the plugin first, so a kill leaves it half removed.
 func (s *PluginLifecycleService) RemovePlugin(ctx context.Context, name string) (dto.PluginOperation, error) {
 	installed, err := s.resolveSinglePluginTarget(ctx, name)
 	if err != nil {
@@ -146,21 +179,26 @@ func (s *PluginLifecycleService) RemovePlugin(ctx context.Context, name string) 
 			handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
 			return
 		}
-		s.runSinglePluginCommand(opCtx, handle, "remove", current.Link)
+		if !s.makeUncancellable(opCtx) {
+			handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+			return
+		}
+		removeCtx := context.WithoutCancel(opCtx)
+		handle.RecordAffectedLink(current.Link)
+		err = handle.runCommand(removeCtx, constants.PluginRemoveTimeout, handle.AppendLine, "remove", current.Link)
+		handle.setCommandOutcome(removeCtx, "remove", constants.PluginRemoveTimeout, err)
 	})
 }
 
-func (s *PluginLifecycleService) runSinglePluginCommand(opCtx context.Context, handle *operationHandle, subcommand, link string) {
-	handle.RecordAffectedLink(link)
-	err := handle.RunCommand(opCtx, subcommand, link)
+func (h *operationHandle) setCommandOutcome(opCtx context.Context, subcommand string, timeout time.Duration, err error) {
 	switch {
 	case err == nil:
-		handle.SetOutcome(dto.PluginOperationStatusSucceeded, "")
+		h.SetOutcome(dto.PluginOperationStatusSucceeded, "")
 	case errors.Is(opCtx.Err(), context.Canceled):
-		handle.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
+		h.SetOutcome(dto.PluginOperationStatusCancelled, "operation cancelled")
 	case errors.Is(err, context.DeadlineExceeded):
-		handle.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("plugin %s timed out after %v", subcommand, s.commandTimeout))
+		h.SetOutcome(dto.PluginOperationStatusFailed, fmt.Sprintf("plugin %s timed out after %v", subcommand, timeout))
 	default:
-		handle.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
+		h.SetOutcome(dto.PluginOperationStatusFailed, err.Error())
 	}
 }

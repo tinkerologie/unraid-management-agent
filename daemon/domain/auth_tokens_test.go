@@ -123,8 +123,8 @@ func TestTokenStoreCreateAuthenticateAndReload(t *testing.T) {
 	if err := store.Load(); err != nil {
 		t.Fatalf("Load() on missing file returned error: %v", err)
 	}
-	if store.HasActiveTokens() {
-		t.Fatal("empty store reported HasActiveTokens() == true")
+	if store.RequiresAuth() {
+		t.Fatal("empty store reported RequiresAuth() == true")
 	}
 
 	expires := now.Add(24 * time.Hour)
@@ -159,8 +159,8 @@ func TestTokenStoreCreateAuthenticateAndReload(t *testing.T) {
 	if len(created.Metadata.Domains) != 2 || created.Metadata.Domains[0] != "docker" || created.Metadata.Domains[1] != "vm" {
 		t.Errorf("Domains = %v, want [docker vm]", created.Metadata.Domains)
 	}
-	if !store.HasActiveTokens() {
-		t.Error("HasActiveTokens() = false after creating active token")
+	if !store.RequiresAuth() {
+		t.Error("RequiresAuth() = false after creating active token")
 	}
 
 	// Verify file permissions (0600) and SHA-256-only on-disk storage.
@@ -235,7 +235,7 @@ func TestTokenStoreCreateAuthenticateAndReload(t *testing.T) {
 		t.Error("reloaded store failed to authenticate persisted token")
 	}
 
-	// Advance clock by 30s (within 1-minute throttle) -> in-memory updates, disk not rewritten yet.
+	// Advance clock by 30s (within the 1-hour throttle) -> in-memory updates, disk not rewritten yet.
 	t30 := now.Add(30 * time.Second)
 	reloaded.nowFn = func() time.Time { return t30 }
 	if _, ok := reloaded.Authenticate(created.Token); !ok {
@@ -245,11 +245,11 @@ func TestTokenStoreCreateAuthenticateAndReload(t *testing.T) {
 		t.Errorf("in-memory LastUsedAt at t+30s = %v, want %v", got, t30)
 	}
 
-	// Advance clock past 1 minute -> LastUsedAt persists to disk.
-	t65 := now.Add(65 * time.Second)
+	// Advance clock past 1 hour -> LastUsedAt persists to disk.
+	t65 := now.Add(65 * time.Minute)
 	reloaded.nowFn = func() time.Time { return t65 }
 	if _, ok := reloaded.Authenticate(created.Token); !ok {
-		t.Fatal("Authenticate at t+65s failed")
+		t.Fatal("Authenticate at t+65m failed")
 	}
 	reloaded2 := NewTokenStore(dir)
 	reloaded2.nowFn = func() time.Time { return t65 }
@@ -257,17 +257,20 @@ func TestTokenStoreCreateAuthenticateAndReload(t *testing.T) {
 		t.Fatalf("reloaded2.Load() error: %v", err)
 	}
 	if got := reloaded2.List()[0].LastUsedAt; got == nil || !got.Equal(t65) {
-		t.Errorf("persisted LastUsedAt at t+65s = %v, want %v", got, t65)
+		t.Errorf("persisted LastUsedAt at t+65m = %v, want %v", got, t65)
 	}
 
-	// Advance clock past expiry -> Authenticate fails and HasActiveTokens becomes false.
+	// Advance clock past expiry -> Authenticate fails but authentication stays required.
 	expiredTime := expires.Add(time.Second)
 	reloaded2.nowFn = func() time.Time { return expiredTime }
 	if p, ok := reloaded2.Authenticate(created.Token); ok || p != nil {
 		t.Error("expired token authenticated successfully")
 	}
-	if reloaded2.HasActiveTokens() {
-		t.Error("HasActiveTokens() = true when only token is expired")
+	if !reloaded2.RequiresAuth() {
+		t.Error("RequiresAuth() = false when the only token is expired")
+	}
+	if reloaded2.IsActive(created.Metadata.ID) || reloaded2.IsActive("tok_unknown") {
+		t.Error("IsActive() = true for an expired or unknown token")
 	}
 }
 
@@ -670,14 +673,14 @@ func TestTokenStoreAuthenticateAndHasActiveDoNotBlockOnFsync(t *testing.T) {
 		t.Fatal("timed out waiting for Create to reach syncFileFn")
 	}
 
-	// Authenticate and HasActiveTokens must NOT stall while Create is blocked in USB fsync.
+	// Authenticate and RequiresAuth must NOT stall while Create is blocked in USB fsync.
 	readDone := make(chan struct{})
 	go func() {
 		if _, ok := store.Authenticate(seed.Token); !ok {
 			t.Error("Authenticate(seed) failed during concurrent fsync")
 		}
-		if !store.HasActiveTokens() {
-			t.Error("HasActiveTokens() = false during concurrent fsync")
+		if !store.RequiresAuth() {
+			t.Error("RequiresAuth() = false during concurrent fsync")
 		}
 		close(readDone)
 	}()
@@ -687,7 +690,7 @@ func TestTokenStoreAuthenticateAndHasActiveDoNotBlockOnFsync(t *testing.T) {
 	case <-time.After(500 * time.Millisecond):
 		close(releaseSync)
 		<-createDone
-		t.Fatal("Authenticate/HasActiveTokens blocked on slow fsync")
+		t.Fatal("Authenticate/RequiresAuth blocked on slow fsync")
 	}
 
 	close(releaseSync)
@@ -722,11 +725,11 @@ func TestTokenStoreLastUsedDiskFailureStaysThrottled(t *testing.T) {
 		t.Fatalf("syncFileFn calls within throttle window after error = %d, want 1", got)
 	}
 
-	// After 1 minute passes, it should attempt persistence once more.
-	store.nowFn = func() time.Time { return now.Add(61 * time.Second) }
+	// After 1 hour passes, it should attempt persistence once more.
+	store.nowFn = func() time.Time { return now.Add(61 * time.Minute) }
 	for range 5 {
 		if _, ok := store.Authenticate(tok.Token); !ok {
-			t.Fatal("Authenticate() after 61s failed")
+			t.Fatal("Authenticate() after 61m failed")
 		}
 	}
 	if got := syncCalls.Load(); got != 2 {
@@ -781,8 +784,8 @@ func TestTokenStoreConcurrentAuthenticateCreateRevokeStress(t *testing.T) {
 					t.Errorf("Authenticate(roSeed) failed: ok=%v p=%+v", ok, p)
 					return
 				}
-				if !store.HasActiveTokens() {
-					t.Error("HasActiveTokens() returned false while seeds active")
+				if !store.RequiresAuth() {
+					t.Error("RequiresAuth() returned false while seeds active")
 					return
 				}
 				_ = store.List()
@@ -829,93 +832,32 @@ func TestTokenStoreConcurrentAuthenticateCreateRevokeStress(t *testing.T) {
 	}
 }
 
-func TestTokenStoreOnChangeAndNextExpiration(t *testing.T) {
+func TestTokenStoreOnChange(t *testing.T) {
 	store := NewTokenStore(t.TempDir())
-	if err := store.Load(); err != nil {
-		t.Fatalf("Load(): %v", err)
-	}
-
-	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
-	store.nowFn = func() time.Time { return now }
-
-	if _, ok := store.NextExpiration(); ok {
-		t.Fatal("expected no NextExpiration on empty store")
-	}
-
-	var calls int
-	var lastHasActive bool
+	calls, lastRequired := 0, false
 	store.SetOnChange(func() {
 		calls++
-		// Must not deadlock when calling read methods inside callback.
-		lastHasActive = store.HasActiveTokens()
-		_, _ = store.NextExpiration()
+		// Must not deadlock when calling read methods inside the callback.
+		lastRequired = store.RequiresAuth()
 	})
+	check := func(step string, wantCalls int, wantRequired bool) {
+		t.Helper()
+		if calls != wantCalls || lastRequired != wantRequired {
+			t.Fatalf("%s: calls=%d required=%v, want %d and %v", step, calls, lastRequired, wantCalls, wantRequired)
+		}
+	}
 
-	// Non-expiring token triggers onChange but no NextExpiration.
-	noExp, err := store.Create(CreateTokenInput{Name: "no-exp", Role: AuthRoleReadOnly})
+	tok, err := store.Create(CreateTokenInput{Name: "ro", Role: AuthRoleReadOnly})
 	if err != nil {
-		t.Fatalf("Create(no-exp): %v", err)
+		t.Fatal(err)
 	}
-	if calls != 1 || !lastHasActive {
-		t.Fatalf("after Create(no-exp): calls=%d lastHasActive=%v, want 1 and true", calls, lastHasActive)
+	check("create", 1, true)
+	for _, step := range []string{"revoke", "idempotent re-revoke"} {
+		if _, err := store.Revoke(tok.Metadata.ID, true); err != nil {
+			t.Fatal(err)
+		}
+		check(step, 2, false)
 	}
-	if _, ok := store.NextExpiration(); ok {
-		t.Fatal("expected no NextExpiration when only non-expiring token exists")
-	}
-
-	// Add two expiring tokens; NextExpiration must return the earliest.
-	expLater := now.Add(2 * time.Hour)
-	expSooner := now.Add(15 * time.Minute)
-	laterTok, err := store.Create(CreateTokenInput{Name: "later", Role: AuthRoleReadOnly, ExpiresAt: &expLater})
-	if err != nil {
-		t.Fatalf("Create(later): %v", err)
-	}
-	soonerTok, err := store.Create(CreateTokenInput{Name: "sooner", Role: AuthRoleReadOnly, ExpiresAt: &expSooner})
-	if err != nil {
-		t.Fatalf("Create(sooner): %v", err)
-	}
-	if calls != 3 {
-		t.Fatalf("calls = %d, want 3", calls)
-	}
-	next, ok := store.NextExpiration()
-	if !ok || !next.Equal(expSooner) {
-		t.Fatalf("NextExpiration() = (%v, %v), want (%v, true)", next, ok, expSooner)
-	}
-
-	// Revoking sooner token advances NextExpiration to expLater and fires onChange.
-	if _, err := store.Revoke(soonerTok.Metadata.ID, true); err != nil {
-		t.Fatalf("Revoke(sooner): %v", err)
-	}
-	if calls != 4 {
-		t.Fatalf("calls = %d, want 4", calls)
-	}
-	next, ok = store.NextExpiration()
-	if !ok || !next.Equal(expLater) {
-		t.Fatalf("NextExpiration() after revoke = (%v, %v), want (%v, true)", next, ok, expLater)
-	}
-
-	// Idempotent re-revoke must not fire onChange again.
-	if _, err := store.Revoke(soonerTok.Metadata.ID, true); err != nil {
-		t.Fatalf("re-revoke(sooner): %v", err)
-	}
-	if calls != 4 {
-		t.Fatalf("calls after idempotent re-revoke = %d, want 4", calls)
-	}
-
-	// Advancing clock past expLater leaves no future expiration.
-	now = expLater.Add(time.Second)
-	if _, ok := store.NextExpiration(); ok {
-		t.Fatal("expected no NextExpiration after all expiring tokens expired")
-	}
-
-	// Revoking remaining active token triggers onChange with HasActiveTokens == false.
-	if _, err := store.Revoke(noExp.Metadata.ID, true); err != nil {
-		t.Fatalf("Revoke(no-exp): %v", err)
-	}
-	if calls != 5 || lastHasActive {
-		t.Fatalf("after revoking last active token: calls=%d lastHasActive=%v, want 5 and false", calls, lastHasActive)
-	}
-	_ = laterTok
 }
 
 func TestTokenStoreDefensiveErrorPaths(t *testing.T) {

@@ -27,7 +27,7 @@ A persisted Unraid configuration file stored on the server's boot device (such a
 _Avoid_: Runtime state, emhttp INI state.
 
 **Orphaned container**:
-A Docker container on Unraid that has neither a matching native Docker Manager user template (`templates-user/*.xml`) nor Docker Compose project labels (`com.docker.compose.project`), reported with `managed_by: "other"` and `is_orphaned: true`.
+A Docker container on Unraid that has neither a matching native Docker Manager user template (`templates-user/*.xml`) nor Docker Compose project labels (`com.docker.compose.project`), reported with `managed_by: "other"` and `is_orphaned: true`. Several templates with the same name still count as a match, and a failed template scan never marks a container orphaned.
 _Avoid_: Calling Docker Compose containers orphaned, or conflating orphaned containers with dangling images.
 
 **Tailscale container integration**:

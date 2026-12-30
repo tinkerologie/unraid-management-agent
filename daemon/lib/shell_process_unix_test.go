@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -155,6 +156,28 @@ func TestExecCommandStreamWithCancelHookBoundsHugeLines(t *testing.T) {
 	}
 	if lines[2] != "last-err" || truncatedFlags[2] {
 		t.Fatalf("line 2 = (%q, %v), want (last-err, false)", lines[2], truncatedFlags[2])
+	}
+}
+
+func TestExecCommandStreamWithCancelHookSplitsCarriageReturns(t *testing.T) {
+	var lines []string
+	// The plugin CLI ends each download tick with CR and the last one with CR then LF.
+	script := `printf 'plugin: downloading: a.txz ...\r'; printf 'plugin: downloading: a.txz ... 50%%\r'; ` +
+		`printf 'plugin: downloading: a.txz ... done\r'; sleep 0.1; printf '\n'; printf 'crlf\r\n\nlast'`
+	err := ExecCommandStreamWithCancelHook(t.Context(), 4096, nil, func(line string, truncated bool) {
+		if truncated {
+			t.Errorf("line %q reported as truncated", line)
+		}
+		lines = append(lines, line)
+	}, "sh", "-c", script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"plugin: downloading: a.txz ...", "plugin: downloading: a.txz ... 50%", "plugin: downloading: a.txz ... done", "crlf", "", "last",
+	}
+	if !slices.Equal(lines, want) {
+		t.Fatalf("lines = %q, want %q", lines, want)
 	}
 }
 

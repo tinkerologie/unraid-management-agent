@@ -3,6 +3,7 @@ package lib
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -440,6 +441,28 @@ func TestCalculateRAPLPowerPerPackage(t *testing.T) {
 		}
 		if power.PackageWatts < 14.99 || power.PackageWatts > 15.01 {
 			t.Errorf("PackageWatts = %v, want 15", power.PackageWatts)
+		}
+	})
+
+	t.Run("dies of one package are summed", func(t *testing.T) {
+		zones := func(energies ...uint64) []RAPLZone {
+			names := []string{"package-0-die-0", "package-0-die-1", "package-1-die-0", "package-1-die-1"}
+			out := make([]RAPLZone, len(names))
+			for i, name := range names {
+				out[i] = RAPLZone{Name: name, EnergyUJ: energies[i], MaxRange: 1_000_000_000}
+			}
+			return out
+		}
+		power := CalculateRAPLPower(
+			&RAPLReading{Packages: zones(0, 0, 0, 0), Time: now},
+			&RAPLReading{Packages: zones(10_000_000, 20_000_000, 30_000_000, 40_000_000), Time: now.Add(time.Second)},
+		)
+		want := []RAPLPackagePower{{ID: 0, Name: "package-0", Watts: 30}, {ID: 1, Name: "package-1", Watts: 70}}
+		if !slices.Equal(power.Packages, want) {
+			t.Errorf("Packages = %+v, want %+v", power.Packages, want)
+		}
+		if power.PackageWatts != 100 {
+			t.Errorf("PackageWatts = %v, want 100", power.PackageWatts)
 		}
 	})
 

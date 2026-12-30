@@ -132,6 +132,8 @@ func (p *BootInfoProvider) populateFromVarIni(info *dto.SystemBootInfo) {
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64*1024), int(maxBootVarIniBytes))
+	var fsState *string
+	var mdState string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "[") {
@@ -158,10 +160,9 @@ func (p *BootInfoProvider) populateFromVarIni(info *dto.SystemBootInfo) {
 				info.BootSizeDefaultMiB = new(parsed)
 			}
 		case "mdState":
-			if val != "" {
-				stopped := strings.EqualFold(val, "STOPPED")
-				info.ArrayStopped = new(stopped)
-			}
+			mdState = val
+		case "fsState":
+			fsState = &val
 		case "reservedNames":
 			if names := parseCommaSeparatedList(val); len(names) > 0 {
 				info.ReservedNames = names
@@ -170,6 +171,9 @@ func (p *BootInfoProvider) populateFromVarIni(info *dto.SystemBootInfo) {
 	}
 	if err := scanner.Err(); err != nil {
 		logger.Debug("BootInfo: error scanning var.ini (%s): %v", p.varIniPath, err)
+	}
+	if fsState != nil || mdState != "" {
+		info.ArrayStopped = new(lib.IsArrayStopped(fsState, mdState))
 	}
 }
 

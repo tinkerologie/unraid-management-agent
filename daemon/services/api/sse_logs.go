@@ -159,12 +159,16 @@ func parseLogStreamLines(r *http.Request) (int, error) {
 	return n, nil
 }
 
+// errStreamCredentialInactive ends a stream whose managed token was revoked or expired.
+var errStreamCredentialInactive = errors.New("API token is no longer active")
+
 // sseWriter manages Server-Sent Events headers, framing, flushing, and
 // per-write bounded deadlines over an HTTP response.
 type sseWriter struct {
 	w            http.ResponseWriter
 	rc           *http.ResponseController
 	writeTimeout time.Duration
+	authorized   func() bool // nil = no managed token to re-check
 	mu           sync.Mutex
 	buf          bytes.Buffer
 }
@@ -226,6 +230,9 @@ func (sw *sseWriter) SendEvent(eventType string, payload any) error {
 }
 
 func (sw *sseWriter) writeFrame(frame []byte) error {
+	if sw.authorized != nil && !sw.authorized() {
+		return errStreamCredentialInactive
+	}
 	if sw.writeTimeout > 0 {
 		if err := sw.rc.SetWriteDeadline(time.Now().Add(sw.writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
@@ -302,6 +309,11 @@ func (a *boundedLineAccumulator) Reset() {
 	a.pendingCR = false
 	a.discarding = false
 	a.truncated = false
+}
+
+// Pending reports whether an unfinished line is buffered.
+func (a *boundedLineAccumulator) Pending() bool {
+	return len(a.buf) > 0 || a.pendingCR || a.truncated
 }
 
 func (a *boundedLineAccumulator) appendContent(p []byte) {
@@ -391,7 +403,7 @@ func (a *boundedLineAccumulator) Feed(chunk []byte, emit func(line string, trunc
 
 // Flush emits any remaining non-empty buffered partial line and resets state.
 func (a *boundedLineAccumulator) Flush(emit func(line string, truncated bool) error) error {
-	if len(a.buf) == 0 && !a.pendingCR && !a.truncated {
+	if !a.Pending() {
 		return nil
 	}
 	if a.pendingCR {

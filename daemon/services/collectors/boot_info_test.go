@@ -757,3 +757,32 @@ func TestBootInfoProvider_LongVarIniLineAndOverflowBootSizeDefault(t *testing.T)
 		}
 	})
 }
+
+func TestBootInfoProvider_ArrayStoppedFollowsFSState(t *testing.T) {
+	tests := []struct {
+		name, varIni string
+		want         *bool
+	}{
+		{"stopped with new array", "fsState=\"Stopped\"\nmdState=\"NEW_ARRAY\"\n", new(true)},
+		{"stopped with array error", "mdState=\"ERROR:PARITY_NOT_BIGGEST\"\nfsState=\"Stopped\"\n", new(true)},
+		{"stopped with started md driver", "fsState=\"Stopped\"\nmdState=\"STARTED\"\n", new(false)},
+		{"starting", "fsState=\"Starting\"\nmdState=\"STOPPED\"\n", new(false)},
+		{"empty fsState", "fsState=\"\"\nmdState=\"STOPPED\"\n", new(false)},
+		{"no fsState and mdState stopped", "mdState=\"STOPPED\"\n", new(true)},
+		{"no fsState and new array", "mdState=\"NEW_ARRAY\"\n", new(false)},
+		{"no state keys", "NAME=\"Tower\"\n", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			varPath := filepath.Join(t.TempDir(), "var.ini")
+			if err := os.WriteFile(varPath, []byte(tt.varIni), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			info := &dto.SystemBootInfo{}
+			(&BootInfoProvider{varIniPath: varPath}).populateFromVarIni(info)
+			if (info.ArrayStopped == nil) != (tt.want == nil) || (tt.want != nil && *info.ArrayStopped != *tt.want) {
+				t.Errorf("ArrayStopped = %v, want %v", info.ArrayStopped, tt.want)
+			}
+		})
+	}
+}

@@ -137,6 +137,33 @@ func TestHardwareInventoryProvider_ListPCI_SysfsVFIOAndLspciEnrichment(t *testin
 	}
 }
 
+func TestHardwareInventoryProvider_ListPCI_VMDDomain(t *testing.T) {
+	tmp := t.TempDir()
+	const addr = "10000:e1:00.0"
+	createFakePCIDevice(t, tmp, addr, "0x8086", "0x0a54", "0x010802", "nvme", "5")
+	vfioCfg := filepath.Join(t.TempDir(), "vfio-pci.cfg")
+	if err := os.WriteFile(vfioCfg, []byte("BIND="+addr+"|8086:0a54\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider := NewHardwareInventoryProvider(HardwareInventoryOptions{
+		SysPCIDir:  tmp,
+		VFIOPciCfg: vfioCfg,
+		RunLspci: func(context.Context) (string, error) {
+			return addr + ` "Non-Volatile memory controller" "Intel Corporation" "NVMe Datacenter SSD"`, nil
+		},
+	})
+	list, err := provider.ListPCI(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Devices) != 1 {
+		t.Fatalf("got %d devices, want 1", len(list.Devices))
+	}
+	if d := list.Devices[0]; d.Address != addr || !d.VFIOConfigured || d.VendorName != "Intel Corporation" {
+		t.Errorf("VMD device = %+v", d)
+	}
+}
+
 func TestHardwareInventoryProvider_ListPCI_VFIOFilterDegradationAndEdgeCases(t *testing.T) {
 	t.Run("vfioOnly filters to bound or configured devices and skips lspci when empty", func(t *testing.T) {
 		tmp := t.TempDir()

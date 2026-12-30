@@ -33,6 +33,7 @@ func (s *Server) registerDockerBatchUpdateTools() {
 			return textResult("Selective container update requires confirm=true. This will pull images and recreate the requested containers."), nil, nil
 		}
 
+		clearHTTPWriteDeadline(ctx)
 		logger.Info("MCP: update_containers(%d requested containers, force=%v)", len(args.Containers), args.Force)
 
 		dockerCtrl := controllers.NewDockerController()

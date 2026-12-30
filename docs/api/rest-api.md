@@ -38,7 +38,7 @@ Use this guide to send requests to the Unraid Management Agent. Open `/swagger/`
 
 ## Authentication
 
-Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Send `Authorization: Bearer <token>` on every protected request (including `/api/v1/ws`, `/mcp`, and `/mcp-stateless`). The agent keeps `GET /api/v1/health` and `/swagger/` open.
+Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is configured **or** at least one non-revoked managed API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Send `Authorization: Bearer <token>` on every protected request (including `/api/v1/ws`, `/mcp`, and `/mcp-stateless`). The agent keeps `GET /api/v1/health` and `/swagger/` open. Expired tokens still count, so expiry never opens the API; revoke them, or set `API_TOKEN` to regain access if every admin token has expired.
 
 Without any configured token, the agent permits `GET`, `HEAD`, and `OPTIONS` requests and WebSocket subscriptions. It returns `403 Forbidden` for network writes unless you enable `ALLOW_UNAUTHENTICATED_WRITES` (high-impact credential-gated routes such as `/api/v1/auth/tokens*`, `/api/v1/system/flash/backup`, `/api/v1/array/slots/*`, plugin lifecycle mutations, and Community Applications installs always require a verified bearer token). See [Authentication](../guides/configuration.md#authentication) and [ADR 0009](../adr/0009-scoped-api-tokens-and-rbac.md).
 
@@ -1400,8 +1400,8 @@ Get parity check history.
 Assign an assignable drive from Unraid's native `devs.ini` to a canonical stopped-array Data or Parity slot (`disk1`, `parity`, `parity2`, etc.) via `emhttpd`.
 
 - **Authentication**: Requires a **verified bearer API token** even when `ALLOW_UNAUTHENTICATED_WRITES=true`; unauthenticated callers and read-only mode are rejected with `403 Forbidden` (`Cache-Control: no-store`).
-- **Scope**: Strictly limited to `Data` and `Parity` array slots while `mdState == "STOPPED"`. Non-array slots (`Flash`, `Boot`, `Cache`) and running arrays return `409 Conflict`. Unknown slots return `404 Not Found`.
-- **Guardrails**: Occupied slots require `"force": true`; `Parity` slots require `"allow_parity": true`; `disk_id` must match an entry in live `devs.ini` verbatim.
+- **Scope**: Strictly limited to `Data` and `Parity` array slots while the array is stopped (`fsState == "Stopped"` in `var.ini`, as in the WebGUI; `mdState == "STOPPED"` only if `fsState` is absent). This includes stopped arrays whose `mdState` is `NEW_ARRAY`, `RECON_DISK`, `DISABLE_DISK`, or `ERROR:*`. Non-array slots (`Flash`, `Boot`, `Cache`) and arrays in any other state (including `Starting` and `Stopping`) return `409 Conflict`. Unknown slots return `404 Not Found`.
+- **Guardrails**: Occupied slots require `"force": true`; `Parity` slots require `"allow_parity": true`; `disk_id` must match an entry in live `devs.ini` verbatim. A parity disk smaller than an assigned data disk, or a data disk larger than an assigned parity disk, returns `409 Conflict` even with `force`; disks whose size is unknown are not compared.
 - **REST-only**: Intentionally excluded from MCP.
 
 **Request Body**:
@@ -2241,6 +2241,29 @@ Stream live stdout/stderr (or TTY) logs from a Docker container over Server-Sent
 curl -N -H "Authorization: Bearer $TOKEN" \
   "http://192.168.20.21:8043/api/v1/docker/plex/logs/stream?lines=50&timestamps=true"
 ```
+
+---
+
+### PUT /docker/autostart
+
+Replace Unraid's Docker autostart list in the requested order. Containers the list does not name stop
+autostarting and are returned in `removed`, so include every container that must keep starting
+automatically. The autostart file is removed when no entry has `auto_start: true`.
+
+**Request Body**:
+
+```json
+{
+  "containers": [
+    { "id": "plex", "auto_start": true, "wait_seconds": 30 },
+    { "id": "sonarr", "auto_start": true },
+    { "id": "radarr", "auto_start": false }
+  ]
+}
+```
+
+`wait_seconds` (`0..3600`) is optional: when omitted, the container keeps its existing wait delay; `0` clears it.
+Invalid or duplicate references return `400`, and unknown containers return `404`, without changing the file.
 
 ---
 
@@ -4037,7 +4060,7 @@ Read Unraid's built-in `apcupsd` UPS configuration by merging `/boot/config/plug
 Apply a partial persistent update to Unraid's built-in `apcupsd` configuration (`/etc/apcupsd/apcupsd.conf`, `/boot/config/plugins/dynamix.apcupsd/dynamix.apcupsd.cfg`, `/etc/rc.d/rc.6` killpower hook, and `/etc/rc.d/rc.apcupsd` daemon lifecycle) with automatic transactional rollback on any write or daemon start failure.
 
 - Requires `Authorization: Bearer <API_TOKEN>` (when `API_TOKEN` is set) and enforces ADR 0005 write lock (`403 Forbidden` when network writes are locked).
-- Rejects empty `{}` payloads, unknown JSON fields, cross-field violations (`custom_ups_cable` required when `ups_cable == "custom"`, `device` required when `ups_type != "usb"`), and directive injection with `400 Bad Request`.
+- Rejects empty `{}` payloads, unknown JSON fields, cross-field violations (`custom_ups_cable` required when `ups_cable == "custom"`, `device` required unless `ups_type` is `usb` or `modbus`), and directive injection with `400 Bad Request`.
 - Supports tri-state `override_ups_capacity`: omit to preserve current value, pass an integer `>= 0` to set, or pass explicit `null` to clear.
 - Returns `503 Service Unavailable` if `/etc/apcupsd/apcupsd.conf` or `/etc/rc.d/rc.apcupsd` is absent.
 
@@ -4208,7 +4231,7 @@ curl -X POST http://192.168.20.21:8043/api/v1/plugins/updates/refresh
 
 #### POST /plugins/install
 
-Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path traversal, and loopback/link-local/unspecified/multicast literal or DNS-resolved hosts) and start an asynchronous plugin installation. Returns `409 Conflict` if the plugin is already installed unless `"forced": true` is provided.
+Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path traversal, and loopback/link-local/unspecified/multicast literal or DNS-resolved hosts) and start an asynchronous plugin installation. Up to 5 redirects are followed to any public HTTPS URL, so GitHub release download URLs work. Returns `409 Conflict` if the plugin is already installed unless `"forced": true` is provided.
 
 **Request Body**:
 
@@ -4243,7 +4266,7 @@ Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path tr
 
 #### POST /plugins/{name}/update
 
-Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous update (`202 Accepted` + `Location`). Refuses plugins with `update_incompatible` or `validation_failed` status (`409 Conflict`, code `plugin_update_blocked`) unless optional JSON body `{"force": true}` is supplied.
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous update (`202 Accepted` + `Location`). Refuses plugins with `update_incompatible` status, and plugins with `validation_failed` status unless optional JSON body `{"force": true}` is supplied (`409 Conflict`, code `plugin_update_blocked`). When no newer version is cached, the operation runs `plugin check` first; if the plugin is already up to date, it finishes as `succeeded` and says so in the last output line.
 
 #### POST /plugins/update-all
 
@@ -4251,7 +4274,7 @@ Inspect installed plugins and sequentially update all non-protected plugins with
 
 #### DELETE /plugins/{name}
 
-Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous removal (`202 Accepted` + `Location`). Returns `404 Not Found` if not installed and `409 Conflict` for protected plugins.
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous removal (`202 Accepted` + `Location`). A removal cannot be cancelled once it is running and is allowed up to 30 minutes. Returns `404 Not Found` if not installed and `409 Conflict` for protected plugins.
 
 #### GET /plugins/operations
 
@@ -4263,7 +4286,7 @@ Return status, timestamps, bounded output lines (max 500 lines at 4096 bytes per
 
 #### POST /plugins/operations/{id}/cancel
 
-Cancel a running plugin lifecycle operation and terminate its child Unix process group cleanly (`200 OK` on cancellation request, `404 Not Found` if unknown, `409 Conflict` if not running).
+Cancel a running plugin lifecycle operation and terminate its child Unix process group (`200 OK` on cancellation request, `404 Not Found` if unknown, `409 Conflict` if not running). A removal can only be cancelled while it is queued; once it is running, the request returns `409 Conflict` with code `operation_not_cancellable`. Package files that an interrupted install or update created in `/boot/config/plugins/<plugin>/` are deleted, so a retry downloads them again.
 
 ---
 
@@ -4414,10 +4437,10 @@ Create a pure-Go ZIP archive of `/boot` and atomically save it with `0600` permi
 }
 ```
 
-| Field               | Type    | Required | Description                                                                           |
-| ------------------- | ------- | -------- | ------------------------------------------------------------------------------------- |
-| `destination_dir`   | string  | Yes      | Existing directory whose symlink-resolved canonical path lies strictly inside `/mnt/` |
-| `compression_level` | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate; defaults to `6`)            |
+| Field               | Type    | Required | Description                                                                                                                                                    |
+| ------------------- | ------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `destination_dir`   | string  | Yes      | Existing directory whose symlink-resolved canonical path lies strictly inside `/mnt/` on a mounted, persistent filesystem (not `tmpfs`, `ramfs`, or `overlay`) |
+| `compression_level` | integer | No       | ZIP compression level (`0` = store only, `1–9` = deflate; defaults to `6`)                                                                                     |
 
 **Response (200 OK)**:
 
@@ -4434,16 +4457,16 @@ Create a pure-Go ZIP archive of `/boot` and atomically save it with `0600` permi
 
 **Status Codes**:
 
-| Code  | Meaning                                                                         |
-| ----- | ------------------------------------------------------------------------------- |
-| `200` | Backup archive saved atomically and verified; returns metadata JSON             |
-| `400` | Invalid JSON, invalid `compression_level`, or `destination_dir` outside `/mnt/` |
-| `401` | Missing or invalid bearer token when `API_TOKEN` is configured                  |
-| `403` | No verified bearer `API_TOKEN` configured or agent is in read-only mode         |
-| `409` | Another flash backup is already in progress (shared single-flight lock)         |
-| `413` | Request body exceeds maximum size                                               |
-| `503` | `/boot` is missing or unreadable                                                |
-| `507` | Destination available space (`statfs`) is below 1.5x the included `/boot` size  |
+| Code  | Meaning                                                                                                           |
+| ----- | ----------------------------------------------------------------------------------------------------------------- |
+| `200` | Backup archive saved atomically and verified; returns metadata JSON                                               |
+| `400` | Invalid JSON, invalid `compression_level`, or `destination_dir` outside `/mnt/` or not on a persistent filesystem |
+| `401` | Missing or invalid bearer token when `API_TOKEN` is configured                                                    |
+| `403` | No verified bearer `API_TOKEN` configured or agent is in read-only mode                                           |
+| `409` | Another flash backup is already in progress (shared single-flight lock)                                           |
+| `413` | Request body exceeds maximum size                                                                                 |
+| `503` | `/boot` is missing or unreadable                                                                                  |
+| `507` | Destination available space (`statfs`) is below 1.5x the included `/boot` size                                    |
 
 **Example**:
 
@@ -5085,8 +5108,8 @@ Prometheus exposition format endpoint for native Grafana integration.
 |              | `unraid_parity_valid`                            | Gauge   | -                                | Parity validity (1=valid, 0=invalid)                                                 |
 |              | `unraid_parity_check_running`                    | Gauge   | -                                | 1 for a non-empty check status except `IDLE` or `idle`, else 0                       |
 |              | `unraid_parity_check_progress`                   | Gauge   | -                                | Parity check progress (0-100)                                                        |
-|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array                                                |
-|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array                                                 |
+|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array, excluding unassigned parity slots             |
+|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array, excluding unassigned parity slots              |
 |              | `unraid_array_missing_disks`                     | Gauge   | -                                | Number of missing disks in the array                                                 |
 |              | `unraid_array_unmountable_disks`                 | Gauge   | -                                | Number of unmountable disks in the array                                             |
 | **Disks**    | `unraid_disk_temperature_celsius`                | Gauge   | disk, device, type               | Disk temperature; `type` is `Flash`, `SSD` (cache or pool) or `HDD`                  |

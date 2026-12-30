@@ -142,7 +142,7 @@ func logMCPRejection(category, method, path string) {
 // cross-origin clients.
 // authMiddlewareWithStore enforces bearer authentication whenever either the
 // legacy API_TOKEN is configured or the managed token store has at least one
-// active (non-revoked, non-expired) token. It attaches the verified
+// non-revoked token. It attaches the verified
 // domain.AuthPrincipal to the request context for downstream RBAC and MCP layers.
 func authMiddlewareWithStore(token, mcpConnectSecret string, tokenStoreFn func() *domain.TokenStore) mux.MiddlewareFunc {
 	expected := []byte(strings.TrimSpace(token))
@@ -174,7 +174,7 @@ func authMiddlewareWithStore(token, mcpConnectSecret string, tokenStoreFn func()
 			if tokenStoreFn != nil {
 				store = tokenStoreFn()
 			}
-			authActive := len(expected) > 0 || (store != nil && store.HasActiveTokens())
+			authActive := len(expected) > 0 || (store != nil && store.RequiresAuth())
 			if !authActive {
 				next.ServeHTTP(w, r)
 				return

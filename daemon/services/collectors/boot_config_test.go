@@ -240,6 +240,55 @@ func TestSystemSettingsModelKeyAlignment(t *testing.T) {
 	}
 }
 
+func TestSystemSettingsTimezoneKey(t *testing.T) {
+	tests := []struct {
+		name     string
+		initial  string
+		wantRead string
+		wantFile string
+	}{
+		{"timeZone only", "timeZone=\"UTC\"\n", "UTC", "timeZone=\"Europe/London\"\n"},
+		{"stray TIMEZONE after timeZone is ignored", "timeZone=\"UTC\"\nTIMEZONE=\"Asia/Tokyo\"\n", "UTC", "timeZone=\"Europe/London\"\nTIMEZONE=\"Asia/Tokyo\"\n"},
+		{"stray TIMEZONE before timeZone is ignored", "TIMEZONE=\"Asia/Tokyo\"\ntimeZone=\"UTC\"\n", "UTC", "TIMEZONE=\"Asia/Tokyo\"\ntimeZone=\"Europe/London\"\n"},
+		{"TIMEZONE only is read, timeZone is written", "TIMEZONE=\"Asia/Tokyo\"\n", "Asia/Tokyo", "TIMEZONE=\"Asia/Tokyo\"\ntimeZone=\"Europe/London\"\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfgPath := filepath.Join(dir, "ident.cfg")
+			if err := os.WriteFile(cfgPath, []byte(tt.initial), 0o600); err != nil {
+				t.Fatalf("write ident.cfg: %v", err)
+			}
+			c := NewConfigCollectorWithDir(dir)
+			got, err := c.GetSystemSettings()
+			if err != nil {
+				t.Fatalf("GetSystemSettings() before update: %v", err)
+			}
+			if got.Timezone != tt.wantRead {
+				t.Errorf("Timezone before update = %q, want %q", got.Timezone, tt.wantRead)
+			}
+
+			if err := c.UpdateSystemSettings(&dto.SystemSettings{Timezone: "Europe/London"}); err != nil {
+				t.Fatalf("UpdateSystemSettings() error: %v", err)
+			}
+			raw, err := os.ReadFile(cfgPath) // #nosec G304 -- test temp dir
+			if err != nil {
+				t.Fatalf("read ident.cfg: %v", err)
+			}
+			if string(raw) != tt.wantFile {
+				t.Errorf("ident.cfg = %q, want %q", raw, tt.wantFile)
+			}
+			after, err := c.GetSystemSettings()
+			if err != nil {
+				t.Fatalf("GetSystemSettings() after update: %v", err)
+			}
+			if after.Timezone != "Europe/London" {
+				t.Errorf("Timezone after update = %q, want Europe/London", after.Timezone)
+			}
+		})
+	}
+}
+
 func TestUpdateSystemSettingsDeduplicationAndAppend(t *testing.T) {
 	t.Run("deduplicates patched keys only and preserves untouched duplicates", func(t *testing.T) {
 		dir := t.TempDir()
@@ -279,7 +328,7 @@ func TestUpdateSystemSettingsDeduplicationAndAppend(t *testing.T) {
 			`USE_SSH="yes"`,
 			`USE_SSH="yes"`,
 			`COMMENT="Old"`,
-			`TIMEZONE="Europe/Amsterdam"`,
+			`timeZone="Europe/Amsterdam"`,
 			`DATE_FORMAT="%Y-%m-%d"`,
 			"",
 		}, "\n")
@@ -305,7 +354,7 @@ func TestUpdateSystemSettingsDeduplicationAndAppend(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read ident.cfg: %v", err)
 		}
-		want := "NAME=\"Tower\"\nUSE_SSH=\"yes\"\nTIMEZONE=\"UTC\"\n"
+		want := "NAME=\"Tower\"\nUSE_SSH=\"yes\"\ntimeZone=\"UTC\"\n"
 		if string(gotBytes) != want {
 			t.Errorf("got:\n%q\nwant:\n%q", string(gotBytes), want)
 		}

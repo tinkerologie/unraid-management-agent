@@ -310,13 +310,13 @@ func TestMCPAutostartTools_ReadOnlyWriteLockAndToolPolicy(t *testing.T) {
 		for _, item := range catalog {
 			byName[item.Name] = item
 		}
-		for _, name := range []string{"set_container_autostart", "set_docker_autostart_order"} {
+		for name, wantDestructive := range map[string]bool{"set_container_autostart": false, "set_docker_autostart_order": true} {
 			item, ok := byName[name]
 			if !ok {
 				t.Fatalf("tool %q missing from ToolPolicyStore catalog", name)
 			}
-			if item.Category != "docker" || item.ReadOnly || item.Destructive {
-				t.Errorf("catalog %q = %+v, want category=docker readOnly=false destructive=false", name, item)
+			if item.Category != "docker" || item.ReadOnly || item.Destructive != wantDestructive {
+				t.Errorf("catalog %q = %+v, want category=docker readOnly=false destructive=%v", name, item, wantDestructive)
 			}
 		}
 

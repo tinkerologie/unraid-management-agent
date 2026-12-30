@@ -401,6 +401,8 @@ curl -X POST http://localhost:8043/api/v1/mqtt/publish \
   }'
 ```
 
+Scoped API tokens need the `admin` role to publish to `cmd/*` topics, because the agent executes those commands itself.
+
 ## Advanced Configuration
 
 ### TLS/SSL

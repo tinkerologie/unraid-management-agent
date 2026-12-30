@@ -255,7 +255,7 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 		Timestamp: time.Now(),
 	}
 
-	var sysModel, legacyModel string
+	var sysModel, legacyModel, timeZone, legacyTimeZone string
 
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
@@ -281,8 +281,10 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 			sysModel = value
 		case "MODEL":
 			legacyModel = value
+		case "timeZone":
+			timeZone = value
 		case "TIMEZONE":
-			settings.Timezone = value
+			legacyTimeZone = value
 		case "DATE_FORMAT":
 			settings.DateFormat = value
 		case "TIME_FORMAT":
@@ -300,6 +302,11 @@ func parseSystemSettings(r io.Reader) (*dto.SystemSettings, error) {
 		settings.Model = sysModel
 	} else {
 		settings.Model = legacyModel
+	}
+	if timeZone != "" {
+		settings.Timezone = timeZone
+	} else {
+		settings.Timezone = legacyTimeZone
 	}
 
 	return settings, nil
@@ -530,7 +537,8 @@ func (c *ConfigCollector) UpdateSystemSettings(settings *dto.SystemSettings) err
 		updates = append(updates, bootConfigUpdate{key: "SYS_MODEL", value: settings.Model, fallbackKey: "MODEL"})
 	}
 	if settings.Timezone != "" {
-		updates = append(updates, bootConfigUpdate{key: "TIMEZONE", value: settings.Timezone})
+		// No fallbackKey: Unraid never reads TIMEZONE, so updating it in place would have no effect.
+		updates = append(updates, bootConfigUpdate{key: "timeZone", value: settings.Timezone})
 	}
 	if settings.DateFormat != "" {
 		updates = append(updates, bootConfigUpdate{key: "DATE_FORMAT", value: settings.DateFormat})

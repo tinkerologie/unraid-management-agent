@@ -500,6 +500,17 @@ func (c *FlashBackupController) measureIncludedBootBytes(ctx context.Context, ro
 	return total, nil
 }
 
+// isVolatileFilesystem reports whether a statfs magic number belongs to a
+// filesystem that Unraid keeps in RAM: tmpfs, ramfs (both used for the root
+// filesystem) or an overlay on top of them.
+func isVolatileFilesystem(magic uint32) bool {
+	switch magic {
+	case 0x01021994, 0x858458f6, 0x794c7630:
+		return true
+	}
+	return false
+}
+
 func (c *FlashBackupController) checkDestinationFreeSpace(resolvedDest string, includedBytes uint64) error {
 	var requiredBytes uint64
 	if includedBytes > math.MaxUint64/2 {
@@ -511,6 +522,10 @@ func (c *FlashBackupController) checkDestinationFreeSpace(resolvedDest string, i
 	var st syscall.Statfs_t
 	if err := c.statfsFn(resolvedDest, &st); err != nil {
 		return fmt.Errorf("check destination free space: %w", err)
+	}
+	//nolint:gosec,unconvert // G115: filesystem magic numbers are 32-bit; st.Type is uint32 on macOS and int64 on Linux
+	if isVolatileFilesystem(uint32(st.Type)) {
+		return fmt.Errorf("%w: destination_dir %q is not on a persistent filesystem (it is held in RAM and lost at reboot); check that the disk or share is mounted", ErrInvalidRequest, resolvedDest)
 	}
 	if st.Bsize <= 0 {
 		return fmt.Errorf("invalid filesystem block size %d for %q", st.Bsize, resolvedDest)
