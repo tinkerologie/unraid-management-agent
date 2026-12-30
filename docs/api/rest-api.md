@@ -4208,7 +4208,7 @@ curl -X POST http://192.168.20.21:8043/api/v1/plugins/updates/refresh
 
 #### POST /plugins/install
 
-Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path traversal, and loopback/link-local/unspecified/multicast literal or DNS-resolved hosts) and start an asynchronous plugin installation. Returns `409 Conflict` if the plugin is already installed unless `"forced": true` is provided.
+Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path traversal, and loopback/link-local/unspecified/multicast literal or DNS-resolved hosts) and start an asynchronous plugin installation. Up to 5 redirects are followed to any public HTTPS URL, so GitHub release download URLs work. Returns `409 Conflict` if the plugin is already installed unless `"forced": true` is provided.
 
 **Request Body**:
 
@@ -4243,7 +4243,7 @@ Validate an HTTPS `.plg` URL (rejecting non-HTTPS, embedded credentials, path tr
 
 #### POST /plugins/{name}/update
 
-Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous update (`202 Accepted` + `Location`). Refuses plugins with `update_incompatible` or `validation_failed` status (`409 Conflict`, code `plugin_update_blocked`) unless optional JSON body `{"force": true}` is supplied.
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous update (`202 Accepted` + `Location`). Refuses plugins with `update_incompatible` status, and plugins with `validation_failed` status unless optional JSON body `{"force": true}` is supplied (`409 Conflict`, code `plugin_update_blocked`). When no newer version is cached, the operation runs `plugin check` first; if the plugin is already up to date, it finishes as `succeeded` and says so in the last output line.
 
 #### POST /plugins/update-all
 
@@ -4251,7 +4251,7 @@ Inspect installed plugins and sequentially update all non-protected plugins with
 
 #### DELETE /plugins/{name}
 
-Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous removal (`202 Accepted` + `Location`). Returns `404 Not Found` if not installed and `409 Conflict` for protected plugins.
+Resolve an installed user plugin by manifest name, runtime `.plg` symlink filename, or stem and start an asynchronous removal (`202 Accepted` + `Location`). A removal cannot be cancelled once it is running and is allowed up to 30 minutes. Returns `404 Not Found` if not installed and `409 Conflict` for protected plugins.
 
 #### GET /plugins/operations
 
@@ -4263,7 +4263,7 @@ Return status, timestamps, bounded output lines (max 500 lines at 4096 bytes per
 
 #### POST /plugins/operations/{id}/cancel
 
-Cancel a running plugin lifecycle operation and terminate its child Unix process group cleanly (`200 OK` on cancellation request, `404 Not Found` if unknown, `409 Conflict` if not running).
+Cancel a running plugin lifecycle operation and terminate its child Unix process group (`200 OK` on cancellation request, `404 Not Found` if unknown, `409 Conflict` if not running). A removal can only be cancelled while it is queued; once it is running, the request returns `409 Conflict` with code `operation_not_cancellable`. Package files that an interrupted install or update created in `/boot/config/plugins/<plugin>/` are deleted, so a retry downloads them again.
 
 ---
 

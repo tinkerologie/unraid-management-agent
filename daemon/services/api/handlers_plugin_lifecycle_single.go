@@ -15,7 +15,7 @@ import (
 // handlePluginUpdate godoc
 //
 //	@Summary		Update an installed Unraid .plg plugin
-//	@Description	Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Protected plugins return 409 Conflict; plugins with update_incompatible or validation_failed status return 409 Conflict unless force is true. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
+//	@Description	Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous update. Runs a plugin check first when no newer version is cached; a plugin that is already up to date finishes as succeeded. Protected plugins and plugins with update_incompatible status return 409 Conflict; plugins with validation_failed status return 409 Conflict unless force is true. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
 //	@Tags			Plugins
 //	@Accept			json
 //	@Produce		json
@@ -79,7 +79,7 @@ func (s *Server) handlePluginUpdate(w http.ResponseWriter, r *http.Request) {
 // handlePluginRemove godoc
 //
 //	@Summary		Remove an installed Unraid .plg plugin
-//	@Description	Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal. Protected plugins return 409 Conflict directing the operator to Unraid's Plugin Manager. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
+//	@Description	Resolve an installed user plugin by manifest name, runtime .plg symlink filename, or stem and start an asynchronous removal, which cannot be cancelled once it is running. Protected plugins return 409 Conflict directing the operator to Unraid's Plugin Manager. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
 //	@Tags			Plugins
 //	@Produce		json
 //	@Security		BearerAuth

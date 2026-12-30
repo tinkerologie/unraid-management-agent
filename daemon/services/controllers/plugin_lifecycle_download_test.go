@@ -265,10 +265,10 @@ func TestPluginLifecycleDownloadRejectsDisallowedRedirects(t *testing.T) {
 			wantSub:  ErrProtectedPlugin.Error(),
 		},
 		{
-			name:     "query string on redirect",
+			name:     "credentials on redirect",
 			startURL: fmt.Sprintf("https://example.com:%s/start.plg", port),
-			location: fmt.Sprintf("https://example.com:%s/other.plg?token=1", port),
-			wantSub:  "query strings",
+			location: fmt.Sprintf("https://user:pass@example.com:%s/asset?token=1", port),
+			wantSub:  "embedded credentials",
 		},
 		{
 			name:     "literal loopback redirect",
@@ -333,6 +333,59 @@ func TestPluginLifecycleDownloadRejectsDisallowedRedirects(t *testing.T) {
 				t.Fatal("runner must never be called on rejected redirect")
 			}
 		})
+	}
+}
+
+func TestPluginLifecycleDownloadFollowsGitHubReleaseRedirect(t *testing.T) {
+	var port string
+	var assetStatus atomic.Int32
+	assetStatus.Store(http.StatusOK)
+	ts, clientTLS, srvPort := newManifestTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".plg") {
+			http.Redirect(w, r, fmt.Sprintf("https://release-assets.example.com:%s/github-production-release-asset/212613049/82d5bc71?sp=r&sig=secret", port), http.StatusFound)
+			return
+		}
+		if assetStatus.Load() != http.StatusOK {
+			panic(http.ErrAbortHandler)
+		}
+		_, _ = w.Write([]byte(`<PLUGIN name="foo" version="2026.01.01" pluginURL="https://example.com/foo.plg"/>`))
+	}))
+	port = srvPort
+
+	f := newPluginLifecycleFixture(t)
+	var installed string
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver: &f.resolver,
+		Slot:     make(chan struct{}, 1),
+		LookupIP: publicLookup,
+		Runner: func(_ context.Context, _ func(string, bool), _ string, args ...string) error {
+			installed = filepath.Base(args[1])
+			return nil
+		},
+	})
+	svc.downloadTLSConfig = clientTLS
+	svc.downloadDialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, ts.Listener.Addr().String())
+	}
+	t.Cleanup(svc.Close)
+
+	rawURL := fmt.Sprintf("https://example.com:%s/o/r/releases/latest/download/foo.plg", port)
+	op, err := svc.InstallPlugin(t.Context(), rawURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done := waitForOperationDone(t, svc, op.ID); done.Status != dto.PluginOperationStatusSucceeded || installed != "foo.plg" {
+		t.Fatalf("status = %q (err=%q), installed = %q, want foo.plg installed", done.Status, done.Error, installed)
+	}
+
+	// The signed asset URL must not reach the operation history.
+	assetStatus.Store(http.StatusInternalServerError)
+	op, err = svc.InstallPlugin(t.Context(), rawURL, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done := waitForOperationDone(t, svc, op.ID); done.Status != dto.PluginOperationStatusFailed || strings.Contains(done.Error, "secret") {
+		t.Fatalf("status = %q, err = %q, want failed without the signed URL", done.Status, done.Error)
 	}
 }
 

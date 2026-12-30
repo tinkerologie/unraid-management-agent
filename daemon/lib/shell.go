@@ -195,7 +195,8 @@ func ExecCommandOutputWithCancelHook(ctx context.Context, inspect func(pgid int)
 }
 
 // ExecCommandStreamWithCancelHook executes a command directly without shell
-// expansion, streaming combined stdout and stderr line by line to onLine.
+// expansion, streaming combined stdout and stderr line by line to onLine. A line
+// ends at LF, CR or CRLF.
 // Each emitted line is bounded to maxLineBytes (defaulting to 4096 when <= 0),
 // draining any excess bytes without failing or growing memory unboundedly and
 // reporting truncated=true for that line. When ctx is cancelled, it freezes
@@ -267,38 +268,38 @@ func ExecCommandStreamWithCancelHook(
 	return nil
 }
 
+// streamBoundedLines ends a line at LF, CR or CRLF. The plugin CLI ends download
+// progress with a bare CR, so a line is emitted as soon as its CR arrives.
 func streamBoundedLines(r io.Reader, maxLineBytes int, onLine func(line string, truncated bool)) {
 	reader := bufio.NewReaderSize(r, 4096)
 	buf := make([]byte, 0, min(maxLineBytes, 4096))
 	truncated := false
+	afterCR := false
+	emit := func() {
+		if onLine != nil {
+			onLine(string(buf), truncated)
+		}
+		buf = buf[:0]
+		truncated = false
+	}
 	for {
-		frag, isPrefix, err := reader.ReadLine()
-		if len(frag) > 0 {
-			remaining := maxLineBytes - len(buf)
-			if remaining > 0 {
-				if len(frag) <= remaining {
-					buf = append(buf, frag...)
-				} else {
-					buf = append(buf, frag[:remaining]...)
-					truncated = true
-				}
-			} else {
-				truncated = true
-			}
-		}
-		if isPrefix && err == nil {
-			continue
-		}
-		if err == nil || len(buf) > 0 || truncated {
-			if onLine != nil {
-				onLine(string(buf), truncated)
-			}
-			buf = buf[:0]
-			truncated = false
-		}
+		b, err := reader.ReadByte()
 		if err != nil {
+			if len(buf) > 0 || truncated {
+				emit()
+			}
 			return
 		}
+		switch {
+		case b == '\n' && afterCR: // second half of CRLF
+		case b == '\n' || b == '\r':
+			emit()
+		case len(buf) < maxLineBytes:
+			buf = append(buf, b)
+		default:
+			truncated = true
+		}
+		afterCR = b == '\r'
 	}
 }
 

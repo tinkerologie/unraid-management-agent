@@ -24,18 +24,20 @@ import (
 
 // Sentinel errors returned by PluginLifecycleService and mapped to HTTP status codes.
 var (
-	ErrInvalidPluginURL       = errors.New("invalid plugin install URL")
-	ErrInvalidPluginName      = errors.New("invalid plugin name")
-	ErrPluginNotFound         = errors.New("plugin not found")
-	ErrOperationNotFound      = errors.New("plugin operation not found")
-	ErrOperationNotRunning    = errors.New("plugin operation is not running")
-	ErrProtectedPlugin        = errors.New("plugin is protected and must be managed through Unraid's native Plugin Manager")
-	ErrPluginAlreadyInstalled = errors.New("plugin is already installed")
-	ErrPluginUpdateBlocked    = errors.New("plugin update is blocked by compatibility or validation checks")
-	ErrServiceClosed          = errors.New("plugin lifecycle service is shutting down")
+	ErrInvalidPluginURL        = errors.New("invalid plugin install URL")
+	ErrInvalidPluginName       = errors.New("invalid plugin name")
+	ErrPluginNotFound          = errors.New("plugin not found")
+	ErrOperationNotFound       = errors.New("plugin operation not found")
+	ErrOperationNotRunning     = errors.New("plugin operation is not running")
+	ErrOperationNotCancellable = errors.New("a running plugin removal cannot be cancelled because stopping it partway would leave the plugin half removed")
+	ErrProtectedPlugin         = errors.New("plugin is protected and must be managed through Unraid's native Plugin Manager")
+	ErrPluginAlreadyInstalled  = errors.New("plugin is already installed")
+	ErrPluginUpdateBlocked     = errors.New("plugin update is blocked by compatibility or validation checks")
+	ErrServiceClosed           = errors.New("plugin lifecycle service is shutting down")
 )
 
 const (
+	pluginUpdateStatusCurrent          = "up_to_date"
 	pluginUpdateStatusAvailable        = "update_available"
 	pluginUpdateStatusIncompatible     = "update_incompatible"
 	pluginUpdateStatusValidationFailed = "validation_failed"
@@ -60,6 +62,8 @@ func PluginLifecycleErrorCode(err error) string {
 		return "operation_not_found"
 	case errors.Is(err, ErrOperationNotRunning):
 		return "operation_not_running"
+	case errors.Is(err, ErrOperationNotCancellable):
+		return "operation_not_cancellable"
 	case errors.Is(err, ErrProtectedPlugin):
 		return "protected_plugin"
 	case errors.Is(err, ErrPluginAlreadyInstalled):
@@ -110,6 +114,7 @@ type PluginLifecycleOptions struct {
 	CompletedTTL              time.Duration
 	ProgressBroadcastInterval time.Duration
 	PluginBin                 string
+	BootDir                   string
 }
 
 // PluginLifecycleService manages asynchronous Unraid .plg plugin lifecycle
@@ -132,6 +137,7 @@ type PluginLifecycleService struct {
 	completedTTL              time.Duration
 	progressBroadcastInterval time.Duration
 	pluginBin                 string
+	bootDir                   string
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -143,6 +149,8 @@ type PluginLifecycleService struct {
 	order                 []string
 	activeOpID            string
 	activeCancel          context.CancelFunc
+	activeUncancellable   bool
+	progressFlush         *time.Timer
 	lastProgressBroadcast map[string]time.Time
 }
 
@@ -193,6 +201,10 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 	if pluginBin == "" {
 		pluginBin = constants.PluginBin
 	}
+	bootDir := opts.BootDir
+	if bootDir == "" {
+		bootDir = constants.PluginsConfigDir
+	}
 	runner := opts.Runner
 	if runner == nil {
 		lineCap := maxLineBytes
@@ -216,6 +228,7 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 		completedTTL:              completedTTL,
 		progressBroadcastInterval: progressInterval,
 		pluginBin:                 pluginBin,
+		bootDir:                   bootDir,
 		baseCtx:                   baseCtx,
 		baseCancel:                baseCancel,
 		ops:                       make(map[string]*dto.PluginOperation),
@@ -230,7 +243,7 @@ func NewPluginLifecycleService(opts PluginLifecycleOptions) *PluginLifecycleServ
 }
 
 // Close cancels any running plugin operation, kills its process group cleanly,
-// and waits for all background workers to exit.
+// and waits for all background workers to exit. A running remove is left to finish.
 func (s *PluginLifecycleService) Close() {
 	if s == nil {
 		return
@@ -362,7 +375,7 @@ func (s *PluginLifecycleService) InstallPlugin(ctx context.Context, rawURL strin
 		if forced {
 			args = append(args, "forced")
 		}
-		err = handle.RunCommand(opCtx, args...)
+		err = handle.runPackageCommand(opCtx, localPath, filename, args...)
 		switch {
 		case err == nil:
 			handle.SetOutcome(dto.PluginOperationStatusSucceeded, "")
@@ -430,7 +443,8 @@ func (s *PluginLifecycleService) GetOperation(id string) (dto.PluginOperation, e
 	return op.Clone(), nil
 }
 
-// CancelOperation requests cancellation of a running plugin operation.
+// CancelOperation requests cancellation of a running plugin operation. A remove
+// can only be cancelled while it is still queued.
 func (s *PluginLifecycleService) CancelOperation(id string) (dto.PluginOperation, error) {
 	s.mu.Lock()
 	s.pruneExpiredLocked(s.now())
@@ -443,14 +457,29 @@ func (s *PluginLifecycleService) CancelOperation(id string) (dto.PluginOperation
 		s.mu.Unlock()
 		return dto.PluginOperation{}, ErrOperationNotRunning
 	}
-	cancel := s.activeCancel
+	if s.activeUncancellable {
+		s.mu.Unlock()
+		return dto.PluginOperation{}, ErrOperationNotCancellable
+	}
+	// Cancel under the lock so makeUncancellable cannot slip in between.
+	if s.activeCancel != nil {
+		s.activeCancel()
+	}
 	snapshot := op.Clone()
 	s.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
 	return snapshot, nil
+}
+
+// makeUncancellable marks the active operation as past the point of no return.
+// It reports false when the operation was already cancelled.
+func (s *PluginLifecycleService) makeUncancellable(opCtx context.Context) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if opCtx.Err() != nil {
+		return false
+	}
+	s.activeUncancellable = true
+	return true
 }
 
 // operationHandle gives an async operation worker thread-safe access to append
@@ -503,9 +532,13 @@ func (h *operationHandle) outcome() (string, string, []string) {
 
 // RunCommand runs one native plugin CLI invocation bounded by CommandTimeout.
 func (h *operationHandle) RunCommand(opCtx context.Context, args ...string) error {
-	cmdCtx, cancel := context.WithTimeout(opCtx, h.svc.commandTimeout)
+	return h.runCommand(opCtx, h.svc.commandTimeout, h.AppendLine, args...)
+}
+
+func (h *operationHandle) runCommand(opCtx context.Context, timeout time.Duration, onLine func(string, bool), args ...string) error {
+	cmdCtx, cancel := context.WithTimeout(opCtx, timeout)
 	defer cancel()
-	err := h.svc.runner(cmdCtx, h.AppendLine, h.svc.pluginBin, args...)
+	err := h.svc.runner(cmdCtx, onLine, h.svc.pluginBin, args...)
 	if err != nil {
 		if opCtx.Err() != nil {
 			return fmt.Errorf("%w: %w", opCtx.Err(), err)
@@ -641,7 +674,10 @@ func (s *PluginLifecycleService) appendOutputLine(id, line string, truncated boo
 			return
 		}
 		wasTruncated := op.OutputTruncated
-		if !atCap {
+		if last := len(op.Output) - 1; last >= 0 && isSameDownload(op.Output[last], line) {
+			op.Output[last] = line
+			atCap = false
+		} else if !atCap {
 			op.Output = append(op.Output, line)
 		}
 		if atCap || truncated {
@@ -653,14 +689,47 @@ func (s *PluginLifecycleService) appendOutputLine(id, line string, truncated boo
 		last, seen := s.lastProgressBroadcast[id]
 		if !seen || flippedTruncated || now.Sub(last) >= s.progressBroadcastInterval {
 			s.lastProgressBroadcast[id] = now
+			s.stopProgressFlushLocked()
 			snap := op.Clone()
 			toBroadcast = &snap
+		} else if s.progressFlush == nil {
+			s.progressFlush = time.AfterFunc(s.progressBroadcastInterval, func() { s.flushProgress(id) })
 		}
 	}
 	s.mu.Unlock()
 
 	if toBroadcast != nil {
 		s.publishOperation(toBroadcast)
+	}
+}
+
+// isSameDownload reports whether two output lines are progress updates of the
+// same file, e.g. "plugin: downloading: foo.txz ... 57%".
+func isSameDownload(previous, line string) bool {
+	const marker = " ..."
+	end := strings.LastIndex(line, marker)
+	return strings.HasPrefix(line, "plugin: downloading: ") && end >= 0 &&
+		strings.HasPrefix(previous, line[:end+len(marker)])
+}
+
+// flushProgress broadcasts output held back by the throttle once the command
+// goes quiet. It publishes under the lock so it cannot follow the terminal event.
+func (s *PluginLifecycleService) flushProgress(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeOpID != id || s.progressFlush == nil {
+		return
+	}
+	s.progressFlush = nil
+	s.lastProgressBroadcast[id] = s.now()
+	snap := s.ops[id].Clone()
+	s.publishOperation(&snap)
+}
+
+func (s *PluginLifecycleService) stopProgressFlushLocked() {
+	if s.progressFlush != nil {
+		s.progressFlush.Stop()
+		s.progressFlush = nil
 	}
 }
 
@@ -723,6 +792,8 @@ func (s *PluginLifecycleService) finishOperation(id, status, errMsg string) {
 	if s.activeOpID == id {
 		s.activeOpID = ""
 		s.activeCancel = nil
+		s.activeUncancellable = false
+		s.stopProgressFlushLocked()
 	}
 	delete(s.lastProgressBroadcast, id)
 	s.pruneExpiredLocked(now)

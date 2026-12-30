@@ -519,7 +519,7 @@ func TestPluginLifecycleMCPEndToEndInstallUpdateRemoveBatchAndCancel(t *testing.
 			t.Fatalf("expected plugin_already_installed, got isError=%v text=%s", dupRes.IsError, dupText)
 		}
 
-		// 3. Incompatible single update blocked without force, succeeds with force=true.
+		// 3. Incompatible single update blocked with and without force.
 		blockedRes, blockedText := callToolJSON(t, session, "update_plugin", map[string]any{
 			"name":    "alpha",
 			"confirm": true,
@@ -532,12 +532,18 @@ func TestPluginLifecycleMCPEndToEndInstallUpdateRemoveBatchAndCancel(t *testing.
 			"force":   true,
 			"confirm": true,
 		})
-		if forceRes.IsError {
-			t.Fatalf("forced update_plugin failed: %s", forceText)
+		if !forceRes.IsError || json.Unmarshal([]byte(forceText), &errResp) != nil || errResp.Code != "plugin_update_blocked" {
+			t.Fatalf("expected plugin_update_blocked with force=true, got isError=%v text=%s", forceRes.IsError, forceText)
+		}
+
+		fix.addCandidate(t, "alpha.plg", "alpha", "2026.02.01", "7.0.0")
+		updRes, updText := callToolJSON(t, session, "update_plugin", map[string]any{"name": "alpha", "confirm": true})
+		if updRes.IsError {
+			t.Fatalf("update_plugin failed: %s", updText)
 		}
 		var updAccepted dto.PluginOperationAccepted
-		if err := json.Unmarshal([]byte(forceText), &updAccepted); err != nil || updAccepted.Operation.Action != dto.PluginOperationActionUpdate {
-			t.Fatalf("unexpected update response: %s", forceText)
+		if err := json.Unmarshal([]byte(updText), &updAccepted); err != nil || updAccepted.Operation.Action != dto.PluginOperationActionUpdate {
+			t.Fatalf("unexpected update response: %s", updText)
 		}
 		done = waitForMCPOperationTerminal(t, session, updAccepted.OperationID)
 		if done.Status != dto.PluginOperationStatusSucceeded {

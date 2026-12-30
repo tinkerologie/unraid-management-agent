@@ -79,7 +79,7 @@ func respondPluginLifecycleError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case "plugin_not_found", "operation_not_found":
 		status = http.StatusNotFound
-	case "operation_not_running", "protected_plugin", "plugin_already_installed", "plugin_update_blocked":
+	case "operation_not_running", "operation_not_cancellable", "protected_plugin", "plugin_already_installed", "plugin_update_blocked":
 		status = http.StatusConflict
 	case "service_unavailable":
 		status = http.StatusServiceUnavailable
@@ -182,7 +182,7 @@ func (s *Server) handlePluginOperationGet(w http.ResponseWriter, r *http.Request
 // handlePluginOperationCancel godoc
 //
 //	@Summary		Cancel a running plugin lifecycle operation
-//	@Description	Cancel an active plugin operation and terminate its child process group cleanly. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
+//	@Description	Cancel an active plugin operation and terminate its child process group. A removal can only be cancelled while it is queued; once it is running the request returns 409 Conflict. Requires a verified bearer API token even when ALLOW_UNAUTHENTICATED_WRITES is enabled.
 //	@Tags			Plugins
 //	@Produce		json
 //	@Security		BearerAuth
@@ -191,7 +191,7 @@ func (s *Server) handlePluginOperationGet(w http.ResponseWriter, r *http.Request
 //	@Failure		401	{object}	dto.PluginOperationErrorResponse	"Verified bearer API token required"
 //	@Failure		403	{object}	dto.PluginOperationErrorResponse	"Read-only mode or network write lock active"
 //	@Failure		404	{object}	dto.PluginOperationErrorResponse	"Operation not found or expired"
-//	@Failure		409	{object}	dto.PluginOperationErrorResponse	"Operation is not running"
+//	@Failure		409	{object}	dto.PluginOperationErrorResponse	"Operation is not running or is a removal already in progress"
 //	@Router			/plugins/operations/{id}/cancel [post]
 func (s *Server) handlePluginOperationCancel(w http.ResponseWriter, r *http.Request) {
 	if !s.requirePluginLifecycleCredential(w, r) {

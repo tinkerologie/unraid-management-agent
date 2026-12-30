@@ -232,10 +232,10 @@ disks from `list_disks`. `get_diagnostic_summary` lists only `warning_disks` dis
 | R/W | Tool | Purpose |
 | --- | --- | --- |
 | W ⚠️ | `install_plugin` | Validate an HTTPS `.plg` URL and start an async plugin install (verified HTTP credential + confirm=true) |
-| W ⚠️ | `update_plugin` | Start an async update for an installed user plugin (verified HTTP credential + confirm=true) |
+| W ⚠️ | `update_plugin` | Start an async update for an installed user plugin; checks for a new version first, and `force` overrides failed validation but not incompatibility (verified HTTP credential + confirm=true) |
 | W ⚠️ | `update_all_plugins` | Sequentially update all plugins with `update_available` in one async op (verified HTTP credential + confirm=true) |
-| W ⚠️ | `remove_plugin` | Start an async removal for an installed user plugin (verified HTTP credential + confirm=true) |
-| W | `cancel_plugin_operation` | Cancel a running plugin operation and terminate its process group (verified HTTP credential) |
+| W ⚠️ | `remove_plugin` | Start an async removal for an installed user plugin; cannot be cancelled once running (verified HTTP credential + confirm=true) |
+| W | `cancel_plugin_operation` | Cancel a plugin operation and terminate its process group; a running removal is refused (verified HTTP credential) |
 | W ⚠️ | `remote_share_action` | Mount/unmount an SMB/NFS remote share by source (confirm=true) |
 
 ---
