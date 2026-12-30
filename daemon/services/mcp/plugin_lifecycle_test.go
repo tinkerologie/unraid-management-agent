@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
@@ -662,4 +664,58 @@ func TestPluginLifecycleMCPEndToEndInstallUpdateRemoveBatchAndCancel(t *testing.
 			t.Fatalf("expected operation_not_running, got isError=%v text=%s", againRes.IsError, againText)
 		}
 	})
+}
+
+func TestRequirePluginLifecycleCredentialRejectsNonAdmin(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	opTok, err := store.Create(domain.CreateTokenInput{Name: "op", Role: domain.AuthRoleOperator})
+	if err != nil {
+		t.Fatalf("Create(operator): %v", err)
+	}
+	adminTok, err := store.Create(domain.CreateTokenInput{Name: "adm", Role: domain.AuthRoleAdmin})
+	if err != nil {
+		t.Fatalf("Create(admin): %v", err)
+	}
+
+	apiServer := api.NewServer(&domain.Context{Config: domain.Config{Port: 8043, WebSocketDisabled: true}})
+	t.Cleanup(apiServer.Stop)
+	apiServer.SetTokenStore(store)
+
+	var captured *auth.TokenInfo
+	apiServer.RegisterMCPStatelessRoute(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = auth.TokenInfoFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	captureTokenInfo := func(bearer string) *auth.TokenInfo {
+		captured = nil
+		req := httptest.NewRequest(http.MethodPost, "/mcp-stateless", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rr := httptest.NewRecorder()
+		apiServer.GetRouter().ServeHTTP(rr, req)
+		if rr.Code != http.StatusNoContent || captured == nil {
+			t.Fatalf("capture TokenInfo failed: code=%d tokenInfo=%v", rr.Code, captured)
+		}
+		return captured
+	}
+
+	opProblem := requirePluginLifecycleCredential(&mcp.CallToolRequest{
+		Extra: &mcp.RequestExtra{
+			Header:    http.Header{},
+			TokenInfo: captureTokenInfo(opTok.Token),
+		},
+	})
+	if opProblem == nil || opProblem.Code != "forbidden" || !strings.Contains(opProblem.Message, "admin role") {
+		t.Fatalf("operator requirePluginLifecycleCredential = %+v, want forbidden admin role error", opProblem)
+	}
+
+	adminProblem := requirePluginLifecycleCredential(&mcp.CallToolRequest{
+		Extra: &mcp.RequestExtra{
+			Header:    http.Header{},
+			TokenInfo: captureTokenInfo(adminTok.Token),
+		},
+	})
+	if adminProblem != nil {
+		t.Fatalf("admin requirePluginLifecycleCredential = %+v, want nil", adminProblem)
+	}
 }

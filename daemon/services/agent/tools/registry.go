@@ -16,6 +16,7 @@ type Tool struct {
 	Description string
 	Schema      []byte // JSON Schema for arguments
 	RiskTier    dto.RiskTier
+	Domain      string // Canonical operator domain (empty = read-only unrestricted, or fail-closed admin-only if mutating)
 	Invoke      func(ctx context.Context, argsJSON string) (string, error)
 }
 

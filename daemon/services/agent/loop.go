@@ -121,7 +121,7 @@ func (s *Service) runLoop(ctx context.Context, sess *dto.AgentSession, approval 
 // runToolCalls finishes the current step or pauses at the next call that needs approval.
 func (s *Service) runToolCalls(ctx context.Context, sess *dto.AgentSession, step *dto.AgentStep, calls []dto.AgentMsgToolCall) {
 	for _, call := range calls {
-		tool, rec := s.checkToolCall(call)
+		tool, rec := s.checkToolCall(ctx, sess, call)
 		if rec.Error == "" {
 			mode := s.cfg.Autonomy[tool.RiskTier]
 			if mode != dto.ModeAuto && !s.autoApprovedByPreference(call.Name) {
@@ -182,7 +182,7 @@ func (s *Service) resumeToolTurn(ctx context.Context, sess *dto.AgentSession, ap
 	}
 	if approve {
 		var tool tools.Tool
-		tool, rec = s.checkToolCall(call)
+		tool, rec = s.checkToolCall(ctx, sess, call)
 		if rec.Error == "" {
 			invokeTool(ctx, tool, &rec)
 		}
@@ -191,8 +191,8 @@ func (s *Service) resumeToolTurn(ctx context.Context, sess *dto.AgentSession, ap
 	s.runToolCalls(ctx, sess, step, calls[next+1:])
 }
 
-// checkToolCall resolves the tool and checks policies that also apply to operator approval.
-func (s *Service) checkToolCall(call dto.AgentMsgToolCall) (tools.Tool, dto.AgentToolCall) {
+// checkToolCall resolves the tool and checks policies and token scopes that also apply to operator approval.
+func (s *Service) checkToolCall(ctx context.Context, sess *dto.AgentSession, call dto.AgentMsgToolCall) (tools.Tool, dto.AgentToolCall) {
 	tool, found := s.tools.Get(call.Name)
 	rec := dto.AgentToolCall{Name: call.Name, Args: call.Args, RiskTier: tool.RiskTier, At: time.Now()}
 	switch refusal := s.toolRefusal(call.Name, tool.RiskTier, found); {
@@ -205,6 +205,9 @@ func (s *Service) checkToolCall(call dto.AgentMsgToolCall) (tools.Tool, dto.Agen
 	case !found:
 		rec.Error = "unknown tool"
 		rec.Result = fmt.Sprintf("Error: tool %q does not exist.", call.Name)
+	case !scopePermitsTool(ctx, sess, tool):
+		rec.Error = "forbidden"
+		rec.Result = fmt.Sprintf("Action %q is not permitted by the API token scope.", call.Name)
 	}
 	return tool, rec
 }

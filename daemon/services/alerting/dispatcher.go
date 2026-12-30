@@ -120,6 +120,26 @@ func channelType(ch string) string {
 	return "unknown"
 }
 
+// ActionChannelRequiredDomain returns the canonical operator domain required to
+// configure or enable an alert channel. Non-action notification channels return
+// ("", false, true). Action channels ("action://<type>/<target>") return the
+// mapped canonical domain with isAction=true and known=true. Unknown action
+// types return ("", true, false) so callers fail closed and require admin.
+func ActionChannelRequiredDomain(channel string) (domainName string, isAction bool, known bool) {
+	if !strings.HasPrefix(channel, "action://") {
+		return "", false, true
+	}
+	actionType, _, _ := strings.Cut(strings.TrimPrefix(channel, "action://"), "/")
+	switch actionType {
+	case "restart_container", "stop_container", "start_container":
+		return "docker", true, true
+	case "restart_vm", "stop_vm", "start_vm", "force_stop_vm":
+		return "vm", true, true
+	default:
+		return "", true, false
+	}
+}
+
 // executeAction parses an action://type/target channel and executes the corresponding controller operation.
 // Supported actions:
 //

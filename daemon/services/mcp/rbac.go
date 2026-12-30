@@ -8,7 +8,9 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/api"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
 type mcpRBACLevel uint8
@@ -352,6 +354,58 @@ func checkRunbookExecutionRBAC(req *mcp.CallToolRequest, runbookName string) *mc
 	domains := runbookRequiredDomains(runbookName)
 	if !principal.CanAccessOperatorDomain(domains...) {
 		res := textResult(fmt.Sprintf("Permission denied: executing runbook %q requires operator domain %s (or admin role)", runbookName, strings.Join(domains, " or ")))
+		res.IsError = true
+		return res
+	}
+	return nil
+}
+
+func checkAlertChannelsMCP(req *mcp.CallToolRequest, channels []string) *mcp.CallToolResult {
+	if req == nil {
+		return nil
+	}
+	principal := mcpRequestPrincipal(req)
+	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
+		return nil
+	}
+	for _, ch := range channels {
+		dom, isAction, known := alerting.ActionChannelRequiredDomain(ch)
+		if !isAction {
+			continue
+		}
+		if !known {
+			res := textResult("Permission denied: unknown alert action channel requires the admin role")
+			res.IsError = true
+			return res
+		}
+		if !principal.CanAccessOperatorDomain(dom) {
+			res := textResult(fmt.Sprintf("Permission denied: alert action channel requires operator domain %q (or admin role)", dom))
+			res.IsError = true
+			return res
+		}
+	}
+	return nil
+}
+
+func checkWatchdogOnFailMCP(req *mcp.CallToolRequest, onFail string) *mcp.CallToolResult {
+	if req == nil {
+		return nil
+	}
+	principal := mcpRequestPrincipal(req)
+	if principal == nil || !principal.IsAuthenticated() || principal.IsAdmin() {
+		return nil
+	}
+	dom, requiresExtra, known := watchdog.OnFailRequiredDomain(onFail)
+	if !requiresExtra {
+		return nil
+	}
+	if !known {
+		res := textResult("Permission denied: unknown watchdog remediation action requires the admin role")
+		res.IsError = true
+		return res
+	}
+	if !principal.CanAccessOperatorDomain(dom) {
+		res := textResult(fmt.Sprintf("Permission denied: watchdog remediation action requires operator domain %q (or admin role)", dom))
 		res.IsError = true
 		return res
 	}

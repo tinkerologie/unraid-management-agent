@@ -828,3 +828,92 @@ func TestTokenStoreConcurrentAuthenticateCreateRevokeStress(t *testing.T) {
 		t.Fatal("adminSeed failed to authenticate after stress test")
 	}
 }
+
+func TestTokenStoreOnChangeAndNextExpiration(t *testing.T) {
+	store := NewTokenStore(t.TempDir())
+	if err := store.Load(); err != nil {
+		t.Fatalf("Load(): %v", err)
+	}
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	store.nowFn = func() time.Time { return now }
+
+	if _, ok := store.NextExpiration(); ok {
+		t.Fatal("expected no NextExpiration on empty store")
+	}
+
+	var calls int
+	var lastHasActive bool
+	store.SetOnChange(func() {
+		calls++
+		// Must not deadlock when calling read methods inside callback.
+		lastHasActive = store.HasActiveTokens()
+		_, _ = store.NextExpiration()
+	})
+
+	// Non-expiring token triggers onChange but no NextExpiration.
+	noExp, err := store.Create(CreateTokenInput{Name: "no-exp", Role: AuthRoleReadOnly})
+	if err != nil {
+		t.Fatalf("Create(no-exp): %v", err)
+	}
+	if calls != 1 || !lastHasActive {
+		t.Fatalf("after Create(no-exp): calls=%d lastHasActive=%v, want 1 and true", calls, lastHasActive)
+	}
+	if _, ok := store.NextExpiration(); ok {
+		t.Fatal("expected no NextExpiration when only non-expiring token exists")
+	}
+
+	// Add two expiring tokens; NextExpiration must return the earliest.
+	expLater := now.Add(2 * time.Hour)
+	expSooner := now.Add(15 * time.Minute)
+	laterTok, err := store.Create(CreateTokenInput{Name: "later", Role: AuthRoleReadOnly, ExpiresAt: &expLater})
+	if err != nil {
+		t.Fatalf("Create(later): %v", err)
+	}
+	soonerTok, err := store.Create(CreateTokenInput{Name: "sooner", Role: AuthRoleReadOnly, ExpiresAt: &expSooner})
+	if err != nil {
+		t.Fatalf("Create(sooner): %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls = %d, want 3", calls)
+	}
+	next, ok := store.NextExpiration()
+	if !ok || !next.Equal(expSooner) {
+		t.Fatalf("NextExpiration() = (%v, %v), want (%v, true)", next, ok, expSooner)
+	}
+
+	// Revoking sooner token advances NextExpiration to expLater and fires onChange.
+	if _, err := store.Revoke(soonerTok.Metadata.ID, true); err != nil {
+		t.Fatalf("Revoke(sooner): %v", err)
+	}
+	if calls != 4 {
+		t.Fatalf("calls = %d, want 4", calls)
+	}
+	next, ok = store.NextExpiration()
+	if !ok || !next.Equal(expLater) {
+		t.Fatalf("NextExpiration() after revoke = (%v, %v), want (%v, true)", next, ok, expLater)
+	}
+
+	// Idempotent re-revoke must not fire onChange again.
+	if _, err := store.Revoke(soonerTok.Metadata.ID, true); err != nil {
+		t.Fatalf("re-revoke(sooner): %v", err)
+	}
+	if calls != 4 {
+		t.Fatalf("calls after idempotent re-revoke = %d, want 4", calls)
+	}
+
+	// Advancing clock past expLater leaves no future expiration.
+	now = expLater.Add(time.Second)
+	if _, ok := store.NextExpiration(); ok {
+		t.Fatal("expected no NextExpiration after all expiring tokens expired")
+	}
+
+	// Revoking remaining active token triggers onChange with HasActiveTokens == false.
+	if _, err := store.Revoke(noExp.Metadata.ID, true); err != nil {
+		t.Fatalf("Revoke(no-exp): %v", err)
+	}
+	if calls != 5 || lastHasActive {
+		t.Fatalf("after revoking last active token: calls=%d lastHasActive=%v, want 5 and false", calls, lastHasActive)
+	}
+	_ = laterTok
+}

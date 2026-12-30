@@ -113,9 +113,32 @@ func (s *Service) SetMCPDisabled(disabled bool) {
 
 // SetAuthEnabled configures whether the agent requires bearer authentication
 // on HTTP and MCP endpoints so mDNS TXT metadata can advertise mcp_auth=bearer|none
-// without ever publishing any token or connect secret.
+// without ever publishing any token or connect secret. If the service is already
+// advertising and the authentication state changes, it shuts down the existing
+// mDNS registration and re-registers with the updated TXT records immediately.
 func (s *Service) SetAuthEnabled(enabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.authEnabled == enabled {
+		return
+	}
 	s.authEnabled = enabled
+	if s.server == nil {
+		return
+	}
+	s.server.Shutdown()
+	s.server = nil
+	if err := s.registerLocked(); err != nil {
+		logger.Warning("Discovery: failed to re-register mDNS service after auth change: %v", err)
+	}
+}
+
+// AuthEnabled reports whether discovery currently advertises bearer auth.
+func (s *Service) AuthEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authEnabled
 }
 
 // instanceName returns the advertised mDNS instance name, preferring the
@@ -127,10 +150,11 @@ func (s *Service) instanceName() string {
 	return s.hostname
 }
 
-// txtRecords returns the TXT records published with the service. They give
+// txtRecordsLocked returns the TXT records published with the service. They give
 // integrations rich metadata (version + API path + friendly name + MCP metadata)
 // without an extra HTTP round-trip during discovery. Secrets are never included.
-func (s *Service) txtRecords() []string {
+// Caller must hold s.mu.
+func (s *Service) txtRecordsLocked() []string {
 	scheme := "http"
 	if s.tlsEnabled {
 		scheme = "https"
@@ -242,7 +266,7 @@ func (s *Service) registerLocked() error {
 		s.port,
 		s.hostname, // host whose A record points at the LAN IP
 		[]string{ip.String()},
-		s.txtRecords(),
+		s.txtRecordsLocked(),
 		[]net.Interface{iface},
 	)
 	if err != nil {

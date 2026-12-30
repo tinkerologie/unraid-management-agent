@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
@@ -900,4 +901,63 @@ func TestMCPFlashBackup_HTTPWriteDeadlineManagement(t *testing.T) {
 			t.Fatalf("unauthenticated call deadlines = %v, want single finite bounded deadline", deadlines)
 		}
 	})
+}
+
+func TestCheckFlashBackupHTTPAuthRejectsNonAdmin(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	opTok, err := store.Create(domain.CreateTokenInput{Name: "op", Role: domain.AuthRoleOperator})
+	if err != nil {
+		t.Fatalf("Create(operator): %v", err)
+	}
+	adminTok, err := store.Create(domain.CreateTokenInput{Name: "adm", Role: domain.AuthRoleAdmin})
+	if err != nil {
+		t.Fatalf("Create(admin): %v", err)
+	}
+
+	apiServer := api.NewServer(&domain.Context{Config: domain.Config{Port: 8043, WebSocketDisabled: true}})
+	t.Cleanup(apiServer.Stop)
+	apiServer.SetTokenStore(store)
+
+	var captured *auth.TokenInfo
+	apiServer.RegisterMCPStatelessRoute(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = auth.TokenInfoFromContext(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	captureTokenInfo := func(bearer string) *auth.TokenInfo {
+		captured = nil
+		req := httptest.NewRequest(http.MethodPost, "/mcp-stateless", nil)
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rr := httptest.NewRecorder()
+		apiServer.GetRouter().ServeHTTP(rr, req)
+		if rr.Code != http.StatusNoContent || captured == nil {
+			t.Fatalf("capture TokenInfo failed: code=%d tokenInfo=%v", rr.Code, captured)
+		}
+		return captured
+	}
+
+	// Non-admin operator TokenInfo is rejected by defense-in-depth check.
+	opRes := checkFlashBackupHTTPAuth(&mcp.CallToolRequest{
+		Extra: &mcp.RequestExtra{
+			Header:    http.Header{},
+			TokenInfo: captureTokenInfo(opTok.Token),
+		},
+	})
+	if opRes == nil || !opRes.IsError {
+		t.Fatalf("operator checkFlashBackupHTTPAuth = %+v, want IsError=true", opRes)
+	}
+	if len(opRes.Content) == 0 || !strings.Contains(opRes.Content[0].(*mcp.TextContent).Text, "admin role") {
+		t.Fatalf("operator error text = %+v, want admin role message", opRes.Content)
+	}
+
+	// Admin TokenInfo is permitted.
+	adminRes := checkFlashBackupHTTPAuth(&mcp.CallToolRequest{
+		Extra: &mcp.RequestExtra{
+			Header:    http.Header{},
+			TokenInfo: captureTokenInfo(adminTok.Token),
+		},
+	})
+	if adminRes != nil {
+		t.Fatalf("admin checkFlashBackupHTTPAuth = %+v, want nil", adminRes)
+	}
 }

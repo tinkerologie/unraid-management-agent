@@ -289,6 +289,11 @@ func (r *Runner) GetUnhealthyChecks() []dto.HealthCheckStatus {
 	return result
 }
 
+// GetCheck returns the configured health check for id from the runner's store.
+func (r *Runner) GetCheck(id string) (*dto.HealthCheck, error) {
+	return r.store.GetCheck(id)
+}
+
 // RunSingleCheck executes a specific health check immediately (for manual triggers).
 func (r *Runner) RunSingleCheck(ctx context.Context, id string) (*dto.HealthCheckStatus, error) {
 	check, err := r.store.GetCheck(id)

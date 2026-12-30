@@ -385,6 +385,12 @@ definitions:
     properties:
       answer:
         type: string
+      auth_domains:
+        items:
+          type: string
+        type: array
+      auth_role:
+        type: string
       ended_at:
         type: string
       error:

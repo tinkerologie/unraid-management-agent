@@ -4066,6 +4066,9 @@ func (s *Server) handleCreateAlertRule(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusBadRequest, "Severity must be 'info', 'warning', or 'critical'")
 		return
 	}
+	if !checkAlertChannelsRBAC(w, r, rule.Channels) {
+		return
+	}
 
 	if err := s.alertStore.CreateRule(rule); err != nil {
 		logger.Error("API: Failed to create alert rule: %v", err)
@@ -4124,6 +4127,14 @@ func (s *Server) handleUpdateAlertRule(w http.ResponseWriter, r *http.Request) {
 	if rule.Severity != "" && rule.Severity != "info" && rule.Severity != "warning" && rule.Severity != "critical" {
 		respondWithError(w, http.StatusBadRequest, "Severity must be 'info', 'warning', or 'critical'")
 		return
+	}
+	if !checkAlertChannelsRBAC(w, r, rule.Channels) {
+		return
+	}
+	if existing, err := s.alertStore.GetRule(id); err == nil {
+		if !checkAlertChannelsRBAC(w, r, existing.Channels) {
+			return
+		}
 	}
 
 	if err := s.alertStore.UpdateRule(rule); err != nil {
@@ -4277,6 +4288,10 @@ func (s *Server) handleEnableAlertTemplate(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	if !checkAlertChannelsRBAC(w, r, body.Channels) {
+		return
+	}
+
 	rule, ok := alerting.RuleFromTemplate(id, body.Channels)
 	if !ok {
 		respondJSON(w, http.StatusNotFound, dto.Response{
@@ -4286,9 +4301,15 @@ func (s *Server) handleEnableAlertTemplate(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
+	if !checkAlertChannelsRBAC(w, r, rule.Channels) {
+		return
+	}
 
 	// Idempotent upsert: update if rule already exists, otherwise create.
-	if _, err := s.alertStore.GetRule(rule.ID); err == nil {
+	if existing, err := s.alertStore.GetRule(rule.ID); err == nil {
+		if !checkAlertChannelsRBAC(w, r, existing.Channels) {
+			return
+		}
 		if err := s.alertStore.UpdateRule(rule); err != nil {
 			logger.Error("API: Failed to update alert rule from template %s: %v", id, err)
 			respondWithError(w, http.StatusInternalServerError, "Failed to update alert rule")
@@ -4418,6 +4439,9 @@ func (s *Server) handleCreateHealthCheck(w http.ResponseWriter, r *http.Request)
 		respondWithError(w, http.StatusBadRequest, "target is required")
 		return
 	}
+	if !checkWatchdogOnFailRBAC(w, r, check.OnFail) {
+		return
+	}
 
 	if err := s.watchdogStore.CreateCheck(check); err != nil {
 		respondWithError(w, http.StatusBadRequest, err.Error())
@@ -4454,6 +4478,14 @@ func (s *Server) handleUpdateHealthCheck(w http.ResponseWriter, r *http.Request)
 	}
 
 	check.ID = id // URL ID takes precedence
+	if !checkWatchdogOnFailRBAC(w, r, check.OnFail) {
+		return
+	}
+	if existing, err := s.watchdogStore.GetCheck(id); err == nil {
+		if !checkWatchdogOnFailRBAC(w, r, existing.OnFail) {
+			return
+		}
+	}
 
 	if err := s.watchdogStore.UpdateCheck(check); err != nil {
 		respondWithError(w, http.StatusNotFound, err.Error())
@@ -4550,6 +4582,16 @@ func (s *Server) handleRunHealthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := mux.Vars(r)["id"]
+
+	var savedCheck *dto.HealthCheck
+	if s.watchdogStore != nil {
+		savedCheck, _ = s.watchdogStore.GetCheck(id)
+	} else {
+		savedCheck, _ = s.watchdogRunner.GetCheck(id)
+	}
+	if savedCheck != nil && !checkWatchdogOnFailRBAC(w, r, savedCheck.OnFail) {
+		return
+	}
 
 	status, err := s.watchdogRunner.RunSingleCheck(r.Context(), id)
 	if err != nil {
