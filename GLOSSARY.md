@@ -136,8 +136,12 @@ The Management Agent setting that prevents state-changing MCP tools while retain
 _Avoid_: REST read-only mode, Home Assistant read-only mode.
 
 **Network write lock**:
-The refusal of network control operations when no API token is configured and unauthenticated writes are not allowed.
+The refusal of network control operations when no API token (neither legacy `API_TOKEN` nor any active managed Scoped API token) is configured and unauthenticated writes are not allowed.
 _Avoid_: MCP read-only mode.
+
+**Scoped API token**:
+A named, SHA-256-hashed bearer credential (`uma_` prefix) persisted in `tokens.json` with a fixed role (`read_only`, `operator` with an optional canonical domain allowlist, or `admin`), optional expiration, and independent revocation. Distinct from the legacy global `API_TOKEN` (implicit `admin`) and `MCP_CONNECT_SECRET` (MCP-path-only credential).
+_Avoid_: Legacy `API_TOKEN`, `MCP_CONNECT_SECRET`, user account or OIDC session.
 
 **Tool policy**:
 The access policy for an individual MCP tool, distinct from the server's network authentication policy.

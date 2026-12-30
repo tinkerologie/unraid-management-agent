@@ -13,3 +13,4 @@ Domain terminology lives in the [glossary](../../GLOSSARY.md).
 - [0006: Local-first resource icons with a raster allowlist](0006-local-first-resource-icons-with-raster-allowlist.md)
 - [0007: Authenticated .plg plugin lifecycle and self-protection](0007-authenticated-plugin-lifecycle-and-self-protection.md)
 - [0008: Persistent system time and SSH configuration via emhttpd](0008-emhttpd-persistent-service-configuration.md)
+- [0009: Scoped multi-key API tokens and role-based access control](0009-scoped-api-tokens-and-rbac.md)

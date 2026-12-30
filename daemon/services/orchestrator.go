@@ -34,6 +34,7 @@ import (
 type Orchestrator struct {
 	ctx              *domain.Context
 	collectorManager *CollectorManager
+	tokenStore       *domain.TokenStore
 	mqttClient       *mqtt.Client
 	discoveryService *discovery.Service
 	fanController    *controllers.FanController
@@ -92,6 +93,16 @@ func (o *Orchestrator) Run() error {
 	<-apiServer.Ready()
 	logger.Success("API server subscriptions ready")
 
+	// Load managed scoped API token store before discovery/MCP initialization
+	// so mDNS auth advertisement and network write-lock reflect active tokens.
+	tokenStore := domain.NewTokenStore("")
+	if err := tokenStore.Load(); err != nil {
+		apiServer.Stop()
+		return fmt.Errorf("failed to load auth tokens: %w", err)
+	}
+	o.tokenStore = tokenStore
+	apiServer.SetTokenStore(tokenStore)
+
 	// Initialize MQTT client if enabled
 	if o.ctx.MQTTConfig.Enabled {
 		o.initializeMQTT(ctx, &wg, apiServer)
@@ -114,7 +125,7 @@ func (o *Orchestrator) Run() error {
 
 	mcpServer := mcp.NewServer(o.ctx, apiServer)
 	mcpServer.SetToolPolicyStore(toolPolicyStore)
-	mcpServer.SetNetworkWriteLock(o.ctx.WritesLocked())
+	mcpServer.SetNetworkWriteLock(apiServer.WritesLocked())
 	if err := mcpServer.Initialize(); err != nil {
 		logger.Error("Failed to initialize MCP server: %v", err)
 	} else {
@@ -589,7 +600,8 @@ func (o *Orchestrator) initializeDiscovery(ctx context.Context) {
 	}
 
 	svc := discovery.NewService(o.ctx.DiscoveryConfig, hostname, o.ctx.Port, o.ctx.Version, o.ctx.BindAddress, o.ctx.TLSEnabled())
-	svc.SetAuthEnabled(o.ctx.APIToken != "")
+	authEnabled := o.ctx.AuthEnabled(o.tokenStore != nil && o.tokenStore.HasActiveTokens())
+	svc.SetAuthEnabled(authEnabled)
 	svc.SetMCPDisabled(o.ctx.MCPDisabled)
 	if err := svc.Start(ctx); err != nil {
 		logger.Warning("Discovery service disabled: %v", err)
