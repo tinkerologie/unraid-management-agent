@@ -71,6 +71,128 @@
       "sha256": "ebd35466d87d7207aa94c3a0860dc540e62cf2513a29d1b750772056006afce8"
     },
     {
+      "id": "auth-me-legacy",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "model": "dto.AuthMeResponse",
+      "case": "Current principal for legacy global API_TOKEN (implicit admin)",
+      "semantics": [
+        "object",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-me-legacy.json",
+      "sha256": "5861830ec544657d1e35c41dbeeff0e702ed9c6535c38c96a021f670bc4dfe54"
+    },
+    {
+      "id": "auth-me-managed",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/auth/me",
+      "status": 200,
+      "model": "dto.AuthMeResponse",
+      "case": "Current principal for a domain-scoped managed operator API token",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-me-managed.json",
+      "sha256": "43001d7352c6b4b0805ec8b93d16d1b76e77bf1d8f5b351dd03c95e630ca1693"
+    },
+    {
+      "id": "auth-rbac-forbidden",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/docker/abc123def456/start",
+      "status": 403,
+      "model": "error",
+      "case": "RBAC denies a read_only API token attempting a mutating container control route",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-rbac-forbidden.json",
+      "sha256": "bd2e9db9fe5934a9b13287b1789d9958011e93b209464201ce073a87d31deefd"
+    },
+    {
+      "id": "auth-tokens-create",
+      "transport": "rest",
+      "method": "POST",
+      "path": "/api/v1/auth/tokens",
+      "status": 201,
+      "model": "dto.CreateTokenResponse",
+      "case": "Create a domain-scoped operator API token returning one-time plaintext secret and metadata",
+      "semantics": [
+        "object",
+        "list"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-tokens-create.json",
+      "sha256": "27b046062b9ee105f4284225b2b9c0818e1bf208a0f64814a9101beb5385b15e",
+      "normalized_fields": [
+        "/token",
+        "/id",
+        "/prefix",
+        "/created_at"
+      ]
+    },
+    {
+      "id": "auth-tokens-list",
+      "transport": "rest",
+      "method": "GET",
+      "path": "/api/v1/auth/tokens",
+      "status": 200,
+      "model": "dto.TokenListResponse",
+      "case": "Admin listing of managed API token metadata with zero secret or hash exposure",
+      "semantics": [
+        "object",
+        "list",
+        "omitted"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-tokens-list.json",
+      "sha256": "ee517fff006a6fab2283b9d33476db1d4273b28418344211a0764173328eb9b2"
+    },
+    {
+      "id": "auth-tokens-revoke",
+      "transport": "rest",
+      "method": "DELETE",
+      "path": "/api/v1/auth/tokens/tok_0000000000000002",
+      "status": 200,
+      "model": "dto.RevokeTokenResponse",
+      "case": "Admin revocation of a managed API token by ID",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-tokens-revoke.json",
+      "sha256": "223fe5c3530e473f616c056a7f03eb4ec0fee7aeab0732e2304f8b8fcf4fc450",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
+      "id": "auth-tokens-revoke-last-admin",
+      "transport": "rest",
+      "method": "DELETE",
+      "path": "/api/v1/auth/tokens/tok_0000000000000001",
+      "status": 409,
+      "model": "dto.Response",
+      "case": "Lockout guard rejects revoking the last active admin token when no legacy API_TOKEN is configured",
+      "semantics": [
+        "object"
+      ],
+      "origin": "producer-reachable",
+      "fixture": "auth-tokens-revoke-last-admin.json",
+      "sha256": "d4a9a24349c1427bb7923f12bd7445c83e6ab5450837aef9f3210a1bbe2f1968",
+      "normalized_fields": [
+        "/timestamp"
+      ]
+    },
+    {
       "id": "capabilities",
       "transport": "rest",
       "method": "GET",

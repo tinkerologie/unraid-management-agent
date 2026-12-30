@@ -250,6 +250,14 @@ func requirePluginLifecycleCredential(req *mcp.CallToolRequest) *dto.PluginOpera
 			Timestamp: time.Now(),
 		}
 	}
+	if principal := api.MCPRequestPrincipal(req.Extra.TokenInfo); principal != nil && !principal.IsAdmin() {
+		return &dto.PluginOperationErrorResponse{
+			Success:   false,
+			Code:      "forbidden",
+			Message:   "Permission denied: plugin lifecycle mutations require the admin role",
+			Timestamp: time.Now(),
+		}
+	}
 	return nil
 }
 

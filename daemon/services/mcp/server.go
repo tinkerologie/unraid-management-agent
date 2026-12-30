@@ -138,7 +138,8 @@ type Server struct {
 	toolsListLoggedSessions   sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
-	networkWriteLock bool
+	networkWriteLock   bool
+	networkWriteLockFn func() bool
 }
 
 // NewServer creates a new MCP server instance.
@@ -204,24 +205,41 @@ func (s *Server) GetToolPolicyStore() *ToolPolicyStore {
 }
 
 // SetNetworkWriteLock locks all write tools for network clients. The HTTP boot
-// path calls it with ctx.WritesLocked(); the STDIO path does not.
+// path calls SetNetworkWriteLockFunc(apiServer.WritesLocked) so runtime token
+// creation and revocation update the lock dynamically; the STDIO path does not.
 func (s *Server) SetNetworkWriteLock(locked bool) {
 	s.networkWriteLock = locked
+	s.networkWriteLockFn = nil
+}
+
+// SetNetworkWriteLockFunc configures a dynamic network write-lock predicate
+// evaluated on each request (e.g. apiServer.WritesLocked). Passing nil clears
+// the predicate and falls back to the static networkWriteLock flag.
+func (s *Server) SetNetworkWriteLockFunc(fn func() bool) {
+	s.networkWriteLockFn = fn
+}
+
+func (s *Server) isNetworkWriteLocked() bool {
+	if s.networkWriteLockFn != nil {
+		return s.networkWriteLockFn()
+	}
+	return s.networkWriteLock
 }
 
 // globalReadOnly reports whether every write tool is blocked, either by
 // read-only mode or by the network write lock.
 func (s *Server) globalReadOnly() bool {
-	return s.ctx.ReadOnly || s.networkWriteLock
+	return (s.ctx != nil && s.ctx.ReadOnly) || s.isNetworkWriteLocked()
 }
 
 // blockedMessage explains why a write tool with an effective read-only policy
 // was blocked, naming the cause so the user knows what to change.
 func (s *Server) blockedMessage(toolName string) string {
+	readOnly := s.ctx != nil && s.ctx.ReadOnly
 	switch {
-	case s.networkWriteLock && !s.ctx.ReadOnly:
+	case s.isNetworkWriteLocked() && !readOnly:
 		return writesLockedBlockedMessage
-	case s.ctx.ReadOnly:
+	case readOnly:
 		return readOnlyBlockedMessage
 	default:
 		return fmt.Sprintf("Blocked by tool access policy: '%s' is set to read-only", toolName)
@@ -252,8 +270,8 @@ func (s *Server) Initialize() error {
 		},
 	)
 
-	// Add receiving middleware for hidden tools enforcement (protocol compliance)
-	// and secret-safe connection/handshake diagnostics.
+	// Add receiving middleware for hidden tools and HTTP RBAC enforcement
+	// (protocol compliance) and secret-safe connection/handshake diagnostics.
 	s.mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "tools/call" {
@@ -261,6 +279,10 @@ func (s *Server) Initialize() error {
 					toolName := callReq.Params.Name
 					if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(toolName, s.globalReadOnly()) == domain.PolicyHidden {
 						return nil, fmt.Errorf("unknown tool %q", toolName)
+					}
+					if principal := mcpCallRequestPrincipal(callReq); principal != nil && !mcpToolAllowedForPrincipal(toolName, principal) {
+						logger.Warning("MCP: RBAC denied tools/call %q for role=%s domains=%v", toolName, principal.Role, principal.Domains)
+						return mcpPermissionDeniedResult(toolName, principal), nil
 					}
 				}
 			}
@@ -322,15 +344,18 @@ func (s *Server) Initialize() error {
 			if method == "tools/list" {
 				visibleCount := 0
 				if lr, ok := res.(*mcp.ListToolsResult); ok && lr.Tools != nil {
-					if s.toolPolicyStore != nil {
-						filtered := make([]*mcp.Tool, 0, len(lr.Tools))
-						for _, t := range lr.Tools {
-							if s.toolPolicyStore.GetEffectivePolicy(t.Name, s.globalReadOnly()) != domain.PolicyHidden {
-								filtered = append(filtered, t)
-							}
+					principal := mcpRequestPrincipal(req)
+					filtered := make([]*mcp.Tool, 0, len(lr.Tools))
+					for _, t := range lr.Tools {
+						if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(t.Name, s.globalReadOnly()) == domain.PolicyHidden {
+							continue
 						}
-						lr.Tools = filtered
+						if !mcpToolAllowedForPrincipal(t.Name, principal) {
+							continue
+						}
+						filtered = append(filtered, t)
 					}
+					lr.Tools = filtered
 					visibleCount = len(lr.Tools)
 				}
 				api.RecordMCPConnectionEvent("tools_list_ok")
@@ -2345,7 +2370,7 @@ func (s *Server) registerRemediationTools() {
 			DestructiveHint: new(true),
 			IdempotentHint:  false,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPHealthReportArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPHealthReportArgs) (*mcp.CallToolResult, any, error) {
 		containers := s.cacheProvider.GetDockerCache()
 		if containers == nil {
 			containers = []dto.ContainerInfo{}
@@ -2375,6 +2400,12 @@ func (s *Server) registerRemediationTools() {
 				"report":   report,
 				"executed": false,
 			})
+		}
+
+		// HTTP scoped token RBAC composes as most-restrictive intersection with ToolPolicy.
+		if denied := checkHealthReportExecutionRBAC(req, args.Actions); denied != nil {
+			logger.Warning("MCP: RBAC denied system_health_report action execution")
+			return denied, nil, nil
 		}
 
 		// Read-only mode: return the report but never execute actions.
@@ -2438,7 +2469,15 @@ func (s *Server) registerRemediationTools() {
 			IdempotentHint:  true,
 			DestructiveHint: new(true),
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPRunRunbookArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPRunRunbookArgs) (*mcp.CallToolResult, any, error) {
+		// Enforce HTTP scoped token RBAC before executing a confirmed runbook.
+		if args.Confirm {
+			if denied := checkRunbookExecutionRBAC(req, args.Name); denied != nil {
+				logger.Warning("MCP: RBAC denied run_runbook %q execution", args.Name)
+				return denied, nil, nil
+			}
+		}
+
 		targets := args.Targets
 
 		// Auto-resolve targets for restart_unhealthy_containers when none supplied.

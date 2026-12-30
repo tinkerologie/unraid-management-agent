@@ -1,0 +1,10 @@
+{
+  "id": "tok_0000000000000002",
+  "name": "home-assistant",
+  "role": "operator",
+  "domains": [
+    "docker",
+    "vm"
+  ],
+  "legacy": false
+}

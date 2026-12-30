@@ -62,6 +62,8 @@ package docs
 //	@tag.description			Unraid OS and plugin update availability
 //	@tag.name					Tuning
 //	@tag.description			System tuning endpoints (turbo boost, disk cache, inotify, NIC offloads, ring buffers)
+//	@tag.name					Authentication
+//	@tag.description			Scoped multi-key API token management and current principal inspection (read_only, operator, admin)
 //
 // Keep the security definition last: swag v1 keeps consuming general-info
 // attributes into the securityDefinitions block, so any @tag.* lines placed
@@ -70,4 +72,4 @@ package docs
 //	@securityDefinitions.apikey	BearerAuth
 //	@in							header
 //	@name						Authorization
-//	@description				Bearer authentication is optional. To require it, set API_TOKEN. Send "Bearer <token>" on each protected request. The agent keeps /api/v1/health and /swagger/ open.
+//	@description				Bearer authentication activates when legacy API_TOKEN is set or at least one active managed API token (uma_*) exists in tokens.json. Send "Bearer <token>" on each protected request. Legacy API_TOKEN grants implicit admin access; managed tokens enforce read_only, operator (with optional domain allowlist), or admin roles. The agent keeps /api/v1/health and /swagger/ open.

@@ -39,11 +39,9 @@ tool names or paths; the real catalogs are in the reference files below.
 
 If the client is not yet connected, read `references/connection.md`. In short:
 
-- **Streamable HTTP (remote/LAN):** point the client at `http://<unraid-ip>:8043/mcp`.
+- **Streamable HTTP (remote/LAN):** point the client at `http://<unraid-ip>:8043/mcp` (or `/mcp-stateless` / `/mcp/<connect-secret>`).
 - **STDIO (local on the server):** run `unraid-management-agent mcp-stdio`.
-- The agent has **no authentication by default** — it is designed for a trusted
-  LAN or behind a VPN/reverse proxy. Do not assume an API key exists unless the
-  user says so.
+- **Authentication:** optional by default on a trusted LAN/VPN (writes locked until a token is configured unless `ALLOW_UNAUTHENTICATED_WRITES=true`). When legacy `API_TOKEN` or managed scoped API tokens (`uma_...` in `tokens.json`) are configured, pass `Authorization: Bearer <token>`; scoped tokens enforce `read_only`, domain-scoped `operator`, or `admin` roles across both REST and HTTP MCP (token CRUD at `/api/v1/auth/tokens*` is REST-only). Do not assume an API key exists unless the user says so.
 
 ### 2. Read before you write
 

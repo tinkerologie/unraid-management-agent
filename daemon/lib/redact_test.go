@@ -109,7 +109,7 @@ func TestRedact(t *testing.T) {
 		// Managed UMA API tokens (uma_ prefix)
 		{
 			name:  "standalone uma_ token",
-			input: "uma_abcdefghijklmnopqrstuvwxyz0123456789-_ABC",
+			input: "uma_abcdefghijklmnopqrstuvwxyz0123456789-_ABC", // pragma: allowlist secret
 			want:  "[REDACTED]",
 		},
 		{
@@ -119,7 +119,7 @@ func TestRedact(t *testing.T) {
 		},
 		{
 			name:  "uma_ token inside JSON string",
-			input: `{"token":"uma_AbCdEf0123456789-_XYZ"}`,
+			input: `{"token":"uma_AbCdEf0123456789-_XYZ"}`, // pragma: allowlist secret
 			want:  `{"token":"[REDACTED]"}`,
 		},
 		{

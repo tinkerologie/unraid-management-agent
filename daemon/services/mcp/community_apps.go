@@ -115,6 +115,9 @@ func requireCommunityAppsCredential(req *mcp.CallToolRequest) error {
 	if !api.HasMCPRequestCredential(req.Extra.TokenInfo) {
 		return communityapps.ErrPlanCredential
 	}
+	if principal := api.MCPRequestPrincipal(req.Extra.TokenInfo); principal != nil && !principal.CanAccessOperatorDomain("docker") {
+		return &communityapps.Problem{Code: "forbidden", Message: "Permission denied: Community Applications installs require operator domain docker (or admin role)"}
+	}
 	return nil
 }
 

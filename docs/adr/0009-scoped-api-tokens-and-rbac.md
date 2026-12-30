@@ -41,7 +41,7 @@ directory (`tokens.json`) alongside 100% backward compatibility for the legacy s
     tool policy mutation (`PUT /api/v1/mcp/tool-policy`) to prevent privilege escalation.
 - **Dynamic authentication activation and ADR 0005/0007 composition:**
   - Network bearer authentication (`401 Unauthorized` with `WWW-Authenticate: Bearer
-    realm="unraid-management-agent"` on missing, invalid, expired, or revoked credentials) activates whenever
+realm="unraid-management-agent"` on missing, invalid, expired, or revoked credentials) activates whenever
     either legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed
     token exists. When neither exists, ADR 0005's unauthenticated monitoring reads and network write-lock
     behavior remain unchanged; both HTTP write-lock middleware and startup mDNS/MCP wiring evaluate active
