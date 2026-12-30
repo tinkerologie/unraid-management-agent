@@ -80,9 +80,11 @@ type Service struct {
 	authEnabled bool
 	mcpDisabled bool
 
-	mu     sync.Mutex
-	server advertiser
-	stop   chan struct{} // closed by Shutdown to end retries
+	mu      sync.Mutex
+	ctx     context.Context
+	started bool
+	server  advertiser
+	stop    chan struct{} // closed by Shutdown to end retries
 
 	retryDone chan struct{} // closed when the retry goroutine returns
 }
@@ -124,13 +126,21 @@ func (s *Service) SetAuthEnabled(enabled bool) {
 		return
 	}
 	s.authEnabled = enabled
-	if s.server == nil {
+	if !s.started {
 		return
 	}
-	s.server.Shutdown()
-	s.server = nil
+	if s.server != nil {
+		s.server.Shutdown()
+		s.server = nil
+	}
+	// If a retry loop is already running, it will advertise the updated
+	// authEnabled flag once registration succeeds.
+	if s.stop != nil {
+		return
+	}
 	if err := s.registerLocked(); err != nil {
-		logger.Warning("Discovery: failed to re-register mDNS service after auth change: %v", err)
+		logger.Warning("Discovery: failed to re-register mDNS service after auth change: %v; retrying every %v", err, retryInterval)
+		s.startRetryLocked(true)
 	}
 }
 
@@ -189,7 +199,7 @@ func (s *Service) Start(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.server != nil || s.stop != nil {
+	if s.started || s.server != nil || s.stop != nil {
 		return nil // already registered or retrying
 	}
 
@@ -200,29 +210,49 @@ func (s *Service) Start(ctx context.Context) error {
 		return nil
 	}
 
+	s.ctx = ctx
+	s.started = true
+
 	err := s.registerLocked()
 	if err == nil {
 		return nil
 	}
 	if !errors.Is(err, errNoLANInterface) {
+		s.started = false
+		s.ctx = nil
 		return fmt.Errorf("registering mDNS service: %w", err)
 	}
 
 	logger.Warning("Discovery: %v; retrying every %v. If this persists, set BIND_ADDRESS to the server's LAN IP.", err, retryInterval)
-	s.stop = make(chan struct{})
-	s.retryDone = make(chan struct{})
-	go s.retry(ctx, s.stop, s.retryDone, retryInterval)
+	s.startRetryLocked(false)
 	return nil
 }
 
-// retry registers the service once a LAN interface appears.
-func (s *Service) retry(ctx context.Context, stop <-chan struct{}, done chan<- struct{}, interval time.Duration) {
+// startRetryLocked launches a background retry goroutine if one is not already
+// active and the service context is still live. Caller must hold s.mu.
+func (s *Service) startRetryLocked(retryAllErrors bool) {
+	if s.stop != nil || s.ctx == nil || s.ctx.Err() != nil {
+		return
+	}
+	s.stop = make(chan struct{})
+	s.retryDone = make(chan struct{})
+	go s.retry(s.ctx, s.stop, s.retryDone, retryInterval, retryAllErrors)
+}
+
+// retry registers the service once a LAN interface appears or a transient
+// live-refresh registration failure resolves.
+func (s *Service) retry(ctx context.Context, stop chan struct{}, done chan<- struct{}, interval time.Duration, retryAllErrors bool) {
 	defer close(done)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			s.mu.Lock()
+			if s.stop == stop {
+				s.stop = nil
+			}
+			s.mu.Unlock()
 			return
 		case <-stop:
 			return
@@ -237,14 +267,22 @@ func (s *Service) retry(ctx context.Context, stop <-chan struct{}, done chan<- s
 		default:
 		}
 		err := s.registerLocked()
-		s.mu.Unlock()
-
 		switch {
 		case err == nil:
+			if s.stop == stop {
+				s.stop = nil
+			}
+			s.mu.Unlock()
 			return
-		case !errors.Is(err, errNoLANInterface):
+		case !retryAllErrors && !errors.Is(err, errNoLANInterface):
+			if s.stop == stop {
+				s.stop = nil
+			}
+			s.mu.Unlock()
 			logger.Warning("Discovery service disabled: registering mDNS service: %v", err)
 			return
+		default:
+			s.mu.Unlock()
 		}
 	}
 }
@@ -424,6 +462,8 @@ func (s *Service) Shutdown() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.started = false
+	s.ctx = nil
 	if s.stop != nil {
 		close(s.stop)
 		s.stop = nil

@@ -408,6 +408,84 @@ func TestSetAuthEnabledReregistersWhileRunning(t *testing.T) {
 	}
 }
 
+func TestSetAuthEnabledRecoversAfterTransientRegistrationFailure(t *testing.T) {
+	origInterval := retryInterval
+	retryInterval = 15 * time.Millisecond
+	t.Cleanup(func() { retryInterval = origInterval })
+
+	var (
+		netMu  sync.Mutex
+		ifaces = unraidHost()
+	)
+	origList, origRoute := listInterfaces, routeIPv4
+	t.Cleanup(func() { listInterfaces, routeIPv4 = origList, origRoute })
+	listInterfaces = func() ([]netInterface, error) {
+		netMu.Lock()
+		defer netMu.Unlock()
+		return slices.Clone(ifaces), nil
+	}
+	routeIPv4 = func() net.IP { return nil }
+
+	regs, mu, shutdowns := fakeRegister(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := NewService(domain.DiscoveryConfig{Enabled: true}, "tower", 8043, "2026.06.01", "", false)
+	s.SetAuthEnabled(true)
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Shutdown()
+
+	// Simulate LAN interface briefly going down right as the last managed token expires.
+	netMu.Lock()
+	ifaces = []netInterface{fakeIface(1, "lo", net.FlagUp|net.FlagLoopback|net.FlagMulticast, "127.0.0.1")}
+	netMu.Unlock()
+
+	s.SetAuthEnabled(false)
+	if shutdowns.Load() != 1 {
+		t.Fatalf("expected old advertiser to shut down on auth change, got %d", shutdowns.Load())
+	}
+
+	// Changing auth again while retry is already running updates desired state without spawning a duplicate loop.
+	s.SetAuthEnabled(true)
+	s.SetAuthEnabled(false)
+
+	// Bring the LAN interface back; retry must recover and advertise mcp_auth=none.
+	netMu.Lock()
+	ifaces = unraidHost()
+	netMu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(*regs)
+		var lastTXT []string
+		if n >= 2 {
+			lastTXT = slices.Clone((*regs)[n-1].txt)
+		}
+		mu.Unlock()
+		if n >= 2 {
+			if !slices.Contains(lastTXT, "mcp_auth=none") {
+				t.Fatalf("recovered TXT = %v, want mcp_auth=none", lastTXT)
+			}
+			// Subsequent live auth flip must still work after recovery cleared s.stop.
+			s.SetAuthEnabled(true)
+			mu.Lock()
+			n2 := len(*regs)
+			finalTXT := slices.Clone((*regs)[n2-1].txt)
+			mu.Unlock()
+			if n2 != n+1 || !slices.Contains(finalTXT, "mcp_auth=bearer") {
+				t.Fatalf("post-recovery SetAuthEnabled(true): regs=%d txt=%v, want %d with mcp_auth=bearer", n2, finalTXT, n+1)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for discovery to recover after transient live-refresh failure")
+}
+
 func TestStartRetriesUntilALANInterfaceAppears(t *testing.T) {
 	orig := retryInterval
 	retryInterval = 10 * time.Millisecond

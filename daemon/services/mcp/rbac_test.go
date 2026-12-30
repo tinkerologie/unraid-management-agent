@@ -813,6 +813,7 @@ func TestHTTPMCPAlertAndWatchdogActionDomainRBAC(t *testing.T) {
 	if rpcErr != nil || isErr || !strings.Contains(text, "created successfully") {
 		t.Errorf("alerts+vm create_alert_rule(stop_vm): isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
 	}
+	// alerts+vm CANNOT create_alert_rule with restart_container (docker domain).
 	isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, alertsVM.Token, false, "create_alert_rule", map[string]any{
 		"id":         "r-vm-no-docker",
 		"name":       "Restart Plex",
@@ -822,6 +823,16 @@ func TestHTTPMCPAlertAndWatchdogActionDomainRBAC(t *testing.T) {
 	})
 	if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
 		t.Errorf("alerts+vm create_alert_rule(restart_container): isErr=%v rpcErr=%v text=%q, want permission denied", isErr, rpcErr, text)
+	}
+	// alerts-only CANNOT enable_alert_template with action://stop_vm or unknown action://.
+	for _, ch := range []string{"action://stop_vm/win11", "action://unknown_op/x"} {
+		isErr, text, rpcErr = callToolOverHTTP(t, client, endpoint, alertsOnly.Token, false, "enable_alert_template", map[string]any{
+			"template_id": "high_cpu",
+			"channels":    []string{ch},
+		})
+		if rpcErr != nil || !isErr || !strings.Contains(strings.ToLower(text), "permission denied") {
+			t.Errorf("alerts-only enable_alert_template(%s): isErr=%v rpcErr=%v text=%q, want permission denied", ch, isErr, rpcErr, text)
+		}
 	}
 
 	// watchdog-only CANNOT create_health_check with restart_container/unknown or run_health_check on hc-docker-mcp.
@@ -977,5 +988,29 @@ func TestHTTPMCPAgentDomainScopeEnforcement(t *testing.T) {
 	})
 	if rpcErr != nil || isErr || !strings.Contains(text, "Preference confirmed") {
 		t.Fatalf("sys+docker agent_confirm_preference: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+}
+
+func TestMCPRBACHelperNilAndUnknownBranches(t *testing.T) {
+	if got := mcpRequestPrincipal(nil); got != nil {
+		t.Fatalf("mcpRequestPrincipal(nil) = %+v, want nil", got)
+	}
+	if res := checkHealthReportExecutionRBAC(nil, nil); res != nil {
+		t.Fatalf("checkHealthReportExecutionRBAC(nil) = %+v, want nil", res)
+	}
+	if res := checkRunbookExecutionRBAC(nil, "restart_unhealthy_containers"); res != nil {
+		t.Fatalf("checkRunbookExecutionRBAC(nil) = %+v, want nil", res)
+	}
+	if res := checkAlertChannelsMCP(nil, []string{"action://restart_container/plex"}); res != nil {
+		t.Fatalf("checkAlertChannelsMCP(nil) = %+v, want nil", res)
+	}
+	if res := checkWatchdogOnFailMCP(nil, "restart_container:plex"); res != nil {
+		t.Fatalf("checkWatchdogOnFailMCP(nil) = %+v, want nil", res)
+	}
+	if got := runbookRequiredDomains("unknown_custom_runbook"); len(got) != 1 || got[0] != "system" {
+		t.Fatalf("runbookRequiredDomains(unknown) = %v, want [system]", got)
+	}
+	if got := remediationActionDomain("custom_action"); got != "" {
+		t.Fatalf("remediationActionDomain(custom_action) = %q, want empty", got)
 	}
 }

@@ -297,3 +297,36 @@ func TestAgentConfirmPreferenceEnforcesToolDomainScope(t *testing.T) {
 		t.Fatalf("admin ConfirmPreference(unknown) err = %v", err)
 	}
 }
+
+func TestAgentRBACHelpersEdgeCases(t *testing.T) {
+	// Nil context and nil principal are handled safely without panic.
+	if got := CallerPrincipalFromContext(nil); got != nil { //nolint:staticcheck // testing explicit nil context guard
+		t.Fatalf("CallerPrincipalFromContext(nil) = %+v, want nil", got)
+	}
+	base := context.Background()
+	if got := WithCallerPrincipal(base, nil); got != base {
+		t.Fatal("WithCallerPrincipal(ctx, nil) should return original context")
+	}
+
+	// Read-only tool with an explicit Domain enforces domain scope for non-admin principals.
+	scopedRead := tools.Tool{Name: "read_docker_secret", RiskTier: dto.RiskReadOnly, Domain: "docker"}
+	sysOnly := &domain.AuthPrincipal{ID: "tok_sys", Role: domain.AuthRoleOperator, Domains: []string{"system"}, Source: domain.AuthSourceManagedToken}
+	if principalPermitsTool(sysOnly, scopedRead) {
+		t.Fatal("system-only principal must not access read-only tool scoped to docker")
+	}
+	if !principalPermitsTool(nil, scopedRead) {
+		t.Fatal("nil principal should be permitted")
+	}
+
+	// scopePermitsUnknownTool denies non-admin session or caller principals, allows admin/unauthenticated.
+	opSess := &dto.AgentSession{AuthRole: string(domain.AuthRoleOperator), AuthDomains: []string{"system"}}
+	if scopePermitsUnknownTool(base, opSess) {
+		t.Fatal("non-admin session must not permit unknown tool")
+	}
+	if scopePermitsUnknownTool(WithCallerPrincipal(base, sysOnly), nil) {
+		t.Fatal("non-admin caller must not permit unknown tool")
+	}
+	if !scopePermitsUnknownTool(base, nil) {
+		t.Fatal("unauthenticated session+caller should allow unknown tool fallback")
+	}
+}

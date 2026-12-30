@@ -917,3 +917,54 @@ func TestTokenStoreOnChangeAndNextExpiration(t *testing.T) {
 	}
 	_ = laterTok
 }
+
+func TestTokenStoreDefensiveErrorPaths(t *testing.T) {
+	// Nil AuthPrincipal Clone returns nil.
+	var nilPrincipal *AuthPrincipal
+	if got := nilPrincipal.Clone(); got != nil {
+		t.Fatalf("nil.Clone() = %+v, want nil", got)
+	}
+
+	// Empty configDir defaults to DefaultAuthTokensConfigDir.
+	defStore := NewTokenStore("")
+	wantPath := filepath.Join(DefaultAuthTokensConfigDir, AuthTokensConfigFile)
+	if defStore.filePath != wantPath {
+		t.Fatalf("default filePath = %q, want %q", defStore.filePath, wantPath)
+	}
+	// Nil nowFn falls back to time.Now().UTC().
+	defStore.nowFn = nil
+	if defStore.now().IsZero() {
+		t.Fatal("now() returned zero time")
+	}
+
+	// Load returns error when tokens.json path is a directory (read error).
+	badDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(badDir, AuthTokensConfigFile), 0o700); err != nil {
+		t.Fatalf("mkdir tokens.json: %v", err)
+	}
+	sReadErr := NewTokenStore(badDir)
+	if err := sReadErr.Load(); err == nil {
+		t.Fatal("Load() on directory path succeeded, want error")
+	}
+
+	// Create returns error when configDir path is an existing regular file (MkdirAll fails).
+	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	sMkdirErr := NewTokenStore(fileAsDir)
+	if _, err := sMkdirErr.Create(CreateTokenInput{Name: "fail-mkdir", Role: AuthRoleReadOnly}); err == nil {
+		t.Fatal("Create() with file as configDir succeeded, want error")
+	}
+
+	// Create returns error when configDir is read-only (CreateTemp fails).
+	roDir := t.TempDir()
+	if err := os.Chmod(roDir, 0o500); err != nil {
+		t.Fatalf("chmod 0500: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roDir, 0o700) })
+	sRO := NewTokenStore(roDir)
+	if _, err := sRO.Create(CreateTokenInput{Name: "fail-ro", Role: AuthRoleReadOnly}); err == nil {
+		t.Fatal("Create() in read-only dir succeeded, want error")
+	}
+}

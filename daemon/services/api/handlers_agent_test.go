@@ -414,5 +414,11 @@ func TestAgentRESTDomainScopeEnforcement(t *testing.T) {
 		if rrPrefOK.Code != http.StatusOK {
 			t.Fatalf("sys+docker confirm preference failed: code=%d body=%s", rrPrefOK.Code, rrPrefOK.Body.String())
 		}
+
+		// Follow-up message via /messages propagates caller principal too.
+		rrMsg := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions/"+paused.ID+"/messages", sysOnly.Token, `{"message":"check again"}`)
+		if rrMsg.Code != http.StatusOK && rrMsg.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected /messages status = %d body=%s", rrMsg.Code, rrMsg.Body.String())
+		}
 	})
 }

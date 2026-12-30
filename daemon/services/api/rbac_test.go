@@ -842,4 +842,67 @@ func TestRESTWatchdogOnFailEnforcesDomainRBAC(t *testing.T) {
 		`{"id":"hc-admin-ok","name":"Admin Check","type":"tcp","target":"127.0.0.1:1","on_fail":"restart_container:plex","enabled":true}`); rr.Code != http.StatusCreated {
 		t.Fatalf("admin create status = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
 	}
+
+	// watchdog-only CANNOT overwrite an existing check that already holds restart_container:plex.
+	if rr := doJSON(http.MethodPut, "/api/v1/healthchecks/hc-admin-ok", wdOnly.Token,
+		`{"name":"Downgrade Attempt","type":"tcp","target":"127.0.0.1:1","on_fail":"notify","enabled":true}`); rr.Code != http.StatusForbidden {
+		t.Errorf("watchdog-only overwrite existing docker check status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+}
+
+func TestRBACExistingAlertActionRuleProtectedOnUpdateAndTemplateUpsert(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	alertsOnly, err := store.Create(domain.CreateTokenInput{Name: "alerts-only", Role: domain.AuthRoleOperator, Domains: []string{"alerts"}})
+	if err != nil {
+		t.Fatalf("create alerts-only: %v", err)
+	}
+
+	s := NewServer(&domain.Context{
+		Config: domain.Config{Port: 8043, WebSocketDisabled: true},
+		Hub:    domain.NewEventBus(16),
+	})
+	t.Cleanup(s.Stop)
+	s.SetTokenStore(store)
+	aStore := alerting.NewStore(t.TempDir())
+	engine := alerting.NewEngine(aStore, s)
+	s.SetAlertEngine(engine, aStore)
+
+	if err := aStore.CreateRule(dto.AlertRule{
+		ID:         "rule-vm-existing",
+		Name:       "VM Rule",
+		Expression: "CPU > 90",
+		Severity:   "warning",
+		Channels:   []string{"action://stop_vm/win11"},
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("seed rule-vm-existing: %v", err)
+	}
+	tplRule, ok := alerting.RuleFromTemplate("tmpl-array-fill", []string{"action://stop_vm/win11"})
+	if !ok {
+		t.Fatal("tmpl-array-fill template missing")
+	}
+	if err := aStore.CreateRule(tplRule); err != nil {
+		t.Fatalf("seed tmpl-array-fill template rule: %v", err)
+	}
+
+	doJSON := func(method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		s.GetRouter().ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Updating an existing rule that carries action://stop_vm with alerts-only token must fail 403.
+	if rr := doJSON(http.MethodPut, "/api/v1/alerts/rules/rule-vm-existing", alertsOnly.Token,
+		`{"name":"VM Rule","expression":"CPU > 95","severity":"warning","channels":["unraid"],"enabled":true}`); rr.Code != http.StatusForbidden {
+		t.Errorf("alerts-only PUT over existing vm action rule status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
+
+	// Enabling template over an existing rule carrying action://stop_vm with alerts-only token must fail 403.
+	if rr := doJSON(http.MethodPost, "/api/v1/alerts/templates/tmpl-array-fill/enable", alertsOnly.Token,
+		`{"channels":["unraid"]}`); rr.Code != http.StatusForbidden {
+		t.Errorf("alerts-only template upsert over existing vm action rule status = %d, want 403 (body=%s)", rr.Code, rr.Body.String())
+	}
 }

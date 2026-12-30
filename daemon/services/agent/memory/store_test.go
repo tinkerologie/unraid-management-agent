@@ -85,3 +85,20 @@ func TestSaveTightensExistingConfigDirPerms(t *testing.T) {
 		t.Fatalf("expected config dir tightened to <=0750, got %04o", perm)
 	}
 }
+
+func TestGetPreference(t *testing.T) {
+	s := NewStore(t.TempDir(), 10)
+	s.AddPreference(dto.AgentPreference{
+		ID:      "p1",
+		Kind:    dto.KindAutoApproveTool,
+		Subject: "restart_container",
+		Status:  dto.PreferencePending,
+	})
+	got, ok := s.GetPreference("p1")
+	if !ok || got.ID != "p1" || got.Subject != "restart_container" {
+		t.Fatalf("GetPreference(p1) = %+v, %v", got, ok)
+	}
+	if _, ok := s.GetPreference("missing"); ok {
+		t.Fatal("GetPreference(missing) = true, want false")
+	}
+}

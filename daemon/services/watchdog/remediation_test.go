@@ -4,10 +4,10 @@ import "testing"
 
 func TestOnFailRequiredDomain(t *testing.T) {
 	tests := []struct {
-		onFail        string
-		wantDomain    string
-		wantExtra     bool
-		wantKnown     bool
+		onFail     string
+		wantDomain string
+		wantExtra  bool
+		wantKnown  bool
 	}{
 		{onFail: "", wantDomain: "", wantExtra: false, wantKnown: true},
 		{onFail: "notify", wantDomain: "", wantExtra: false, wantKnown: true},

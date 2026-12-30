@@ -92,3 +92,44 @@ func TestWatchDiscoveryAuthRefreshesOnCreateRevokeAndExpiry(t *testing.T) {
 		return !svc.AuthEnabled()
 	})
 }
+
+func TestWatchDiscoveryAuthNoOpWhenNilDeps(t *testing.T) {
+	o := CreateOrchestrator(&domain.Context{Hub: domain.NewEventBus(4)})
+	// Must return immediately without blocking or panicking when svc or tokenStore is nil.
+	o.watchDiscoveryAuth(context.Background(), nil)
+}
+
+func TestInitializeDiscoveryUsesActiveTokenStore(t *testing.T) {
+	store := domain.NewTokenStore(t.TempDir())
+	if err := store.Load(); err != nil {
+		t.Fatalf("store.Load(): %v", err)
+	}
+	if _, err := store.Create(domain.CreateTokenInput{
+		Name: "mdns-test",
+		Role: domain.AuthRoleReadOnly,
+	}); err != nil {
+		t.Fatalf("store.Create: %v", err)
+	}
+
+	o := CreateOrchestrator(&domain.Context{
+		Config: domain.Config{
+			Version:     "test",
+			Port:        8043,
+			BindAddress: "127.0.0.1", // loopback skips real mDNS socket registration
+		},
+		DiscoveryConfig: domain.DiscoveryConfig{Enabled: true},
+		Hub:             domain.NewEventBus(4),
+	})
+	o.tokenStore = store
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o.initializeDiscovery(ctx)
+	if o.discoveryService == nil {
+		t.Fatal("expected discoveryService to be initialized")
+	}
+	defer o.discoveryService.Shutdown()
+	if !o.discoveryService.AuthEnabled() {
+		t.Fatal("expected discoveryService.AuthEnabled() == true when managed token is active")
+	}
+}
