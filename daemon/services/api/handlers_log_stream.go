@@ -285,6 +285,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		logger.Debug("API: Failed to initialize SSE stream for %s: %v", filename, err)
 		return
 	}
+	sse.authorized = s.streamAuthorization(r.Context())
 
 	acc := newBoundedLineAccumulator(s.getSSEMaxLineBytes())
 	if lines > 0 {

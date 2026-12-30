@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -988,6 +989,59 @@ func TestHTTPMCPAgentDomainScopeEnforcement(t *testing.T) {
 	})
 	if rpcErr != nil || isErr || !strings.Contains(text, "Preference confirmed") {
 		t.Fatalf("sys+docker agent_confirm_preference: isErr=%v rpcErr=%v text=%q", isErr, rpcErr, text)
+	}
+}
+
+func TestHTTPMCPContainerSecretsRequireAdmin(t *testing.T) {
+	const legacyToken = "legacy-admin-secret-token-123456"
+	engine := httptest.NewServer(&mcpDockerPR2Engine{apiVersion: "1.48"})
+	t.Cleanup(engine.Close)
+	t.Setenv("DOCKER_HOST", engine.URL)
+
+	store := domain.NewTokenStore(t.TempDir())
+	ts, _, _ := mountRBACMCPTestServer(t, domain.Config{APIToken: legacyToken}, store, nil)
+	create := func(role domain.AuthRole) string {
+		t.Helper()
+		tok, err := store.Create(domain.CreateTokenInput{Name: string(role), Role: role})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok.Token
+	}
+	const secret = "secret-abc" // pragma: allowlist secret
+	for _, tt := range []struct {
+		name, token    string
+		includeSecrets bool
+		wantDenied     bool
+		wantSecret     bool
+	}{
+		{"read_only secrets", create(domain.AuthRoleReadOnly), true, true, false},
+		{"operator secrets", create(domain.AuthRoleOperator), true, true, false},
+		{"admin secrets", legacyToken, true, false, true},
+		{"admin redacted", legacyToken, false, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_container_config","arguments":{"container_id":"plex","include_secrets":%t}}}`, tt.includeSecrets)
+			req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp-stateless", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+tt.token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close() //nolint:errcheck
+			raw, _ := io.ReadAll(resp.Body)
+			if got := strings.Contains(string(raw), "Permission denied"); got != tt.wantDenied {
+				t.Errorf("denied = %v, want %v: %s", got, tt.wantDenied, raw)
+			}
+			if got := strings.Contains(string(raw), secret); got != tt.wantSecret {
+				t.Errorf("secret present = %v, want %v", got, tt.wantSecret)
+			}
+		})
 	}
 }
 

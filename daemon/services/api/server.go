@@ -1427,11 +1427,11 @@ func (s *Server) TokenStore() *domain.TokenStore {
 }
 
 // AuthActive reports whether bearer authentication is currently enforced via
-// either the legacy API_TOKEN or at least one active managed token.
+// either the legacy API_TOKEN or at least one non-revoked managed token.
 func (s *Server) AuthActive() bool {
 	hasManaged := false
 	if ts := s.TokenStore(); ts != nil {
-		hasManaged = ts.HasActiveTokens()
+		hasManaged = ts.RequiresAuth()
 	}
 	if s.ctx == nil {
 		return hasManaged
@@ -1440,11 +1440,11 @@ func (s *Server) AuthActive() bool {
 }
 
 // WritesLocked reports whether unauthenticated network writes are currently
-// locked (ADR 0005), accounting dynamically for active managed tokens.
+// locked (ADR 0005), accounting dynamically for managed tokens.
 func (s *Server) WritesLocked() bool {
 	hasManaged := false
 	if ts := s.TokenStore(); ts != nil {
-		hasManaged = ts.HasActiveTokens()
+		hasManaged = ts.RequiresAuth()
 	}
 	if s.ctx == nil {
 		return !hasManaged

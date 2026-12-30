@@ -159,12 +159,16 @@ func parseLogStreamLines(r *http.Request) (int, error) {
 	return n, nil
 }
 
+// errStreamCredentialInactive ends a stream whose managed token was revoked or expired.
+var errStreamCredentialInactive = errors.New("API token is no longer active")
+
 // sseWriter manages Server-Sent Events headers, framing, flushing, and
 // per-write bounded deadlines over an HTTP response.
 type sseWriter struct {
 	w            http.ResponseWriter
 	rc           *http.ResponseController
 	writeTimeout time.Duration
+	authorized   func() bool // nil = no managed token to re-check
 	mu           sync.Mutex
 	buf          bytes.Buffer
 }
@@ -226,6 +230,9 @@ func (sw *sseWriter) SendEvent(eventType string, payload any) error {
 }
 
 func (sw *sseWriter) writeFrame(frame []byte) error {
+	if sw.authorized != nil && !sw.authorized() {
+		return errStreamCredentialInactive
+	}
 	if sw.writeTimeout > 0 {
 		if err := sw.rc.SetWriteDeadline(time.Now().Add(sw.writeTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err

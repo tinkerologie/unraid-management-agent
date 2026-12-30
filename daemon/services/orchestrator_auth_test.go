@@ -21,7 +21,7 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func(
 	t.Fatalf("timed out waiting for %s", desc)
 }
 
-func TestWatchDiscoveryAuthRefreshesOnCreateRevokeAndExpiry(t *testing.T) {
+func TestWatchDiscoveryAuthRefreshesOnCreateAndRevoke(t *testing.T) {
 	store := domain.NewTokenStore(t.TempDir())
 	if err := store.Load(); err != nil {
 		t.Fatalf("store.Load(): %v", err)
@@ -75,20 +75,6 @@ func TestWatchDiscoveryAuthRefreshesOnCreateRevokeAndExpiry(t *testing.T) {
 		t.Fatalf("Revoke(ha): %v", err)
 	}
 	waitForCondition(t, 2*time.Second, "AuthEnabled() == false after Revoke", func() bool {
-		return !svc.AuthEnabled()
-	})
-
-	// 3. Create a short-lived token (150ms) -> authEnabled becomes true, then flips back to false automatically on expiry.
-	exp := time.Now().UTC().Add(150 * time.Millisecond)
-	if _, err := store.Create(domain.CreateTokenInput{
-		Name:      "short-lived",
-		Role:      domain.AuthRoleReadOnly,
-		ExpiresAt: &exp,
-	}); err != nil {
-		t.Fatalf("Create(short-lived): %v", err)
-	}
-	waitForCondition(t, 2*time.Second, "AuthEnabled() == true for short-lived token", svc.AuthEnabled)
-	waitForCondition(t, 2*time.Second, "AuthEnabled() == false after short-lived token expires", func() bool {
 		return !svc.AuthEnabled()
 	})
 }

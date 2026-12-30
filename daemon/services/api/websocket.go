@@ -54,6 +54,8 @@ type WSClient struct {
 	topMu  sync.RWMutex
 	// tracked is true while the hub's demand counts this client. Protected by topMu.
 	tracked bool
+	// authorized is nil unless a managed token opened the connection.
+	authorized func() bool
 }
 
 // NewWSHub creates and initializes a new WebSocket hub.
@@ -349,12 +351,19 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		hub:  s.wsHub,
 		conn: conn,
 		send: make(chan dto.WSEvent, constants.WSBufferSize),
+
+		authorized: s.streamAuthorization(r.Context()),
 	}
 
 	client.hub.register <- client
 
 	go client.writePump()
 	go client.readPump()
+}
+
+// isAuthorized reports whether the connection's credential is still valid.
+func (c *WSClient) isAuthorized() bool {
+	return c.authorized == nil || c.authorized()
 }
 
 func (c *WSClient) writePump() {
@@ -377,11 +386,17 @@ func (c *WSClient) writePump() {
 				return
 			}
 
+			if !c.isAuthorized() {
+				return
+			}
 			if err := c.conn.WriteJSON(event); err != nil {
 				return
 			}
 
 		case <-ticker.C:
+			if !c.isAuthorized() {
+				return
+			}
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}

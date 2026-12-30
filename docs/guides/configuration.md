@@ -762,7 +762,7 @@ Claude Desktop.
 
 ### Authentication
 
-Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is set **or** at least one active (non-revoked, non-expired) managed scoped API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`.
+Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is set **or** at least one non-revoked managed scoped API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Expired tokens still count, so expiry never opens the API; revoke them, or set `API_TOKEN` to regain access if every admin token has expired.
 Protected routes require `Authorization: Bearer <token>`. The health endpoint (`GET /api/v1/health`) and Swagger UI (`/swagger/`) remain open.
 The optional MCP connect URL (`/mcp/<secret>`) uses its path secret for MCP only.
 

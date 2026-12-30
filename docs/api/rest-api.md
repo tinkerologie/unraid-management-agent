@@ -38,7 +38,7 @@ Use this guide to send requests to the Unraid Management Agent. Open `/swagger/`
 
 ## Authentication
 
-Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is configured **or** at least one active (non-revoked, non-expired) managed API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Send `Authorization: Bearer <token>` on every protected request (including `/api/v1/ws`, `/mcp`, and `/mcp-stateless`). The agent keeps `GET /api/v1/health` and `/swagger/` open.
+Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is configured **or** at least one non-revoked managed API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`. Send `Authorization: Bearer <token>` on every protected request (including `/api/v1/ws`, `/mcp`, and `/mcp-stateless`). The agent keeps `GET /api/v1/health` and `/swagger/` open. Expired tokens still count, so expiry never opens the API; revoke them, or set `API_TOKEN` to regain access if every admin token has expired.
 
 Without any configured token, the agent permits `GET`, `HEAD`, and `OPTIONS` requests and WebSocket subscriptions. It returns `403 Forbidden` for network writes unless you enable `ALLOW_UNAUTHENTICATED_WRITES` (high-impact credential-gated routes such as `/api/v1/auth/tokens*`, `/api/v1/system/flash/backup`, `/api/v1/array/slots/*`, plugin lifecycle mutations, and Community Applications installs always require a verified bearer token). See [Authentication](../guides/configuration.md#authentication) and [ADR 0009](../adr/0009-scoped-api-tokens-and-rbac.md).
 

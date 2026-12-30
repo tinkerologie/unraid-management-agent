@@ -122,6 +122,7 @@ func (s *Server) handleDockerLogStream(w http.ResponseWriter, r *http.Request) {
 		logger.Debug("API: Failed to initialize Docker SSE stream for %s: %v", containerRef, err)
 		return
 	}
+	sse.authorized = s.streamAuthorization(r.Context())
 
 	s.streamDockerLogs(streamCtx, cancelStream, sse, logStream, timestamps, s.getSSEMaxLineBytes())
 }

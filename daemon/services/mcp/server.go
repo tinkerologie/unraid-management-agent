@@ -719,11 +719,16 @@ func (s *Server) registerMonitoringTools() {
 	// Get live container configuration tool
 	addToolDirect(s, &mcp.Tool{
 		Name:        "get_container_config",
-		Description: "Get live inspected effective configuration (security controls, resolved image digest/platform, runtime health, env, labels, cmd, entrypoint, user, working_dir, normalized mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true.", // pragma: allowlist secret
+		Description: "Get live inspected effective configuration (security controls, resolved image digest/platform, runtime health, env, labels, cmd, entrypoint, user, working_dir, normalized mounts, networks, restart_policy, healthcheck) for a running or stopped Docker container. Secret-like env vars are redacted by default unless include_secrets=true, which requires the admin role when using a scoped API token.", // pragma: allowlist secret
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPContainerConfigArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPContainerConfigArgs) (*mcp.CallToolResult, any, error) {
 		if args.ContainerID == "" {
 			return textResult("container_id is required"), nil, nil
+		}
+		if p := mcpRequestPrincipal(req); args.IncludeSecrets && p.IsAuthenticated() && !p.IsAdmin() {
+			res := textResult("Permission denied: include_secrets=true requires the admin role")
+			res.IsError = true
+			return res, nil, nil
 		}
 		dockerCtrl := controllers.NewDockerController()
 		defer dockerCtrl.Close() //nolint:errcheck
