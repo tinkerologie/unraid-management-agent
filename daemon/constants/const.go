@@ -85,6 +85,8 @@ const (
 	ProcUptime = "/proc/uptime"
 	// ProcStat is the path to the /proc/stat file.
 	ProcStat = "/proc/stat"
+	// ProcMdstat is the md driver's live status, including mdState on Unraid.
+	ProcMdstat = "/proc/mdstat"
 	// ProcNetTCP is the path to the IPv4 TCP socket table.
 	ProcNetTCP = "/proc/net/tcp"
 	// ProcNetTCP6 is the path to the IPv6 TCP socket table.

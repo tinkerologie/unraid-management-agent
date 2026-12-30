@@ -100,9 +100,7 @@ func (c *SystemSettingsController) UpdateSSHSettings(ctx context.Context, req *d
 			if err := checkSSHPortCollision(effectivePort, baseline, c.agentPort); err != nil {
 				return nil, err
 			}
-			// A running sshd may itself be the listener on the configured port, even while USE_SSH is "no".
-			ownPort := effectivePort == currentPort && c.isProcessRunning("sshd")
-			if !ownPort && c.portListening(effectivePort) {
+			if c.sshPortTaken(effectivePort) {
 				return nil, fmt.Errorf("%w: SSH port %d is already in use by another service", ErrConflict, effectivePort)
 			}
 		}

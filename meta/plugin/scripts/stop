@@ -3,13 +3,24 @@
 PROG="unraid-management-agent"
 running=$(pidof $PROG | wc -w)
 
+# True while the agent runs "plugin remove". It unregisters the plugin first, so
+# killing the agent then would leave that plugin half removed and untracked. Only
+# the agent's own children count: the webGUI also uses "plugin remove", and
+# removing this plugin runs this script.
+removing_plugin() {
+  local pids
+  pids=$(pidof $PROG | tr ' ' ',')
+  [ -n "$pids" ] && pgrep -P "$pids" -f "/usr/local/sbin/plugin remove " >/dev/null
+}
+
 # Gracefully stop the application
 if [ $running -ge 1 ]; then
   TIMER=0
   while $(killall $PROG 2>/dev/null); do
     sleep 1
     TIMER=$((TIMER + 1))
-    if [ $TIMER -ge 30 ]; then
+    # The agent itself ends a plugin removal after 30 minutes.
+    if [ $TIMER -ge 30 ] && ! removing_plugin; then
       # Force kill if graceful shutdown takes too long
       killall -9 $PROG
       sleep 1

@@ -534,18 +534,14 @@ func TestSystemSettingsController_UpdateSSHSettings_PortInUse(t *testing.T) {
 	tests := []struct {
 		name         string
 		varIni       string
-		listening    int
-		sshdRunning  bool
 		req          *dto.SSHSettingsUpdateRequest
 		wantConflict bool
 	}{
-		{"changing to a port in use", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, true},
-		{"changing to a free port", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)}, false},
-		{"resubmitting the current sshd port", fullManagementAccessVarIni, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true), Port: intPtr(22)}, false},
-		{"resubmitting the configured port held by another service", fullManagementAccessVarIni, 22, false, &dto.SSHSettingsUpdateRequest{Port: intPtr(22)}, true},
-		{"enabling on a port in use", sshDisabled, 22, false, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, true},
-		{"enabling while sshd already runs on the port", sshDisabled, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, false},
-		{"storing a port in use while SSH stays disabled", sshDisabled, 445, false, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, false},
+		{"changing to a taken port", fullManagementAccessVarIni, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, true},
+		{"changing to a free port", fullManagementAccessVarIni, &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)}, false},
+		{"resubmitting the current port", fullManagementAccessVarIni, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true), Port: intPtr(22)}, false},
+		{"enabling on a taken port", strings.Replace(sshDisabled, `PORTSSH="22"`, `PORTSSH="445"`, 1), &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, true},
+		{"storing a taken port while SSH stays disabled", sshDisabled, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, false},
 	}
 
 	for _, tt := range tests {
@@ -557,13 +553,8 @@ func TestSystemSettingsController_UpdateSSHSettings_PortInUse(t *testing.T) {
 				AgentPort:         8043,
 				PollInterval:      5 * time.Millisecond,
 				PollTimeout:       200 * time.Millisecond,
-				PortListening:     func(port int) bool { return port == tt.listening },
-				ListProcessNames: func() map[string]struct{} {
-					if tt.sshdRunning {
-						return map[string]struct{}{"sshd": {}}
-					}
-					return nil
-				},
+				SSHPortTaken:      func(port int) bool { return port == 445 },
+				ListProcessNames:  func() map[string]struct{} { return nil },
 			})
 
 			_, err := ctrl.UpdateSSHSettings(context.Background(), tt.req)

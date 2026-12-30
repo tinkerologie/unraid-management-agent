@@ -34,6 +34,7 @@ type ArraySlotOptions struct {
 	VarIniPath        string
 	DisksIniPath      string
 	DevsIniPath       string
+	MdstatPath        string
 	EmhttpdSocketPath string
 	Now               func() time.Time
 	PollInterval      time.Duration
@@ -47,6 +48,7 @@ type ArraySlotController struct {
 	varIniPath        string
 	disksIniPath      string
 	devsIniPath       string
+	mdstatPath        string
 	emhttpdSocketPath string
 	emhttpd           *lib.EmhttpdClient
 	now               func() time.Time
@@ -70,6 +72,10 @@ func NewArraySlotController(opts ArraySlotOptions) *ArraySlotController {
 	if devsIniPath == "" {
 		devsIniPath = constants.DevsIni
 	}
+	mdstatPath := opts.MdstatPath
+	if mdstatPath == "" {
+		mdstatPath = constants.ProcMdstat
+	}
 	emhttpdSocketPath := opts.EmhttpdSocketPath
 	if emhttpdSocketPath == "" {
 		emhttpdSocketPath = lib.EmhttpdSocket
@@ -91,6 +97,7 @@ func NewArraySlotController(opts ArraySlotOptions) *ArraySlotController {
 		varIniPath:        varIniPath,
 		disksIniPath:      disksIniPath,
 		devsIniPath:       devsIniPath,
+		mdstatPath:        mdstatPath,
 		emhttpdSocketPath: emhttpdSocketPath,
 		emhttpd:           lib.NewEmhttpdClient(emhttpdSocketPath, varIniPath),
 		now:               nowFn,
@@ -364,8 +371,13 @@ func readBoundedRegularIniFile(path string) ([]byte, error) {
 	return data, nil
 }
 
-// requireArrayStopped returns ErrConflict unless var.ini reports a stopped array.
+// requireArrayStopped returns ErrConflict unless var.ini reports a stopped array
+// and the md driver is not started. emhttpd refreshes var.ini only some time after
+// the driver starts, so the driver's own state is checked as well.
 func (c *ArraySlotController) requireArrayStopped() error {
+	if mdstat, err := os.ReadFile(c.mdstatPath); err == nil && bytes.Contains(mdstat, []byte("mdState=STARTED\n")) {
+		return fmt.Errorf("%w: array must be stopped to modify slot assignments (the md driver is started)", ErrConflict)
+	}
 	data, err := readBoundedRegularIniFile(c.varIniPath)
 	if err != nil {
 		return fmt.Errorf("%w: failed to read var.ini: %w", ErrUnavailable, err)

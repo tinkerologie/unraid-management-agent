@@ -49,7 +49,7 @@ type SystemSettingsOptions struct {
 	EmhttpdSocketPath string
 	AgentPort         int
 	ListProcessNames  func() map[string]struct{}
-	PortListening     func(port int) bool
+	SSHPortTaken      func(port int) bool // whether a process other than sshd listens on port
 	ResetTZ           func(ctx context.Context) error
 	Now               func() time.Time
 	PollInterval      time.Duration
@@ -67,7 +67,7 @@ type SystemSettingsController struct {
 	agentPort         int
 	emhttpd           *lib.EmhttpdClient
 	listProcessNames  func() map[string]struct{}
-	portListening     func(port int) bool
+	sshPortTaken      func(port int) bool
 	resetTZ           func(ctx context.Context) error
 	now               func() time.Time
 	pollInterval      time.Duration
@@ -90,9 +90,9 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 	if timezonesKeyPath == "" {
 		timezonesKeyPath = constants.TimezonesKeyPath
 	}
-	portListening := opts.PortListening
-	if portListening == nil {
-		portListening = func(port int) bool { return lib.ServerListening(port, os.ReadFile) }
+	sshPortTaken := opts.SSHPortTaken
+	if sshPortTaken == nil {
+		sshPortTaken = func(port int) bool { return lib.PortHeldByOther("/proc", port, "sshd") }
 	}
 	resetTZ := opts.ResetTZ
 	if resetTZ == nil {
@@ -118,7 +118,7 @@ func NewSystemSettingsController(opts SystemSettingsOptions) *SystemSettingsCont
 		agentPort:         opts.AgentPort,
 		emhttpd:           lib.NewEmhttpdClient(opts.EmhttpdSocketPath, varIniPath),
 		listProcessNames:  opts.ListProcessNames,
-		portListening:     portListening,
+		sshPortTaken:      sshPortTaken,
 		resetTZ:           resetTZ,
 		now:               nowFn,
 		pollInterval:      pollInterval,

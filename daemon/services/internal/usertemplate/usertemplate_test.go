@@ -2,9 +2,11 @@ package usertemplate_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/internal/usertemplate"
@@ -209,6 +211,48 @@ func TestDecodeAndSingleNameEdgeCases(t *testing.T) {
 	} {
 		if _, err := usertemplate.Decode(strings.NewReader(raw)); err == nil {
 			t.Errorf("Decode(%s) succeeded, want error", name)
+		}
+	}
+}
+
+func TestUnreadableTemplateIsReportedWithoutLosingOthers(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"plex", "sonarr", "broken"} {
+		if err := os.WriteFile(filepath.Join(dir, name+".xml"), []byte("<Container><Name>"+name+"</Name></Container>"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failWith := func(err error) usertemplate.ReadFunc {
+		return func(path string, _ fs.DirEntry) (usertemplate.Template, error) {
+			if filepath.Base(path) == "sonarr.xml" {
+				return usertemplate.Template{}, err
+			}
+			return usertemplate.Read(path)
+		}
+	}
+	ioErr := failWith(&fs.PathError{Op: "read", Path: "sonarr.xml", Err: syscall.EIO})
+
+	index, err := usertemplate.Index(t.Context(), dir, ioErr)
+	if err == nil || len(index) != 2 || index["plex"].Path == "" {
+		t.Errorf("Index = %d entries, %v; want the 2 readable templates and an error", len(index), err)
+	}
+	if entry, ok, err := usertemplate.FindWithPath(t.Context(), dir, "plex", ioErr); err == nil || !ok || entry.Path == "" {
+		t.Errorf("FindWithPath(plex) = %+v, %v, %v; want the template and an error", entry, ok, err)
+	}
+	if _, ok, err := usertemplate.FindWithPath(t.Context(), dir, "sonarr", ioErr); err == nil || ok {
+		t.Errorf("FindWithPath(sonarr) = %v, %v; want no match and an error", ok, err)
+	}
+	if _, ok := usertemplate.Find(t.Context(), dir, "plex", ioErr); !ok {
+		t.Error("Find(plex) found nothing because another template was unreadable")
+	}
+
+	for name, skipped := range map[string]error{
+		"rejected": fs.ErrInvalid,
+		"deleted":  &fs.PathError{Op: "open", Path: "sonarr.xml", Err: syscall.ENOENT},
+		"symlink":  &fs.PathError{Op: "open", Path: "sonarr.xml", Err: syscall.ELOOP},
+	} {
+		if index, err := usertemplate.Index(t.Context(), dir, failWith(skipped)); err != nil || len(index) != 2 {
+			t.Errorf("%s: Index = %d entries, %v; want 2 entries and no error", name, len(index), err)
 		}
 	}
 }

@@ -333,6 +333,7 @@ func (h *fakeArraySlotEmhttpd) newController(onUpdated func()) *ArraySlotControl
 		VarIniPath:        h.varIniPath,
 		DisksIniPath:      h.disksIniPath,
 		DevsIniPath:       h.devsIniPath,
+		MdstatPath:        h.varIniPath + ".mdstat",
 		EmhttpdSocketPath: h.sockPath,
 		PollInterval:      10 * time.Millisecond,
 		PollTimeout:       500 * time.Millisecond,
@@ -911,7 +912,8 @@ func TestArraySlotController_SharesLockWithArrayStartStop(t *testing.T) {
 			mdcmdWrite: func(...string) error {
 				close(starting)
 				<-release
-				return os.WriteFile(h.varIniPath, []byte("mdState=\"STARTED\"\nfsState=\"Started\"\ncsrf_token=\"T\"\n"), 0o600)
+				// Only the md driver knows: emhttpd has not refreshed var.ini yet.
+				return os.WriteFile(h.varIniPath+".mdstat", []byte("sbState=1\nmdState=STARTED\n"), 0o600)
 			},
 		}
 		startDone, slotDone := make(chan error, 1), make(chan error, 1)
@@ -934,9 +936,15 @@ func TestArraySlotController_SharesLockWithArrayStartStop(t *testing.T) {
 		if err := <-slotDone; !errors.Is(err, ErrConflict) {
 			t.Errorf("UnassignSlot err = %v, want ErrConflict", err)
 		}
+		if err := os.Remove(h.varIniPath + ".mdstat"); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	t.Run("slow stop does not hold the lock", func(t *testing.T) {
+		if err := os.WriteFile(h.varIniPath, []byte("mdState=\"STARTED\"\nfsState=\"Started\"\ncsrf_token=\"T\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		stopping, release := make(chan struct{}), make(chan struct{})
 		array := &ArrayController{
 			isProcMdcmdAvailable: func() bool { return true },

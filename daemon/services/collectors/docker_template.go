@@ -66,6 +66,9 @@ func (c *dockerTemplateCache) read(path string, entry fs.DirEntry) (usertemplate
 	}
 
 	tpl, readErr := usertemplate.Read(path)
+	if usertemplate.IsReadFailure(readErr) {
+		return usertemplate.Template{}, readErr // not cached: the file itself may be fine
+	}
 	rec := cachedUserTemplate{
 		size:     info.Size(),
 		modTime:  info.ModTime(),
