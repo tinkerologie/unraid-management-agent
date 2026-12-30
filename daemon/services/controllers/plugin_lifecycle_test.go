@@ -603,6 +603,76 @@ doneDraining:
 	}
 }
 
+func TestPluginLifecycleBroadcastsLastThrottledLine(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	hub := domain.NewEventBus(64)
+	opCh := hub.Sub(constants.TopicPluginOperationUpdate.Name)
+	t.Cleanup(func() { hub.Unsub(opCh) })
+	release := make(chan struct{})
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver:         &f.resolver,
+		Hub:              hub,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
+		Runner: func(_ context.Context, onLine func(string, bool), _ string, _ ...string) error {
+			onLine("plugin: installing: foo.plg", false)
+			onLine("plugin: downloading: foo.txz ...", false) // throttled, then a silent download
+			<-release
+			return nil
+		},
+	})
+	t.Cleanup(svc.Close)
+	t.Cleanup(func() { close(release) })
+
+	if _, err := svc.InstallPlugin(t.Context(), "https://example.com/foo.plg", false); err != nil {
+		t.Fatal(err)
+	}
+	timeout := time.After(2 * time.Second)
+	for {
+		select {
+		case msg := <-opCh:
+			if op, ok := msg.(*dto.PluginOperation); ok && slices.Contains(op.Output, "plugin: downloading: foo.txz ...") {
+				return
+			}
+		case <-timeout:
+			t.Fatal("throttled line was never broadcast while the command was silent")
+		}
+	}
+}
+
+func TestPluginLifecycleDownloadProgressKeepsOneLinePerFile(t *testing.T) {
+	f := newPluginLifecycleFixture(t)
+	svc := NewPluginLifecycleService(PluginLifecycleOptions{
+		Resolver:         &f.resolver,
+		Slot:             make(chan struct{}, 1),
+		LookupIP:         publicLookup,
+		DownloadManifest: newTestManifestDownloader(t),
+		Runner: func(_ context.Context, onLine func(string, bool), _ string, _ ...string) error {
+			for _, name := range []string{"a.txz", "b.txz", "c.txz", "d.txz", "e.txz", "f.txz"} {
+				onLine("plugin: downloading: "+name+" ...", false)
+				for pct := range 101 {
+					onLine(fmt.Sprintf("plugin: downloading: %s ... %d%%", name, pct), false)
+				}
+				onLine("plugin: downloading: "+name+" ... done", false)
+			}
+			onLine("plugin: run failed: '/bin/bash' returned 1", false)
+			return errors.New("command failed: exit status 1")
+		},
+	})
+	t.Cleanup(svc.Close)
+
+	op, err := svc.InstallPlugin(t.Context(), "https://example.com/foo.plg", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := waitForOperationDone(t, svc, op.ID)
+	if len(done.Output) != 7 || done.OutputTruncated || done.Output[0] != "plugin: downloading: a.txz ... done" ||
+		done.Output[6] != "plugin: run failed: '/bin/bash' returned 1" {
+		t.Fatalf("output (truncated=%v) = %q, want one line per download and the final error", done.OutputTruncated, done.Output)
+	}
+}
+
 func TestPluginLifecycleErrorCode(t *testing.T) {
 	tests := []struct {
 		name string
@@ -616,6 +686,7 @@ func TestPluginLifecycleErrorCode(t *testing.T) {
 		{name: "plugin not found", err: ErrPluginNotFound, want: "plugin_not_found"},
 		{name: "operation not found", err: ErrOperationNotFound, want: "operation_not_found"},
 		{name: "operation not running", err: ErrOperationNotRunning, want: "operation_not_running"},
+		{name: "operation not cancellable", err: ErrOperationNotCancellable, want: "operation_not_cancellable"},
 		{name: "protected plugin", err: ErrProtectedPlugin, want: "protected_plugin"},
 		{name: "already installed", err: ErrPluginAlreadyInstalled, want: "plugin_already_installed"},
 		{name: "update blocked", err: ErrPluginUpdateBlocked, want: "plugin_update_blocked"},

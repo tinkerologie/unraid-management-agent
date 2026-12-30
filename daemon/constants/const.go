@@ -257,8 +257,10 @@ const (
 	// downloads full candidate archives during `plugin check` (issue #397).
 	PluginCheckTimeout = 3*time.Minute + 30*time.Second
 	// PluginOperationTimeout bounds a single plugin lifecycle command
-	// (`plugin install`, `plugin update`, or `plugin remove`).
+	// (`plugin install`, `plugin check`, or `plugin update`).
 	PluginOperationTimeout = 5 * time.Minute
+	// PluginRemoveTimeout bounds `plugin remove`, which must not be killed partway.
+	PluginRemoveTimeout = 30 * time.Minute
 	// PluginOperationMaxOutputLines caps retained output lines per plugin operation.
 	PluginOperationMaxOutputLines = 500
 	// PluginOperationMaxLineBytes caps retained byte length per output line.

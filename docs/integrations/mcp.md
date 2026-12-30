@@ -373,10 +373,10 @@ listed and report that no data is available.
 | `list_plugin_operations`  | List active and recently completed in-memory plugin lifecycle operations, newest first (read-only)                                                  |
 | `get_plugin_operation`    | Inspect status, bounded output lines, timestamps, and batch results for one plugin operation by `id` or `operation_id` (read-only)                  |
 | `install_plugin`          | Validate an HTTPS `.plg` URL and start an async plugin install (`forced: true` to reinstall; requires verified HTTP credential + `confirm: true`)   |
-| `update_plugin`           | Start an async update for an installed user plugin (`force: true` to override incompatible/validation blocks; verified HTTP cred + `confirm: true`) |
+| `update_plugin`           | Start an async update, checking for a new version first (`force: true` overrides validation blocks only; verified HTTP cred + `confirm: true`)      |
 | `update_all_plugins`      | Sequentially update all plugins with `update_available` in one async op, skipping protected/blocked ones (verified HTTP cred + `confirm: true`)     |
-| `remove_plugin`           | Start an async removal for an installed user plugin (refuses protected plugins; requires verified HTTP credential + `confirm: true`)                |
-| `cancel_plugin_operation` | Cancel a running plugin operation by `id` or `operation_id` and terminate its process group cleanly (requires verified HTTP credential)             |
+| `remove_plugin`           | Start an async removal, not cancellable once running (refuses protected plugins; requires verified HTTP credential + `confirm: true`)               |
+| `cancel_plugin_operation` | Cancel a plugin operation by `id` or `operation_id` and terminate its process group; a running removal is refused (requires verified HTTP credential) |
 
 > **Security & self-protection (ADR 0007):** All five plugin lifecycle mutation tools (`install_plugin`, `update_plugin`, `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`) require Streamable HTTP MCP with a verified credential (`API_TOKEN` bearer or configured connect secret) and refuse STDIO or unauthenticated HTTP requests even when `ALLOW_UNAUTHENTICATED_WRITES=true`. Protected plugins (`unraid-management-agent`, `unRAIDServer`, `unRAIDServer-`, `dynamix`) are rejected for single-plugin mutations and skipped automatically in `update_all_plugins`. Read-only tools (`list_plugin_operations`, `get_plugin_operation`) remain available in read-only mode.
 
