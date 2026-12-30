@@ -1992,46 +1992,70 @@ func TestLogStream_OversizedUnfinishedLineCarriesDiscardState(t *testing.T) {
 }
 
 func TestLogStream_WatcherSetupFailureAndDeleteRecreateRotation(t *testing.T) {
-	t.Run("watcher creation error returns 500 JSON before SSE headers", func(t *testing.T) {
+	t.Run("watcher creation error falls back to polling and streams appended lines", func(t *testing.T) {
 		dir := t.TempDir()
 		logFile := filepath.Join(dir, "syslog")
-		if err := os.WriteFile(logFile, []byte("hello\n"), 0o600); err != nil {
+		if err := os.WriteFile(logFile, []byte("initial-ignored\n"), 0o600); err != nil {
 			t.Fatalf("write temp log: %v", err)
 		}
 		setTestAllowedLogPaths(t, logFile)
 
 		server, _ := setupTestServer()
+		server.sseRotationPollInterval = 20 * time.Millisecond
 		server.newLogWatcherFn = func() (*fsnotify.Watcher, error) {
 			return nil, errors.New("inotify exhausted")
 		}
 		ts := newTestHTTPServer(t, server, 0)
 
-		resp, err := ts.Client().Get(ts.URL + "/api/v1/logs/syslog/stream?lines=0")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/logs/syslog/stream?lines=0", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatalf("GET stream: %v", err)
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
-		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-			t.Errorf("Content-Type = %q, want application/json", ct)
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Errorf("Content-Type = %q, want text/event-stream", ct)
 		}
-		if active := server.getSSELimiter().Active(); active != 0 {
-			t.Errorf("active slots = %d, want 0", active)
+
+		appendToFile(t, logFile, "polled-after-watcher-err\n")
+		reader := startSSEReader(resp.Body)
+		ev := reader.nextEvent(t, 2*time.Second)
+		if ev.Event != "log" {
+			t.Fatalf("event = %q, want log", ev.Event)
 		}
+		var payload dto.LogStreamEvent
+		if err := json.Unmarshal([]byte(ev.Data), &payload); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if payload.Line != "polled-after-watcher-err" {
+			t.Errorf("line = %q, want polled-after-watcher-err", payload.Line)
+		}
+
+		cancel()
+		waitForCondition(t, 2*time.Second, "active slots == 0", func() bool {
+			return server.getSSELimiter().Active() == 0
+		})
 	})
 
-	t.Run("watcher Add error returns 500 JSON before SSE headers", func(t *testing.T) {
+	t.Run("watcher Add error falls back to polling and streams initial and appended lines", func(t *testing.T) {
 		dir := t.TempDir()
 		logFile := filepath.Join(dir, "syslog")
-		if err := os.WriteFile(logFile, []byte("hello\n"), 0o600); err != nil {
+		if err := os.WriteFile(logFile, []byte("initial-line\n"), 0o600); err != nil {
 			t.Fatalf("write temp log: %v", err)
 		}
 		setTestAllowedLogPaths(t, logFile)
 
 		server, _ := setupTestServer()
+		server.sseRotationPollInterval = 20 * time.Millisecond
 		server.newLogWatcherFn = func() (*fsnotify.Watcher, error) {
 			w, err := fsnotify.NewWatcher()
 			if err != nil {
@@ -2042,21 +2066,49 @@ func TestLogStream_WatcherSetupFailureAndDeleteRecreateRotation(t *testing.T) {
 		}
 		ts := newTestHTTPServer(t, server, 0)
 
-		resp, err := ts.Client().Get(ts.URL + "/api/v1/logs/syslog/stream?lines=1")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/logs/syslog/stream?lines=1", nil)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			t.Fatalf("GET stream: %v", err)
 		}
 		defer resp.Body.Close()
 
-		if resp.StatusCode != http.StatusInternalServerError {
-			t.Fatalf("status = %d, want 500", resp.StatusCode)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
 		}
-		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
-			t.Errorf("Content-Type = %q, want application/json", ct)
+		if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+			t.Errorf("Content-Type = %q, want text/event-stream", ct)
 		}
-		if active := server.getSSELimiter().Active(); active != 0 {
-			t.Errorf("active slots = %d, want 0", active)
+
+		reader := startSSEReader(resp.Body)
+		ev1 := reader.nextEvent(t, 2*time.Second)
+		var p1 dto.LogStreamEvent
+		if err := json.Unmarshal([]byte(ev1.Data), &p1); err != nil {
+			t.Fatalf("unmarshal initial payload: %v", err)
 		}
+		if p1.Line != "initial-line" {
+			t.Errorf("initial line = %q, want initial-line", p1.Line)
+		}
+
+		appendToFile(t, logFile, "polled-after-add-err\n")
+		ev2 := reader.nextEvent(t, 2*time.Second)
+		var p2 dto.LogStreamEvent
+		if err := json.Unmarshal([]byte(ev2.Data), &p2); err != nil {
+			t.Fatalf("unmarshal polled payload: %v", err)
+		}
+		if p2.Line != "polled-after-add-err" {
+			t.Errorf("polled line = %q, want polled-after-add-err", p2.Line)
+		}
+
+		cancel()
+		waitForCondition(t, 2*time.Second, "active slots == 0", func() bool {
+			return server.getSSELimiter().Active() == 0
+		})
 	})
 
 	t.Run("delete then recreate rotation with trailing partial flush", func(t *testing.T) {

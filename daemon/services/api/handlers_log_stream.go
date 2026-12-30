@@ -247,21 +247,22 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	cleanPath := filepath.Clean(allowedPath)
 	watchDir := filepath.Dir(cleanPath)
 
+	// Attach the fsnotify watcher before sending 200 OK headers so live appends
+	// arriving immediately after headers are never missed. If inotify limits are
+	// exhausted (NewWatcher or Add fails), fall back gracefully to polling in
+	// tailLogFile rather than failing readable log streams with 500.
 	watcher, err := s.newLogWatcher()
 	if err != nil {
-		_ = file.Close()
-		logger.Error("API: Failed to create fsnotify watcher for %s: %v", filename, err)
-		respondWithError(w, http.StatusInternalServerError, "Failed to watch log file")
-		return
-	}
-	defer func() {
+		logger.Debug("API: Failed to create fsnotify watcher for %s, falling back to polling: %v", filename, err)
+		watcher = nil
+	} else if addErr := watcher.Add(watchDir); addErr != nil {
+		logger.Debug("API: Failed to watch directory %s for %s, falling back to polling: %v", watchDir, filename, addErr)
 		_ = watcher.Close()
-	}()
-	if err := watcher.Add(watchDir); err != nil {
-		_ = file.Close()
-		logger.Error("API: Failed to watch directory %s for %s: %v", watchDir, filename, err)
-		respondWithError(w, http.StatusInternalServerError, "Failed to watch log file")
-		return
+		watcher = nil
+	} else {
+		defer func() {
+			_ = watcher.Close()
+		}()
 	}
 
 	var (
