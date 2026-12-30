@@ -647,7 +647,7 @@ func operationalHealthContracts() []contractCapture {
 		SafeMode:     new(true),
 		StartMode:    "Normal",
 		ConfigValid:  new(false),
-		ConfigError:  "invalid_key",
+		ConfigError:  "invalid",
 		Fans:         []dto.FanInfo{},
 		Timestamp:    contractTime,
 	}

@@ -5085,8 +5085,8 @@ Prometheus exposition format endpoint for native Grafana integration.
 |              | `unraid_parity_valid`                            | Gauge   | -                                | Parity validity (1=valid, 0=invalid)                                                 |
 |              | `unraid_parity_check_running`                    | Gauge   | -                                | 1 for a non-empty check status except `IDLE` or `idle`, else 0                       |
 |              | `unraid_parity_check_progress`                   | Gauge   | -                                | Parity check progress (0-100)                                                        |
-|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array                                                |
-|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array                                                 |
+|              | `unraid_array_disabled_disks`                    | Gauge   | -                                | Number of disabled disks in the array, excluding unassigned parity slots             |
+|              | `unraid_array_invalid_disks`                     | Gauge   | -                                | Number of invalid disks in the array, excluding unassigned parity slots              |
 |              | `unraid_array_missing_disks`                     | Gauge   | -                                | Number of missing disks in the array                                                 |
 |              | `unraid_array_unmountable_disks`                 | Gauge   | -                                | Number of unmountable disks in the array                                             |
 | **Disks**    | `unraid_disk_temperature_celsius`                | Gauge   | disk, device, type               | Disk temperature; `type` is `Flash`, `SSD` (cache or pool) or `HDD`                  |

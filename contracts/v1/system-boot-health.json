@@ -29,7 +29,7 @@
   "safe_mode": true,
   "start_mode": "Normal",
   "config_valid": false,
-  "config_error": "invalid_key",
+  "config_error": "invalid",
   "ram_used_mb": 0,
   "ram_total_mb": 0,
   "fans": [],
