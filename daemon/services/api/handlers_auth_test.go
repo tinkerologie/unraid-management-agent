@@ -418,6 +418,46 @@ func TestHandleAuthTokenCreate(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("expired token name can be reused while active token name is rejected", func(t *testing.T) {
+		server, _, _ := newAuthTestServer(t, domain.Config{APIToken: legacyToken}, true)
+
+		exp := time.Now().UTC().Add(120 * time.Millisecond)
+		payload, err := json.Marshal(dto.CreateTokenRequest{
+			Name:      "expiring-reusable",
+			Role:      "read_only",
+			ExpiresAt: &exp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rrFirst := doAuthRequest(server, http.MethodPost, "/api/v1/auth/tokens", legacyToken, string(payload))
+		if rrFirst.Code != http.StatusCreated {
+			t.Fatalf("first create status = %d, want 201 (body=%s)", rrFirst.Code, rrFirst.Body.String())
+		}
+
+		// Active duplicate is rejected with 400.
+		rrDupActive := doAuthRequest(server, http.MethodPost, "/api/v1/auth/tokens", legacyToken, `{"name":"Expiring-Reusable","role":"read_only"}`)
+		if rrDupActive.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate while active status = %d, want 400 (body=%s)", rrDupActive.Code, rrDupActive.Body.String())
+		}
+
+		time.Sleep(180 * time.Millisecond)
+
+		// After expiry, name reuse succeeds with 201.
+		rrReuse := doAuthRequest(server, http.MethodPost, "/api/v1/auth/tokens", legacyToken, `{"name":"Expiring-Reusable","role":"read_only"}`)
+		if rrReuse.Code != http.StatusCreated {
+			t.Fatalf("reuse after expiry status = %d, want 201 (body=%s)", rrReuse.Code, rrReuse.Body.String())
+		}
+		assertNoStoreHeaders(t, rrReuse)
+
+		// Active replacement blocks subsequent duplicate with 400.
+		rrDupAgain := doAuthRequest(server, http.MethodPost, "/api/v1/auth/tokens", legacyToken, `{"name":"expiring-reusable","role":"read_only"}`)
+		if rrDupAgain.Code != http.StatusBadRequest {
+			t.Fatalf("duplicate while replacement active status = %d, want 400 (body=%s)", rrDupAgain.Code, rrDupAgain.Body.String())
+		}
+	})
 }
 
 func TestHandleAuthTokenRevoke(t *testing.T) {
@@ -781,4 +821,114 @@ func TestAuthHTTPLogsRedactTokensAndHashes(t *testing.T) {
 	if strings.Contains(captured, hashHex) {
 		t.Errorf("HTTP logs leaked SHA-256 token hash: %s", captured)
 	}
+}
+
+func TestAuthMiddlewareRejectedResponsesHaveNoStoreHeaders(t *testing.T) {
+	const legacyToken = "legacy-admin-header-check-token-123456"
+
+	t.Run("middleware 401 on /api/v1/auth/* sets Cache-Control no-store and Pragma no-cache", func(t *testing.T) {
+		server, _, _ := newAuthTestServer(t, domain.Config{APIToken: legacyToken}, true)
+
+		cases := []struct {
+			method string
+			path   string
+			bearer string
+			body   string
+		}{
+			{http.MethodGet, "/api/v1/auth/me", "", ""},
+			{http.MethodGet, "/api/v1/auth/me", "uma_invalid", ""},
+			{http.MethodGet, "/api/v1/auth/tokens", "", ""},
+			{http.MethodPost, "/api/v1/auth/tokens", "uma_invalid", `{"name":"x","role":"read_only"}`},
+			{http.MethodDelete, "/api/v1/auth/tokens/tok_0123456789abcdef", "", ""}, // pragma: allowlist secret
+		}
+
+		for _, tc := range cases {
+			rr := doAuthRequest(server, tc.method, tc.path, tc.bearer, tc.body)
+			if rr.Code != http.StatusUnauthorized {
+				t.Errorf("%s %s status = %d, want 401", tc.method, tc.path, rr.Code)
+			}
+			if got := rr.Header().Get("WWW-Authenticate"); got != authWWWAuthenticateHeader {
+				t.Errorf("%s %s WWW-Authenticate = %q, want %q", tc.method, tc.path, got, authWWWAuthenticateHeader)
+			}
+			assertNoStoreHeaders(t, rr)
+		}
+	})
+
+	t.Run("writeLockMiddlewareDynamic 403 on /api/v1/auth/* sets Cache-Control no-store and Pragma no-cache", func(t *testing.T) {
+		server, _, _ := newAuthTestServer(t, domain.Config{AllowUnauthenticatedWrites: false}, true)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/api/v1/auth/tokens", `{"name":"x","role":"read_only"}`},
+			{http.MethodDelete, "/api/v1/auth/tokens/tok_0123456789abcdef", ""}, // pragma: allowlist secret
+		} {
+			rr := doAuthRequest(server, tc.method, tc.path, "", tc.body)
+			if rr.Code != http.StatusForbidden {
+				t.Errorf("%s %s status = %d, want 403", tc.method, tc.path, rr.Code)
+			}
+			assertNoStoreHeaders(t, rr)
+		}
+	})
+
+	t.Run("rbacMiddleware 403 for MCP connect secret sets Cache-Control no-store and Pragma no-cache", func(t *testing.T) {
+		handler := rbacMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/tokens", nil)
+		req = withAuthPrincipal(req, &domain.AuthPrincipal{
+			Role:   domain.AuthRoleAdmin,
+			Legacy: true,
+			Source: domain.AuthSourceMCPConnectSecret,
+		})
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want 403", rr.Code)
+		}
+		assertNoStoreHeaders(t, rr)
+	})
+}
+
+func TestWriteLockMiddlewareSkipsLockCheckForSafeMethodsAndMCP(t *testing.T) {
+	calls := 0
+	mw := writeLockMiddlewareDynamic(func() bool {
+		calls++
+		return true
+	})
+	handler := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/system"},
+		{http.MethodHead, "/api/v1/system"},
+		{http.MethodOptions, "/api/v1/system"},
+		{http.MethodPost, "/mcp"},
+		{http.MethodPost, "/mcp-stateless"},
+	} {
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, httptest.NewRequest(tc.method, tc.path, nil))
+		if rr.Code != http.StatusOK {
+			t.Errorf("%s %s status = %d, want 200", tc.method, tc.path, rr.Code)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("isLocked called %d times for safe methods and MCP paths, want 0", calls)
+	}
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", nil))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/v1/auth/tokens status = %d, want 403", rr.Code)
+	}
+	if calls != 1 {
+		t.Fatalf("isLocked called %d times after write request, want 1", calls)
+	}
+	assertNoStoreHeaders(t, rr)
 }

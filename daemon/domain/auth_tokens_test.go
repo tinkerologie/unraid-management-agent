@@ -6,10 +6,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -466,5 +469,362 @@ func TestTokenStoreRollbackOnSaveFailureAndExpiredAdminRevoke(t *testing.T) {
 	}
 	if IsTokenValidationError(ErrTokenNotFound) || IsTokenValidationError(ErrLastAdminToken) {
 		t.Error("IsTokenValidationError returned true for non-validation error")
+	}
+}
+
+func TestTokenStoreExpiredTokenAllowsNameReuse(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	store := NewTokenStore(dir)
+	store.nowFn = func() time.Time { return now }
+
+	exp := now.Add(time.Hour)
+	first, err := store.Create(CreateTokenInput{
+		Name:      "Rotatable",
+		Role:      AuthRoleReadOnly,
+		ExpiresAt: &exp,
+	})
+	if err != nil {
+		t.Fatalf("Create(first): %v", err)
+	}
+
+	// While active, duplicate name (case-insensitive) must be rejected.
+	store.nowFn = func() time.Time { return now.Add(30 * time.Minute) }
+	if _, err := store.Create(CreateTokenInput{Name: "rotatable", Role: AuthRoleReadOnly}); !errors.Is(err, ErrDuplicateTokenName) {
+		t.Fatalf("Create(duplicate while active) error = %v, want ErrDuplicateTokenName", err)
+	}
+
+	// Once expired, creating a replacement token with the same name must succeed.
+	store.nowFn = func() time.Time { return exp.Add(time.Second) }
+	replacement, err := store.Create(CreateTokenInput{Name: "rotatable", Role: AuthRoleOperator, Domains: []string{"docker"}})
+	if err != nil {
+		t.Fatalf("Create(replacement after expiry) error: %v", err)
+	}
+	if replacement.Metadata.ID == first.Metadata.ID {
+		t.Error("replacement token must have a distinct ID")
+	}
+	if _, ok := store.Authenticate(first.Token); ok {
+		t.Error("expired token must not authenticate")
+	}
+	if p, ok := store.Authenticate(replacement.Token); !ok || p == nil || p.ID != replacement.Metadata.ID {
+		t.Errorf("replacement token failed to authenticate: ok=%v p=%+v", ok, p)
+	}
+
+	// While replacement is active, reusing the name again must be rejected.
+	if _, err := store.Create(CreateTokenInput{Name: "ROTATABLE", Role: AuthRoleReadOnly}); !errors.Is(err, ErrDuplicateTokenName) {
+		t.Fatalf("Create(duplicate while replacement active) error = %v, want ErrDuplicateTokenName", err)
+	}
+}
+
+func TestTokenStoreLoadFailClosedValidation(t *testing.T) {
+	validToken := "uma_load_validation_test_secret_0123456789abcdef"
+	sum := sha256.Sum256([]byte(validToken))
+	validHash := hex.EncodeToString(sum[:])
+
+	t.Run("empty JSON object with version 0 and zero tokens succeeds", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, AuthTokensConfigFile), []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewTokenStore(dir)
+		if err := store.Load(); err != nil {
+			t.Fatalf("Load() on empty object returned error: %v", err)
+		}
+		if len(store.List()) != 0 {
+			t.Errorf("len(List()) = %d, want 0", len(store.List()))
+		}
+	})
+
+	t.Run("valid version 1 with uppercase hex hash loads and authenticates", func(t *testing.T) {
+		dir := t.TempDir()
+		raw := `{
+  "version": 1,
+  "tokens": [
+    {
+      "id": "tok_valid1",
+      "name": "Valid Op",
+      "prefix": "uma_load_val",
+      "hash_sha256": "` + strings.ToUpper(validHash) + `",
+      "role": "operator",
+      "domains": ["vm", "docker"],
+      "created_at": "2026-06-01T12:00:00Z",
+      "revoked": false
+    }
+  ]
+}`
+		if err := os.WriteFile(filepath.Join(dir, AuthTokensConfigFile), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := NewTokenStore(dir)
+		if err := store.Load(); err != nil {
+			t.Fatalf("Load() returned unexpected error: %v", err)
+		}
+		p, ok := store.Authenticate(validToken)
+		if !ok || p == nil || p.ID != "tok_valid1" || len(p.Domains) != 2 || p.Domains[0] != "docker" || p.Domains[1] != "vm" {
+			t.Fatalf("Authenticate() after Load() = (%+v, %v), want tok_valid1 with sorted [docker vm]", p, ok)
+		}
+	})
+
+	invalidCases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "unknown version 2",
+			content: `{"version":2,"tokens":[]}`,
+		},
+		{
+			name:    "negative version",
+			content: `{"version":-1,"tokens":[]}`,
+		},
+		{
+			name:    "version 0 with non-empty tokens",
+			content: `{"version":0,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"read_only","created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "empty id",
+			content: `{"version":1,"tokens":[{"id":"","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"read_only","created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name: "duplicate ids",
+			content: `{"version":1,"tokens":[` +
+				`{"id":"tok_dup","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"read_only","created_at":"2026-06-01T12:00:00Z"},` +
+				`{"id":"tok_dup","name":"b","prefix":"uma_2","hash_sha256":"` + validHash + `","role":"admin","created_at":"2026-06-01T12:00:00Z"}` +
+				`]}`,
+		},
+		{
+			name:    "short hash",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"abcd","role":"read_only","created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "non-hex 64-char hash",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + strings.Repeat("z", 64) + `","role":"read_only","created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "invalid role",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"superadmin","created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "domains on read_only role",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"read_only","domains":["docker"],"created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "domains on admin role",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"admin","domains":["docker"],"created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+		{
+			name:    "unknown domain on operator role",
+			content: `{"version":1,"tokens":[{"id":"tok_1","name":"a","prefix":"uma_1","hash_sha256":"` + validHash + `","role":"operator","domains":["not_a_domain"],"created_at":"2026-06-01T12:00:00Z"}]}`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, AuthTokensConfigFile), []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := NewTokenStore(dir)
+			if err := store.Load(); err == nil {
+				t.Errorf("Load() succeeded for invalid case %q, want error", tc.name)
+			}
+		})
+	}
+}
+
+func TestTokenStoreAuthenticateAndHasActiveDoNotBlockOnFsync(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	store := NewTokenStore(dir)
+	store.nowFn = func() time.Time { return now }
+
+	seed, err := store.Create(CreateTokenInput{Name: "seed", Role: AuthRoleReadOnly})
+	if err != nil {
+		t.Fatalf("Create(seed): %v", err)
+	}
+	// Trigger initial last_used_at persistence so subsequent reads within 1m are memory-only.
+	if _, ok := store.Authenticate(seed.Token); !ok {
+		t.Fatal("initial Authenticate(seed) failed")
+	}
+
+	inSync := make(chan struct{})
+	releaseSync := make(chan struct{})
+	var signaled atomic.Bool
+	store.syncFileFn = func(f *os.File) error {
+		if signaled.CompareAndSwap(false, true) {
+			close(inSync)
+			<-releaseSync
+		}
+		return f.Sync()
+	}
+
+	createDone := make(chan error, 1)
+	go func() {
+		_, err := store.Create(CreateTokenInput{Name: "slow-create", Role: AuthRoleReadOnly})
+		createDone <- err
+	}()
+
+	select {
+	case <-inSync:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Create to reach syncFileFn")
+	}
+
+	// Authenticate and HasActiveTokens must NOT stall while Create is blocked in USB fsync.
+	readDone := make(chan struct{})
+	go func() {
+		if _, ok := store.Authenticate(seed.Token); !ok {
+			t.Error("Authenticate(seed) failed during concurrent fsync")
+		}
+		if !store.HasActiveTokens() {
+			t.Error("HasActiveTokens() = false during concurrent fsync")
+		}
+		close(readDone)
+	}()
+
+	select {
+	case <-readDone:
+	case <-time.After(500 * time.Millisecond):
+		close(releaseSync)
+		<-createDone
+		t.Fatal("Authenticate/HasActiveTokens blocked on slow fsync")
+	}
+
+	close(releaseSync)
+	if err := <-createDone; err != nil {
+		t.Fatalf("Create(slow-create) failed: %v", err)
+	}
+}
+
+func TestTokenStoreLastUsedDiskFailureStaysThrottled(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	store := NewTokenStore(dir)
+	store.nowFn = func() time.Time { return now }
+
+	tok, err := store.Create(CreateTokenInput{Name: "ro-flash", Role: AuthRoleReadOnly})
+	if err != nil {
+		t.Fatalf("Create(): %v", err)
+	}
+
+	var syncCalls atomic.Int32
+	store.syncFileFn = func(_ *os.File) error {
+		syncCalls.Add(1)
+		return errors.New("read-only file system")
+	}
+
+	for range 10 {
+		if _, ok := store.Authenticate(tok.Token); !ok {
+			t.Fatal("Authenticate() failed on valid token")
+		}
+	}
+	if got := syncCalls.Load(); got != 1 {
+		t.Fatalf("syncFileFn calls within throttle window after error = %d, want 1", got)
+	}
+
+	// After 1 minute passes, it should attempt persistence once more.
+	store.nowFn = func() time.Time { return now.Add(61 * time.Second) }
+	for range 5 {
+		if _, ok := store.Authenticate(tok.Token); !ok {
+			t.Fatal("Authenticate() after 61s failed")
+		}
+	}
+	if got := syncCalls.Load(); got != 2 {
+		t.Fatalf("syncFileFn calls after throttle window elapsed = %d, want 2", got)
+	}
+}
+
+func TestTokenStoreAuthenticateZeroPerRecordAllocations(t *testing.T) {
+	dir := t.TempDir()
+	store := NewTokenStore(dir)
+	for i := range 32 {
+		if _, err := store.Create(CreateTokenInput{
+			Name: fmt.Sprintf("alloc-token-%d", i),
+			Role: AuthRoleReadOnly,
+		}); err != nil {
+			t.Fatalf("Create(%d): %v", i, err)
+		}
+	}
+
+	// Pre-sized miss check: per-record allocations would yield >= 32 allocs/op.
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, ok := store.Authenticate("uma_nonexistent_token_for_alloc_check_0123456789"); ok {
+			t.Error("unexpected match")
+		}
+	})
+	if allocs > 2 {
+		t.Errorf("Authenticate() miss allocated %.1f objects across 32 records, want <= 2 (zero per-record allocations)", allocs)
+	}
+}
+
+func TestTokenStoreConcurrentAuthenticateCreateRevokeStress(t *testing.T) {
+	dir := t.TempDir()
+	store := NewTokenStore(dir)
+
+	adminSeed, err := store.Create(CreateTokenInput{Name: "stress-admin-seed", Role: AuthRoleAdmin})
+	if err != nil {
+		t.Fatalf("Create(adminSeed): %v", err)
+	}
+	roSeed, err := store.Create(CreateTokenInput{Name: "stress-ro-seed", Role: AuthRoleReadOnly})
+	if err != nil {
+		t.Fatalf("Create(roSeed): %v", err)
+	}
+
+	var wg sync.WaitGroup
+	// Concurrent readers/authenticators
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 40 {
+				if p, ok := store.Authenticate(roSeed.Token); !ok || p == nil || p.ID != roSeed.Metadata.ID {
+					t.Errorf("Authenticate(roSeed) failed: ok=%v p=%+v", ok, p)
+					return
+				}
+				if !store.HasActiveTokens() {
+					t.Error("HasActiveTokens() returned false while seeds active")
+					return
+				}
+				_ = store.List()
+				_ = store.ActiveAdminCount()
+			}
+		}()
+	}
+
+	// Concurrent creators & revokers
+	for w := range 3 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := range 8 {
+				created, err := store.Create(CreateTokenInput{
+					Name: fmt.Sprintf("stress-w%d-%d", worker, i),
+					Role: AuthRoleReadOnly,
+				})
+				if err != nil {
+					t.Errorf("Create(w%d-%d) failed: %v", worker, i, err)
+					return
+				}
+				if _, ok := store.Authenticate(created.Token); !ok {
+					t.Errorf("Authenticate(w%d-%d) failed", worker, i)
+					return
+				}
+				if _, err := store.Revoke(created.Metadata.ID, false); err != nil {
+					t.Errorf("Revoke(w%d-%d) failed: %v", worker, i, err)
+					return
+				}
+				if _, ok := store.Authenticate(created.Token); ok {
+					t.Errorf("revoked token w%d-%d still authenticated", worker, i)
+					return
+				}
+			}
+		}(w)
+	}
+
+	wg.Wait()
+
+	// Admin seed must still be intact and active.
+	if _, ok := store.Authenticate(adminSeed.Token); !ok {
+		t.Fatal("adminSeed failed to authenticate after stress test")
 	}
 }

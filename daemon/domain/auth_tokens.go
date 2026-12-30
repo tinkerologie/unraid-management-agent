@@ -225,10 +225,11 @@ type CreatedToken struct {
 }
 
 type tokenRecord struct {
-	ID         string     `json:"id"`
-	Name       string     `json:"name"`
-	Prefix     string     `json:"prefix"`
-	HashSHA256 string     `json:"hash_sha256"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Prefix     string `json:"prefix"`
+	HashSHA256 string `json:"hash_sha256"`
+	hashBytes  [sha256.Size]byte
 	Role       AuthRole   `json:"role"`
 	Domains    []string   `json:"domains,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -267,7 +268,13 @@ type tokenStoreFile struct {
 }
 
 // TokenStore manages SHA-256 hashed scoped API tokens persisted atomically to tokens.json.
+//
+// Lock ordering: persistMu MUST always be acquired before mu. Never acquire
+// persistMu while holding mu. Disk I/O (Load/writeFileAtomic) runs under
+// persistMu only so read paths (Authenticate, HasActiveTokens, List) under
+// mu.RLock never stall on slow USB flash fsync operations.
 type TokenStore struct {
+	persistMu     sync.Mutex
 	mu            sync.RWMutex
 	filePath      string
 	records       []tokenRecord
@@ -301,15 +308,17 @@ func (s *TokenStore) now() time.Time {
 
 // Load reads persisted token records from disk. A missing file starts cleanly with zero tokens.
 func (s *TokenStore) Load() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 
 	// #nosec G304 -- filePath is constructed from the configured plugin config directory and fixed filename.
 	data, err := os.ReadFile(s.filePath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			s.mu.Lock()
 			s.records = make([]tokenRecord, 0)
 			s.lastPersisted = make(map[string]time.Time)
+			s.mu.Unlock()
 			return nil
 		}
 		return fmt.Errorf("reading auth tokens file: %w", err)
@@ -320,13 +329,41 @@ func (s *TokenStore) Load() error {
 		return fmt.Errorf("parsing auth tokens file: %w", err)
 	}
 
+	if file.Version != tokenStoreFormatVersion && (file.Version != 0 || len(file.Tokens) > 0) {
+		return fmt.Errorf("unsupported auth tokens file version %d in %s", file.Version, s.filePath)
+	}
+
 	records := make([]tokenRecord, 0, len(file.Tokens))
+	seenIDs := make(map[string]struct{}, len(file.Tokens))
 	lastPersisted := make(map[string]time.Time, len(file.Tokens))
 	for _, rec := range file.Tokens {
-		if rec.ID == "" || rec.HashSHA256 == "" || !rec.Role.IsValid() {
-			return fmt.Errorf("invalid token record in %s", s.filePath)
+		if rec.ID == "" {
+			return fmt.Errorf("invalid token record in %s: empty id", s.filePath)
 		}
+		if _, dup := seenIDs[rec.ID]; dup {
+			return fmt.Errorf("duplicate token id %q in %s", rec.ID, s.filePath)
+		}
+		seenIDs[rec.ID] = struct{}{}
+
 		rec.HashSHA256 = strings.ToLower(rec.HashSHA256)
+		if len(rec.HashSHA256) != sha256.Size*2 {
+			return fmt.Errorf("invalid token hash length for id %q in %s", rec.ID, s.filePath)
+		}
+		decodedHash, err := hex.DecodeString(rec.HashSHA256)
+		if err != nil || len(decodedHash) != sha256.Size {
+			return fmt.Errorf("invalid token hash encoding for id %q in %s", rec.ID, s.filePath)
+		}
+		copy(rec.hashBytes[:], decodedHash)
+
+		if !rec.Role.IsValid() {
+			return fmt.Errorf("invalid token role %q for id %q in %s", rec.Role, rec.ID, s.filePath)
+		}
+		domains, err := validateTokenDomains(rec.Role, rec.Domains)
+		if err != nil {
+			return fmt.Errorf("invalid token domains for id %q in %s: %w", rec.ID, s.filePath, err)
+		}
+		rec.Domains = domains
+
 		rec.CreatedAt = rec.CreatedAt.UTC()
 		if rec.ExpiresAt != nil {
 			t := rec.ExpiresAt.UTC()
@@ -340,19 +377,16 @@ func (s *TokenStore) Load() error {
 		records = append(records, rec)
 	}
 
+	s.mu.Lock()
 	s.records = records
 	s.lastPersisted = lastPersisted
+	s.mu.Unlock()
 	return nil
 }
 
 // Create validates input, generates a new cryptographically random uma_ token,
 // persists its SHA-256 hash atomically, and returns the plaintext token once.
 func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-
 	name, err := validateTokenName(input.Name)
 	if err != nil {
 		return nil, err
@@ -366,27 +400,37 @@ func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
 		return nil, err
 	}
 
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	s.mu.RLock()
+	now := s.now()
+
 	var expiresAt *time.Time
 	if input.ExpiresAt != nil {
 		exp := input.ExpiresAt.UTC()
 		if !exp.After(now) {
+			s.mu.RUnlock()
 			return nil, ErrInvalidTokenExpiry
 		}
 		expiresAt = &exp
 	}
 
 	for i := range s.records {
-		if !s.records[i].Revoked && strings.EqualFold(s.records[i].Name, name) {
+		if s.records[i].isActive(now) && strings.EqualFold(s.records[i].Name, name) {
+			s.mu.RUnlock()
 			return nil, ErrDuplicateTokenName
 		}
 	}
 
 	plaintext, err := generateTokenPlaintext()
 	if err != nil {
+		s.mu.RUnlock()
 		return nil, fmt.Errorf("generating token secret: %w", err)
 	}
 	id, err := s.generateUniqueIDLocked()
 	if err != nil {
+		s.mu.RUnlock()
 		return nil, fmt.Errorf("generating token id: %w", err)
 	}
 
@@ -396,6 +440,7 @@ func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
 		Name:       name,
 		Prefix:     plaintext[:tokenDisplayPrefixLen],
 		HashSHA256: hex.EncodeToString(hashSum[:]),
+		hashBytes:  hashSum,
 		Role:       input.Role,
 		Domains:    domains,
 		CreatedAt:  now,
@@ -403,15 +448,21 @@ func (s *TokenStore) Create(input CreateTokenInput) (*CreatedToken, error) {
 		Revoked:    false,
 	}
 
-	s.records = append(s.records, rec)
-	if err := s.saveLocked(); err != nil {
-		s.records = s.records[:len(s.records)-1]
+	snapshot := append(s.snapshotRecordsLocked(), rec)
+	meta := rec.metadata()
+	s.mu.RUnlock()
+
+	if err := s.writeFileAtomic(snapshot); err != nil {
 		return nil, fmt.Errorf("persisting auth tokens: %w", err)
 	}
 
+	s.mu.Lock()
+	s.records = append(s.records, rec)
+	s.mu.Unlock()
+
 	return &CreatedToken{
 		Token:    plaintext,
-		Metadata: rec.metadata(),
+		Metadata: meta,
 	}, nil
 }
 
@@ -483,7 +534,6 @@ func (s *TokenStore) Authenticate(presented string) (*AuthPrincipal, bool) {
 	}
 
 	sum := sha256.Sum256([]byte(presented))
-	presentedHex := []byte(hex.EncodeToString(sum[:]))
 
 	s.mu.RLock()
 	now := s.now()
@@ -492,7 +542,7 @@ func (s *TokenStore) Authenticate(presented string) (*AuthPrincipal, bool) {
 
 	for i := range s.records {
 		rec := &s.records[i]
-		eq := subtle.ConstantTimeCompare(presentedHex, []byte(rec.HashSHA256))
+		eq := subtle.ConstantTimeCompare(sum[:], rec.hashBytes[:])
 		if eq == 1 && rec.isActive(now) {
 			matchedID = rec.ID
 			principal = &AuthPrincipal{
@@ -517,9 +567,9 @@ func (s *TokenStore) Authenticate(presented string) (*AuthPrincipal, bool) {
 }
 
 func (s *TokenStore) recordLastUsed(id string, now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	shouldPersist := false
 
+	s.mu.Lock()
 	idx := -1
 	for i := range s.records {
 		if s.records[i].ID == id {
@@ -527,20 +577,33 @@ func (s *TokenStore) recordLastUsed(id string, now time.Time) {
 			break
 		}
 	}
-	if idx < 0 || !s.records[idx].isActive(now) {
+	if idx >= 0 && s.records[idx].isActive(now) {
+		usedAt := now
+		s.records[idx].LastUsedAt = &usedAt
+
+		prevPersisted, hasPersisted := s.lastPersisted[id]
+		if !hasPersisted || now.Sub(prevPersisted) >= lastUsedPersistMinInterval {
+			// Advance lastPersisted before releasing mu so concurrent requests
+			// and failed writes on a read-only /boot flash stay throttled.
+			s.lastPersisted[id] = usedAt
+			shouldPersist = true
+		}
+	}
+	s.mu.Unlock()
+
+	if !shouldPersist {
 		return
 	}
 
-	usedAt := now
-	s.records[idx].LastUsedAt = &usedAt
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 
-	prevPersisted, hasPersisted := s.lastPersisted[id]
-	if !hasPersisted || now.Sub(prevPersisted) >= lastUsedPersistMinInterval {
-		if err := s.saveLocked(); err != nil {
-			logger.Warning("Auth: failed to persist token last_used_at for %s: %v", id, err)
-			return
-		}
-		s.lastPersisted[id] = usedAt
+	s.mu.RLock()
+	snapshot := s.snapshotRecordsLocked()
+	s.mu.RUnlock()
+
+	if err := s.writeFileAtomic(snapshot); err != nil {
+		logger.Warning("Auth: failed to persist token last_used_at for %s: %v", id, err)
 	}
 }
 
@@ -549,9 +612,10 @@ func (s *TokenStore) recordLastUsed(id string, now time.Time) {
 // false and revoking this token would remove the last active non-expired admin
 // token, ErrLastAdminToken is returned without mutating the store.
 func (s *TokenStore) Revoke(id string, legacyAPITokenConfigured bool) (*TokenMetadata, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 
+	s.mu.RLock()
 	idx := -1
 	for i := range s.records {
 		if s.records[i].ID == id {
@@ -560,36 +624,67 @@ func (s *TokenStore) Revoke(id string, legacyAPITokenConfigured bool) (*TokenMet
 		}
 	}
 	if idx < 0 {
+		s.mu.RUnlock()
 		return nil, ErrTokenNotFound
 	}
 
 	rec := &s.records[idx]
 	if rec.Revoked {
 		meta := rec.metadata()
+		s.mu.RUnlock()
 		return &meta, nil
 	}
 
 	now := s.now()
 	if !legacyAPITokenConfigured && rec.Role == AuthRoleAdmin && rec.isActive(now) {
 		if s.activeAdminCountLocked(now) <= 1 {
+			s.mu.RUnlock()
 			return nil, ErrLastAdminToken
 		}
 	}
 
-	rec.Revoked = true
-	if err := s.saveLocked(); err != nil {
-		rec.Revoked = false
+	snapshot := s.snapshotRecordsLocked()
+	snapshot[idx].Revoked = true
+	s.mu.RUnlock()
+
+	if err := s.writeFileAtomic(snapshot); err != nil {
 		return nil, fmt.Errorf("persisting auth token revocation: %w", err)
 	}
 
-	meta := rec.metadata()
+	s.mu.Lock()
+	if idx < len(s.records) && s.records[idx].ID == id {
+		s.records[idx].Revoked = true
+	} else {
+		for i := range s.records {
+			if s.records[i].ID == id {
+				s.records[i].Revoked = true
+				idx = i
+				break
+			}
+		}
+	}
+	meta := s.records[idx].metadata()
+	s.mu.Unlock()
+
 	return &meta, nil
 }
 
-func (s *TokenStore) saveLocked() error {
+func (s *TokenStore) snapshotRecordsLocked() []tokenRecord {
+	out := make([]tokenRecord, len(s.records))
+	for i := range s.records {
+		rec := s.records[i]
+		rec.Domains = cloneStringSlice(rec.Domains)
+		rec.ExpiresAt = cloneTimePtr(rec.ExpiresAt)
+		rec.LastUsedAt = cloneTimePtr(rec.LastUsedAt)
+		out[i] = rec
+	}
+	return out
+}
+
+func (s *TokenStore) writeFileAtomic(records []tokenRecord) error {
 	payload := tokenStoreFile{
 		Version: tokenStoreFormatVersion,
-		Tokens:  s.records,
+		Tokens:  records,
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

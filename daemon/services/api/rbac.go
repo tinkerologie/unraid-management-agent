@@ -319,7 +319,7 @@ func rbacMiddleware(next http.Handler) http.Handler {
 
 		// Defense-in-depth: MCP_CONNECT_SECRET must never authorize REST routes.
 		if principal.Source == domain.AuthSourceMCPConnectSecret {
-			w.Header().Set("Cache-Control", "no-store")
+			setAuthNoCacheHeaders(w)
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: MCP connect secret is not valid for REST endpoints"})
 			return
 		}
