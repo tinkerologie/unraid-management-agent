@@ -29,9 +29,10 @@ type rbacPolicy struct {
 	domains []string
 }
 
-func publicPolicy() rbacPolicy   { return rbacPolicy{level: rbacLevelPublic} }
-func readOnlyPolicy() rbacPolicy { return rbacPolicy{level: rbacLevelReadOnly} }
-func adminPolicy() rbacPolicy    { return rbacPolicy{level: rbacLevelAdmin} }
+func publicPolicy() rbacPolicy        { return rbacPolicy{level: rbacLevelPublic} }
+func authenticatedPolicy() rbacPolicy { return rbacPolicy{level: rbacLevelAuthenticated} }
+func readOnlyPolicy() rbacPolicy      { return rbacPolicy{level: rbacLevelReadOnly} }
+func adminPolicy() rbacPolicy         { return rbacPolicy{level: rbacLevelAdmin} }
 func operatorPolicy(domains ...string) rbacPolicy {
 	return rbacPolicy{level: rbacLevelOperator, domains: domains}
 }
@@ -44,6 +45,9 @@ var routeRBACPolicies = map[routePolicyKey]rbacPolicy{
 	// Public / auth-exempt
 	{http.MethodGet, "/api/v1/health"}: publicPolicy(),
 
+	// Authenticated principal inspection (any verified token)
+	{http.MethodGet, "/api/v1/auth/me"}: authenticatedPolicy(),
+
 	// Root metrics
 	{http.MethodGet, "/metrics"}: readOnlyPolicy(),
 
@@ -51,6 +55,9 @@ var routeRBACPolicies = map[routePolicyKey]rbacPolicy{
 	{http.MethodGet, "/api/v1/ws"}: readOnlyPolicy(),
 
 	// Admin-only read & write endpoints
+	{http.MethodGet, "/api/v1/auth/tokens"}:                     adminPolicy(),
+	{http.MethodPost, "/api/v1/auth/tokens"}:                    adminPolicy(),
+	{http.MethodDelete, "/api/v1/auth/tokens/{id}"}:             adminPolicy(),
 	{http.MethodGet, "/api/v1/system/flash/backup"}:             adminPolicy(),
 	{http.MethodPost, "/api/v1/system/flash/backup"}:            adminPolicy(),
 	{http.MethodPost, "/api/v1/plugins/install"}:                adminPolicy(),
@@ -329,8 +336,8 @@ func rbacMiddleware(next http.Handler) http.Handler {
 		policy, ok := routeRBACPolicies[routePolicyKey{method: r.Method, template: tmpl}]
 		if !ok {
 			// Fail closed: unmapped routes require admin privileges.
-			logger.Debug("RBAC denied unmapped route for role=%s: %s %s", principal.Role, r.Method, redactMCPPath(r.URL.Path))
-			w.Header().Set("Cache-Control", "no-store")
+			logger.Debug("RBAC denied unmapped route for role=%s: %s %s", principal.Role, r.Method, redactLogPath(r.URL.Path))
+			setAuthNoCacheHeaders(w)
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: admin role required"})
 			return
 		}
@@ -344,17 +351,17 @@ func rbacMiddleware(next http.Handler) http.Handler {
 				next.ServeHTTP(w, r)
 				return
 			}
-			logger.Debug("RBAC denied operator route for role=%s domains=%v: %s %s", principal.Role, principal.Domains, r.Method, redactMCPPath(r.URL.Path))
-			w.Header().Set("Cache-Control", "no-store")
+			logger.Debug("RBAC denied operator route for role=%s domains=%v: %s %s", principal.Role, principal.Domains, r.Method, redactLogPath(r.URL.Path))
+			setAuthNoCacheHeaders(w)
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: insufficient token permissions"})
 			return
 		case rbacLevelAdmin:
-			logger.Debug("RBAC denied admin route for role=%s: %s %s", principal.Role, r.Method, redactMCPPath(r.URL.Path))
-			w.Header().Set("Cache-Control", "no-store")
+			logger.Debug("RBAC denied admin route for role=%s: %s %s", principal.Role, r.Method, redactLogPath(r.URL.Path))
+			setAuthNoCacheHeaders(w)
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden: admin role required"})
 			return
 		default:
-			w.Header().Set("Cache-Control", "no-store")
+			setAuthNoCacheHeaders(w)
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": "Forbidden"})
 			return
 		}

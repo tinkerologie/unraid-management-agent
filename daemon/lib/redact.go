@@ -32,6 +32,7 @@ var (
 	shoutrrrPattern  = regexp.MustCompile(`(?i)((?:ntfy|gotify|discord|slack|telegram|pushover|smtp|teams|matrix|generic)://)([^\s]+)`)
 	webhookPattern   = regexp.MustCompile(`(?i)(https?://[^\s]*?(?:/webhook/|[?&]token=|[?&]key=))([^\s&]+)`)
 	csrfTokenPattern = regexp.MustCompile(`(?i)(csrf_token\s*[=:]\s*)(\S+)`)
+	umaTokenPattern  = regexp.MustCompile(`\buma_[A-Za-z0-9_-]+`)
 )
 
 // Redact applies all redaction rules to a string value, replacing sensitive data with [REDACTED].
@@ -45,6 +46,7 @@ func Redact(value string) string {
 	value = shoutrrrPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = webhookPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = csrfTokenPattern.ReplaceAllString(value, "${1}[REDACTED]")
+	value = umaTokenPattern.ReplaceAllString(value, "[REDACTED]")
 
 	return value
 }
