@@ -1134,3 +1134,234 @@ func TestSSELogStream_SwaggerSpecContract(t *testing.T) {
 		})
 	}
 }
+
+type eofWithDataReader struct {
+	data []byte
+	done bool
+}
+
+func (r *eofWithDataReader) Read(p []byte) (int, error) {
+	if r.done {
+		return 0, io.EOF
+	}
+	r.done = true
+	n := copy(p, r.data)
+	return n, io.EOF
+}
+
+type errReader struct {
+	err error
+}
+
+func (r *errReader) Read(_ []byte) (int, error) { return 0, r.err }
+
+func TestDockerLogStream_HelperAndStreamEdgeCases(t *testing.T) {
+	t.Run("isASCIIUint and splitDockerLogTimestamp edge cases", func(t *testing.T) {
+		if isASCIIUint("") {
+			t.Error("isASCIIUint(\"\") = true, want false")
+		}
+		if isASCIIUint("12a") {
+			t.Error("isASCIIUint(\"12a\") = true, want false")
+		}
+		if !isASCIIUint("0123456789") {
+			t.Error("isASCIIUint(\"0123456789\") = false, want true")
+		}
+		ts, msg := splitDockerLogTimestamp("not-a-timestamp")
+		if ts != "" || msg != "not-a-timestamp" {
+			t.Errorf("splitDockerLogTimestamp(not-a-timestamp) = (%q, %q), want (\"\", \"not-a-timestamp\")", ts, msg)
+		}
+	})
+
+	t.Run("pre-cancelled ctx, cancel during open, and SSE init failure release slots", func(t *testing.T) {
+		server, _ := setupTestServer()
+		server.dockerLogStreamFn = func(_ context.Context, _ string, _ controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error) {
+			return &controllers.ContainerLogStream{Reader: io.NopCloser(bytes.NewReader(nil))}, nil
+		}
+
+		// 1. Pre-cancelled request context before openDockerLogStream.
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		cancel1()
+		req1 := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex/logs/stream", nil).WithContext(ctx1)
+		rr1 := httptest.NewRecorder()
+		server.router.ServeHTTP(rr1, req1)
+		if server.getSSELimiter().Active() != 0 {
+			t.Errorf("slot leaked on pre-cancelled Docker request")
+		}
+
+		// 2. Context cancelled inside openDockerLogStream before SSE writer init.
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		server.dockerLogStreamFn = func(_ context.Context, _ string, _ controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error) {
+			cancel2()
+			return &controllers.ContainerLogStream{Reader: io.NopCloser(bytes.NewReader(nil))}, nil
+		}
+		req2 := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex/logs/stream", nil).WithContext(ctx2)
+		rr2 := httptest.NewRecorder()
+		server.router.ServeHTTP(rr2, req2)
+		if server.getSSELimiter().Active() != 0 {
+			t.Errorf("slot leaked when cancelled during open")
+		}
+
+		// 3. Failing SSE writer init releases slot.
+		server.dockerLogStreamFn = func(_ context.Context, _ string, _ controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error) {
+			return &controllers.ContainerLogStream{Reader: io.NopCloser(bytes.NewReader(nil))}, nil
+		}
+		fw := &failingSSEWriter{header: make(http.Header), deadlineFailAt: 1}
+		req3 := httptest.NewRequest(http.MethodGet, "/api/v1/docker/plex/logs/stream", nil)
+		server.router.ServeHTTP(fw, req3)
+		if server.getSSELimiter().Active() != 0 {
+			t.Errorf("slot leaked on Docker SSE init failure")
+		}
+	})
+
+	t.Run("empty SystemErr frame uses fallback message and Read returning (n, io.EOF) succeeds", func(t *testing.T) {
+		server, _ := setupTestServer()
+		server.dockerLogStreamFn = func(_ context.Context, _ string, _ controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error) {
+			return &controllers.ContainerLogStream{
+				Reader: io.NopCloser(bytes.NewReader(encodeDockerFrame(3, []byte("   \n")))),
+			}, nil
+		}
+		ts := newTestHTTPServer(t, server, 0)
+
+		resp, err := ts.Client().Get(ts.URL + "/api/v1/docker/plex/logs/stream")
+		if err != nil {
+			t.Fatalf("GET failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := startSSEReader(resp.Body)
+		ev := reader.nextNonHeartbeatEvent(t, 2*time.Second)
+		if ev.Event != "error" {
+			t.Fatalf("event = %q, want error", ev.Event)
+		}
+		var errEv dto.LogStreamError
+		if err := json.Unmarshal([]byte(ev.Data), &errEv); err != nil {
+			t.Fatalf("unmarshal error event: %v", err)
+		}
+		if errEv.Error != "Docker daemon reported a stream error" {
+			t.Errorf("fallback error = %q, want %q", errEv.Error, "Docker daemon reported a stream error")
+		}
+
+		// Multiplexed reader returning (n, io.EOF) at exact frame boundary.
+		hdr := encodeDockerFrame(1, []byte("exact-eof\n"))
+		out := make(chan dockerStreamItem, 4)
+		// Feed header via bytes.Reader then body via eofWithDataReader.
+		combined := io.MultiReader(bytes.NewReader(hdr[:8]), &eofWithDataReader{data: hdr[8:]})
+		readDockerMultiplexedStream(context.Background(), combined, false, defaultSSEMaxLineBytes, out)
+		close(out)
+		var gotLog, gotEOF bool
+		for item := range out {
+			if item.logEvent != nil && item.logEvent.Line == "exact-eof" {
+				gotLog = true
+			}
+			if item.eof {
+				gotEOF = true
+			}
+		}
+		if !gotLog || !gotEOF {
+			t.Errorf("expected exact-eof log and eof, got log=%v eof=%v", gotLog, gotEOF)
+		}
+	})
+
+	t.Run("streamDockerLogs exits cleanly on heartbeat and log write errors", func(t *testing.T) {
+		server, _ := setupTestServer()
+		server.sseHeartbeatInterval = 15 * time.Millisecond
+
+		// Heartbeat write failure.
+		pr1, pw1 := io.Pipe()
+		defer pw1.Close()
+		fw1 := &failingSSEWriter{header: make(http.Header)}
+		sse1, err := newSSEWriter(fw1, time.Second)
+		if err != nil {
+			t.Fatalf("newSSEWriter: %v", err)
+		}
+		fw1.writeErr = errors.New("broken pipe")
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		server.streamDockerLogs(ctx1, cancel1, sse1, &controllers.ContainerLogStream{Reader: pr1}, false, defaultSSEMaxLineBytes)
+
+		// Log write failure.
+		fw2 := &failingSSEWriter{header: make(http.Header)}
+		sse2, err := newSSEWriter(fw2, time.Second)
+		if err != nil {
+			t.Fatalf("newSSEWriter: %v", err)
+		}
+		fw2.writeErr = errors.New("broken pipe")
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		server.streamDockerLogs(
+			ctx2,
+			cancel2,
+			sse2,
+			&controllers.ContainerLogStream{TTY: true, Reader: io.NopCloser(strings.NewReader("hello\n"))},
+			false,
+			defaultSSEMaxLineBytes,
+		)
+	})
+
+	t.Run("TTY and multiplexed readers exit promptly when context is cancelled", func(t *testing.T) {
+		// Pre-cancelled context on both readers.
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		out0 := make(chan dockerStreamItem)
+		if sendDockerStreamItem(canceledCtx, out0, dockerStreamItem{eof: true}) {
+			t.Error("expected sendDockerStreamItem to return false on cancelled context")
+		}
+		readDockerTTYStream(canceledCtx, strings.NewReader("x\n"), false, 64, out0)
+		readDockerMultiplexedStream(canceledCtx, bytes.NewReader(encodeDockerFrame(1, []byte("x\n"))), false, 64, out0)
+
+		// Cancel while TTY emit blocks on full unbuffered channel (both Feed and Flush).
+		ctxTTY1, cancelTTY1 := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancelTTY1()
+		}()
+		readDockerTTYStream(ctxTTY1, strings.NewReader("line1\n"), false, 64, make(chan dockerStreamItem))
+
+		ctxTTY2, cancelTTY2 := context.WithCancel(context.Background())
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancelTTY2()
+		}()
+		readDockerTTYStream(ctxTTY2, strings.NewReader("partial-no-nl"), false, 64, make(chan dockerStreamItem))
+
+		// TTY read error when ctx is already cancelled does not send errMsg.
+		ctxTTY3, cancelTTY3 := context.WithCancel(context.Background())
+		outTTY3 := make(chan dockerStreamItem, 2)
+		readDockerTTYStream(ctxTTY3, &errReader{err: func() error {
+			cancelTTY3()
+			return errors.New("closed")
+		}()}, false, 64, outTTY3)
+		if len(outTTY3) != 0 {
+			t.Errorf("expected no items when TTY read fails on cancelled ctx, got %d", len(outTTY3))
+		}
+
+		// Cancel while multiplexed stdout/stderr Feed and Flush block on unbuffered channel.
+		for _, payload := range [][]byte{
+			encodeDockerFrame(1, []byte("stdout-line\n")),
+			encodeDockerFrame(2, []byte("stderr-line\n")),
+			encodeDockerFrame(1, []byte("stdout-partial")),
+			encodeDockerFrame(2, []byte("stderr-partial")),
+		} {
+			ctxM, cancelM := context.WithCancel(context.Background())
+			go func() {
+				time.Sleep(15 * time.Millisecond)
+				cancelM()
+			}()
+			readDockerMultiplexedStream(ctxM, bytes.NewReader(payload), false, 64, make(chan dockerStreamItem))
+		}
+
+		// Multiplexed read error when ctx is cancelled while reading frame body.
+		ctxMBody, cancelMBody := context.WithCancel(context.Background())
+		hdrOnly := encodeDockerFrame(1, []byte("abc"))[:8]
+		outMBody := make(chan dockerStreamItem, 2)
+		bodyErrReader := io.MultiReader(bytes.NewReader(hdrOnly), &errReader{err: func() error {
+			cancelMBody()
+			return errors.New("cancelled body read")
+		}()})
+		readDockerMultiplexedStream(ctxMBody, bodyErrReader, false, 64, outMBody)
+		if len(outMBody) != 0 {
+			t.Errorf("expected no items when multiplexed body read fails on cancelled ctx, got %d", len(outMBody))
+		}
+	})
+}

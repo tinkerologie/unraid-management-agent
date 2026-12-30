@@ -6,12 +6,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/gorilla/mux"
 	httpSwagger "github.com/swaggo/http-swagger/v2"
 	"golang.org/x/time/rate"
@@ -156,6 +158,9 @@ type Server struct {
 	sseHeartbeatInterval    time.Duration
 	sseWriteTimeout         time.Duration
 	sseRotationPollInterval time.Duration
+	pluginLogsDir           string
+	newLogWatcherFn         func() (*fsnotify.Watcher, error)
+	openLogFileFn           func(path string) (*os.File, os.FileInfo, error)
 	dockerLogStreamFn       func(ctx context.Context, containerRef string, opts controllers.ContainerLogStreamOptions) (*controllers.ContainerLogStream, error)
 
 	// Embedded cache store for lock-free atomic access to collector data
@@ -427,7 +432,7 @@ func (s *Server) setupRoutes() {
 
 	// Log file endpoints
 	api.HandleFunc("/logs", s.handleLogs).Methods("GET")
-	api.HandleFunc("/logs/{filename}/stream", s.handleLogStream).Methods("GET")
+	api.HandleFunc("/logs/{filename:.+}/stream", s.handleLogStream).Methods("GET")
 	api.HandleFunc("/logs/{filename}", s.handleLogFile).Methods("GET")
 
 	// Notification endpoints (monitoring)

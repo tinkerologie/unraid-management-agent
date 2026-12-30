@@ -237,6 +237,72 @@ func TestContainerLogStream_Errors(t *testing.T) {
 			t.Fatal("expected error for negative tail")
 		}
 	})
+
+	t.Run("nil stream Close is safe", func(t *testing.T) {
+		var nilStream *ContainerLogStream
+		if err := nilStream.Close(); err != nil {
+			t.Fatalf("nil stream Close() returned error: %v", err)
+		}
+	})
+
+	t.Run("invalid DOCKER_HOST fails client creation", func(t *testing.T) {
+		t.Setenv("DOCKER_HOST", "://invalid-docker-host")
+		dc := NewDockerController()
+		_, err := dc.ContainerLogStream(context.Background(), "streamer", ContainerLogStreamOptions{Tail: 10})
+		if err == nil {
+			t.Fatal("expected error for invalid DOCKER_HOST")
+		}
+	})
+
+	t.Run("non-404 inspect error returns wrapped error", func(t *testing.T) {
+		engine := &fakeLogStreamEngine{inspectStatus: http.StatusInternalServerError}
+		srv := httptest.NewServer(engine)
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		dc := NewDockerController()
+		_, err := dc.ContainerLogStream(context.Background(), "streamer", ContainerLogStreamOptions{Tail: 10})
+		if err == nil {
+			t.Fatal("expected error on 500 inspect")
+		}
+		if errors.Is(err, ErrContainerNotFound) {
+			t.Errorf("expected generic inspect error, not ErrContainerNotFound: %v", err)
+		}
+	})
+
+	t.Run("non-404 logs error returns wrapped error", func(t *testing.T) {
+		engine := &fakeLogStreamEngine{logsStatus: http.StatusInternalServerError}
+		srv := httptest.NewServer(engine)
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		dc := NewDockerController()
+		_, err := dc.ContainerLogStream(context.Background(), "streamer", ContainerLogStreamOptions{Tail: 10})
+		if err == nil {
+			t.Fatal("expected error on 500 logs")
+		}
+		if errors.Is(err, ErrContainerNotFound) {
+			t.Errorf("expected generic logs error, not ErrContainerNotFound: %v", err)
+		}
+	})
+
+	t.Run("nil context falls back to background", func(t *testing.T) {
+		engine := &fakeLogStreamEngine{rawPayload: encodeDockerLogFrame(1, "nil-ctx\n")}
+		srv := httptest.NewServer(engine)
+		t.Cleanup(srv.Close)
+		t.Setenv("DOCKER_HOST", srv.URL)
+
+		dc := NewDockerController()
+		var nilCtx context.Context
+		stream, err := dc.ContainerLogStream(nilCtx, "streamer", ContainerLogStreamOptions{Tail: 1})
+		if err != nil {
+			t.Fatalf("ContainerLogStream(nil) failed: %v", err)
+		}
+		defer func() { _ = stream.Close() }()
+		if _, err := io.ReadAll(stream.Reader); err != nil {
+			t.Fatalf("read failed: %v", err)
+		}
+	})
 }
 
 func TestContainerLogStream_PreInitializedClientNotClosed(t *testing.T) {

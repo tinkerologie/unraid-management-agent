@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,8 +22,9 @@ import (
 )
 
 const (
-	logTailChunkSize        = 32 * 1024
-	maxInitialTailScanBytes = 32 * 1024 * 1024
+	logTailChunkSize          = 32 * 1024
+	maxInitialTailScanBytes   = 32 * 1024 * 1024
+	logFingerprintWindowBytes = 512
 )
 
 // errNonRegularLogFile is returned when a log path resolves to a symlink, FIFO,
@@ -36,6 +39,117 @@ type logFileIOError struct {
 
 func (e *logFileIOError) Error() string { return e.err.Error() }
 func (e *logFileIOError) Unwrap() error { return e.err }
+
+// fileFingerprint records up to logFingerprintWindowBytes from offset 0 and up
+// to logFingerprintWindowBytes ending at the current read offset so fast
+// in-place truncation + rewrite to the same or larger size on the same inode is
+// reliably detected.
+type fileFingerprint struct {
+	offset    int64
+	prefix    []byte
+	tailStart int64
+	tail      []byte
+}
+
+func readFingerprintSlice(f *os.File, start int64, length int) ([]byte, bool, error) {
+	buf := make([]byte, length)
+	n, err := f.ReadAt(buf, start)
+	if err == nil {
+		return buf[:n], true, nil
+	}
+	if errors.Is(err, io.EOF) {
+		return buf[:n], n == length, nil
+	}
+	return nil, false, err
+}
+
+func captureFileFingerprint(f *os.File, offset int64) (fileFingerprint, error) {
+	if offset <= 0 {
+		return fileFingerprint{}, nil
+	}
+
+	prefixLen := int(min(int64(logFingerprintWindowBytes), offset))
+	prefix, ok, err := readFingerprintSlice(f, 0, prefixLen)
+	if err != nil {
+		return fileFingerprint{}, err
+	}
+	if !ok {
+		return fileFingerprint{offset: offset, prefix: prefix}, nil
+	}
+
+	tailStart := max(int64(0), offset-int64(logFingerprintWindowBytes))
+	if tailStart == 0 {
+		return fileFingerprint{
+			offset:    offset,
+			prefix:    prefix,
+			tailStart: 0,
+			tail:      prefix,
+		}, nil
+	}
+
+	tailLen := int(offset - tailStart)
+	tail, _, err := readFingerprintSlice(f, tailStart, tailLen)
+	if err != nil {
+		return fileFingerprint{}, err
+	}
+	return fileFingerprint{
+		offset:    offset,
+		prefix:    prefix,
+		tailStart: tailStart,
+		tail:      tail,
+	}, nil
+}
+
+func matchesFileFingerprint(f *os.File, fp fileFingerprint) (bool, error) {
+	if fp.offset <= 0 || len(fp.prefix) == 0 {
+		return true, nil
+	}
+
+	livePrefix, ok, err := readFingerprintSlice(f, 0, len(fp.prefix))
+	if err != nil {
+		return false, err
+	}
+	if !ok || !bytes.Equal(livePrefix, fp.prefix) {
+		return false, nil
+	}
+
+	if fp.tailStart > 0 && len(fp.tail) > 0 {
+		liveTail, ok, err := readFingerprintSlice(f, fp.tailStart, len(fp.tail))
+		if err != nil {
+			return false, err
+		}
+		if !ok || !bytes.Equal(liveTail, fp.tail) {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+func (s *Server) newLogWatcher() (*fsnotify.Watcher, error) {
+	if s.newLogWatcherFn != nil {
+		return s.newLogWatcherFn()
+	}
+	return fsnotify.NewWatcher()
+}
+
+func (s *Server) openLogFile(path string) (*os.File, os.FileInfo, error) {
+	if s.openLogFileFn != nil {
+		return s.openLogFileFn(path)
+	}
+	return openRegularLogFile(path)
+}
+
+func prepareLinesZeroStream(f *os.File, size int64) (int64, fileFingerprint, error) {
+	if _, err := f.Seek(size, io.SeekStart); err != nil {
+		return 0, fileFingerprint{}, err
+	}
+	fp, err := captureFileFingerprint(f, size)
+	if err != nil {
+		return 0, fileFingerprint{}, err
+	}
+	return size, fp, nil
+}
 
 // openRegularLogFile atomically opens a regular log file without following a
 // final-component symlink or blocking on FIFOs/devices, and verifies via fstat
@@ -99,7 +213,7 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	file, info, err := openRegularLogFile(allowedPath)
+	file, info, err := s.openLogFile(allowedPath)
 	if err != nil {
 		if errors.Is(err, errNonRegularLogFile) {
 			respondWithError(w, http.StatusBadRequest, fmt.Sprintf("Log target is not a regular file: %s", filename))
@@ -130,6 +244,40 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	cleanPath := filepath.Clean(allowedPath)
+	watchDir := filepath.Dir(cleanPath)
+
+	watcher, err := s.newLogWatcher()
+	if err != nil {
+		_ = file.Close()
+		logger.Error("API: Failed to create fsnotify watcher for %s: %v", filename, err)
+		respondWithError(w, http.StatusInternalServerError, "Failed to watch log file")
+		return
+	}
+	defer func() {
+		_ = watcher.Close()
+	}()
+	if err := watcher.Add(watchDir); err != nil {
+		_ = file.Close()
+		logger.Error("API: Failed to watch directory %s for %s: %v", watchDir, filename, err)
+		respondWithError(w, http.StatusInternalServerError, "Failed to watch log file")
+		return
+	}
+
+	var (
+		offset int64
+		fp     fileFingerprint
+	)
+	if lines == 0 {
+		offset, fp, err = prepareLinesZeroStream(file, info.Size())
+		if err != nil {
+			_ = file.Close()
+			logger.Error("API: Failed to prepare log stream for %s: %v", cleanPath, err)
+			respondWithError(w, http.StatusInternalServerError, "Failed to open log file")
+			return
+		}
+	}
+
 	sse, err := newSSEWriter(w, s.getSSEWriteTimeout())
 	if err != nil {
 		_ = file.Close()
@@ -137,24 +285,46 @@ func (s *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	maxLineBytes := s.getSSEMaxLineBytes()
-	offset, err := streamInitialLogTail(streamCtx, file, info.Size(), lines, maxLineBytes, sse)
-	if err != nil {
-		var ioErr *logFileIOError
-		if streamCtx.Err() == nil && errors.As(err, &ioErr) {
-			_ = sse.SendError("Error reading log file", time.Now().UTC())
+	acc := newBoundedLineAccumulator(s.getSSEMaxLineBytes())
+	if lines > 0 {
+		offset, err = streamInitialLogTail(streamCtx, file, info.Size(), lines, acc, sse)
+		if err != nil {
+			var ioErr *logFileIOError
+			if streamCtx.Err() == nil && errors.As(err, &ioErr) {
+				_ = sse.SendError("Error reading log file", time.Now().UTC())
+			}
+			_ = file.Close()
+			return
 		}
-		_ = file.Close()
-		return
+		fp, err = captureFileFingerprint(file, offset)
+		if err != nil {
+			if streamCtx.Err() == nil {
+				_ = sse.SendError("Error reading log file", time.Now().UTC())
+			}
+			_ = file.Close()
+			return
+		}
 	}
 
-	s.tailLogFile(streamCtx, sse, filename, allowedPath, file, info, offset, maxLineBytes)
+	s.tailLogFile(streamCtx, sse, filename, cleanPath, file, info, offset, fp, acc, watcher)
 }
 
 func (s *Server) resolveAllowedLogFileByName(filename string) (string, bool) {
 	logs := s.listLogFiles()
 	for _, logFile := range logs {
-		if logFile.Name == filename || filepath.Base(logFile.Path) == filename {
+		if logFile.Name == filename {
+			allowedPath, err := s.resolveAllowedLogPath(logFile.Path)
+			if err != nil {
+				return "", false
+			}
+			return allowedPath, true
+		}
+	}
+	if strings.Contains(filename, "/") {
+		return "", false
+	}
+	for _, logFile := range logs {
+		if filepath.Base(logFile.Path) == filename {
 			allowedPath, err := s.resolveAllowedLogPath(logFile.Path)
 			if err != nil {
 				return "", false
@@ -221,25 +391,18 @@ func findTailStartOffset(f *os.File, endOffset int64, lines int) (int64, error) 
 	return pos, nil
 }
 
-// streamInitialLogTail streams up to `lines` trailing lines from f up to
-// endOffset and leaves f positioned at the returned offset for live tailing.
+// streamInitialLogTail streams up to `lines` trailing newline-terminated lines
+// from f up to endOffset into acc, preserving any trailing unterminated partial
+// line or oversized-line discard state in acc for the live tail phase.
 func streamInitialLogTail(
 	ctx context.Context,
 	f *os.File,
 	endOffset int64,
 	lines int,
-	maxLineBytes int,
+	acc *boundedLineAccumulator,
 	sse *sseWriter,
 ) (int64, error) {
-	if lines == 0 {
-		offset, err := f.Seek(0, io.SeekEnd)
-		if err != nil {
-			return offset, &logFileIOError{err: err}
-		}
-		return offset, nil
-	}
-
-	if endOffset <= 0 {
+	if endOffset <= 0 || lines <= 0 {
 		return 0, nil
 	}
 
@@ -252,7 +415,6 @@ func streamInitialLogTail(
 		return 0, &logFileIOError{err: err}
 	}
 
-	acc := newBoundedLineAccumulator(maxLineBytes)
 	readBuf := make([]byte, logTailChunkSize)
 	remaining := endOffset - startOffset
 	currentOffset := startOffset
@@ -285,10 +447,6 @@ func streamInitialLogTail(
 		}
 	}
 
-	if err := acc.Flush(emit); err != nil {
-		return currentOffset, err
-	}
-
 	return currentOffset, nil
 }
 
@@ -300,11 +458,17 @@ func (s *Server) tailLogFile(
 	initialFile *os.File,
 	initialInfo os.FileInfo,
 	initialOffset int64,
-	maxLineBytes int,
+	initialFP fileFingerprint,
+	acc *boundedLineAccumulator,
+	watcher *fsnotify.Watcher,
 ) {
 	currentFile := initialFile
 	curInfo := initialInfo
 	offset := initialOffset
+	fp := initialFP
+	if acc == nil {
+		acc = newBoundedLineAccumulator(s.getSSEMaxLineBytes())
+	}
 	defer func() {
 		if currentFile != nil {
 			_ = currentFile.Close()
@@ -313,23 +477,12 @@ func (s *Server) tailLogFile(
 
 	cleanPath := filepath.Clean(allowedPath)
 	baseName := filepath.Base(cleanPath)
-	watchDir := filepath.Dir(cleanPath)
 
 	var watcherEvents <-chan fsnotify.Event
 	var watcherErrors <-chan error
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		logger.Warning("API: Failed to create fsnotify watcher for %s, falling back to polling: %v", filename, err)
-	} else {
-		defer func() {
-			_ = watcher.Close()
-		}()
-		if err := watcher.Add(watchDir); err != nil {
-			logger.Warning("API: Failed to watch directory %s for %s, falling back to polling: %v", watchDir, filename, err)
-		} else {
-			watcherEvents = watcher.Events
-			watcherErrors = watcher.Errors
-		}
+	if watcher != nil {
+		watcherEvents = watcher.Events
+		watcherErrors = watcher.Errors
 	}
 
 	heartbeatTicker := time.NewTicker(s.getSSEHeartbeatInterval())
@@ -338,7 +491,6 @@ func (s *Server) tailLogFile(
 	pollTicker := time.NewTicker(s.getSSERotationPollInterval())
 	defer pollTicker.Stop()
 
-	acc := newBoundedLineAccumulator(maxLineBytes)
 	readBuf := make([]byte, logTailChunkSize)
 
 	emit := func(line string, truncated bool) error {
@@ -349,25 +501,31 @@ func (s *Server) tailLogFile(
 	}
 
 	drainFile := func() error {
+		readAny := false
 		for {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			n, readErr := currentFile.Read(readBuf)
 			if n > 0 {
+				readAny = true
 				offset += int64(n)
 				if err := acc.Feed(readBuf[:n], emit); err != nil {
 					return err
 				}
 			}
-			if readErr == io.EOF {
+			if readErr == io.EOF || (readErr == nil && n == 0) {
+				if readAny {
+					newFP, fpErr := captureFileFingerprint(currentFile, offset)
+					if fpErr != nil {
+						return &logFileIOError{err: fpErr}
+					}
+					fp = newFP
+				}
 				return nil
 			}
 			if readErr != nil {
 				return &logFileIOError{err: readErr}
-			}
-			if n == 0 {
-				return nil
 			}
 		}
 	}
@@ -381,7 +539,7 @@ func (s *Server) tailLogFile(
 				return statErr
 			}
 		} else if !os.SameFile(curInfo, pathInfo) {
-			newFile, newInfo, openErr := openRegularLogFile(cleanPath)
+			newFile, newInfo, openErr := s.openLogFile(cleanPath)
 			if openErr != nil {
 				if errors.Is(openErr, errNonRegularLogFile) {
 					_ = sse.SendError("Rotated log target is not a regular file", time.Now().UTC())
@@ -408,6 +566,7 @@ func (s *Server) tailLogFile(
 			currentFile = newFile
 			curInfo = newInfo
 			offset = 0
+			fp = fileFingerprint{}
 			acc.Reset()
 
 			if err := sse.SendRotated(filename, "rotated", time.Now().UTC()); err != nil {
@@ -416,17 +575,28 @@ func (s *Server) tailLogFile(
 			return drainFile()
 		}
 
-		// 2. Check for in-place truncation on the open file descriptor.
+		// 2. Check for in-place truncation or fast truncate+rewrite on the open fd.
 		fdInfo, fdErr := currentFile.Stat()
 		if fdErr != nil {
 			return &logFileIOError{err: fdErr}
 		}
-		if fdInfo.Size() < offset {
+		truncated := fdInfo.Size() < offset
+		if !truncated && offset > 0 && fdInfo.Size() >= offset {
+			matched, fpErr := matchesFileFingerprint(currentFile, fp)
+			if fpErr != nil {
+				return &logFileIOError{err: fpErr}
+			}
+			if !matched {
+				truncated = true
+			}
+		}
+		if truncated {
 			if _, seekErr := currentFile.Seek(0, io.SeekStart); seekErr != nil {
 				return &logFileIOError{err: seekErr}
 			}
 			curInfo = fdInfo
 			offset = 0
+			fp = fileFingerprint{}
 			acc.Reset()
 
 			if err := sse.SendRotated(filename, "truncated", time.Now().UTC()); err != nil {
