@@ -387,8 +387,11 @@ func unarchiveNotification(id string, includeSnapshot bool) (*dto.NotificationLi
 		return nil, fmt.Errorf("failed to create notifications directory: %w", err)
 	}
 
-	if dstInfo, err := os.Lstat(dst); err == nil && !dstInfo.Mode().IsRegular() {
-		return nil, invalidNotificationInput(errors.New("unread notification target is not a regular file"))
+	if dstInfo, err := os.Lstat(dst); err == nil {
+		if !dstInfo.Mode().IsRegular() {
+			return nil, invalidNotificationInput(errors.New("unread notification target is not a regular file"))
+		}
+		return nil, fmt.Errorf("%w: unread notification already exists: %s", ErrConflict, id)
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("failed to inspect unread notification target: %w", err)
 	}

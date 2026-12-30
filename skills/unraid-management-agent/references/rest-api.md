@@ -56,7 +56,7 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 | `/user-scripts/{name}/execute` ⚠️ | Run a user script |
 | `/notifications` (POST) | Create notification (supports `if_unique`) |
 | `/notifications/{id}/archive`, `/notifications/archive/all`, `/notifications/archive/batch` | Archive one / all (optional `importance`) / batch of notifications |
-| `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one / all (optional `importance`) / batch of notifications |
+| `/notifications/{id}/unarchive`, `/notifications/unarchive/all`, `/notifications/unarchive/batch` | Unarchive one (`409` if an unread copy exists) / all (optional `importance`) / batch of notifications |
 | `/notifications/archive` (DELETE) ⚠️ | Purge all archived `.notify` files |
 | `/settings/ups` (PUT) ⚠️ | Persist built-in `apcupsd` UPS configuration (tri-state `override_ups_capacity`, transactional rollback) |
 

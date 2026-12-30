@@ -423,7 +423,7 @@ func TestSystemSettingsController_UpdateSSHSettings_FailClosedPreflight(t *testi
 }
 
 func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T) {
-	t.Run("USE_SSL=no collides with HTTP PORT and agentPort, ignores inactive HTTPS and Telnet", func(t *testing.T) {
+	t.Run("USE_SSL=no collides with HTTP PORT, HTTPS PORTSSL, and agentPort, ignores inactive Telnet", func(t *testing.T) {
 		h := newSSHFakeEmhttpdHarness(t, fullManagementAccessVarIni, "")
 		ctrl := NewSystemSettingsController(SystemSettingsOptions{
 			VarIniPath:        h.varIniPath,
@@ -438,6 +438,10 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(80)}); !errors.Is(err, ErrConflict) {
 			t.Fatalf("port 80 err = %v, want ErrConflict", err)
 		}
+		// Collides with HTTPS port 443: the webGUI can start listening on it at any time
+		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(443)}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("port 443 with USE_SSL=no: err = %v, want ErrConflict", err)
+		}
 		// Collides with Management Agent port 8043
 		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(8043)}); !errors.Is(err, ErrConflict) {
 			t.Fatalf("port 8043 err = %v, want ErrConflict", err)
@@ -446,17 +450,13 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 			t.Fatalf("expected 0 emhttpd calls on conflicts, got %d", h.formCount())
 		}
 
-		// Inactive HTTPS port 443 allowed when USE_SSL=no
-		if got, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(443)}); err != nil || got.Port != 443 {
-			t.Fatalf("port 443 with USE_SSL=no: got=%+v err=%v", got, err)
-		}
 		// Inactive Telnet port 23 allowed when USE_TELNET=no
 		if got, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(23)}); err != nil || got.Port != 23 {
 			t.Fatalf("port 23 with USE_TELNET=no: got=%+v err=%v", got, err)
 		}
 	})
 
-	t.Run("USE_SSL=yes and USE_TELNET=yes collide with HTTPS and Telnet, allow inactive HTTP", func(t *testing.T) {
+	t.Run("USE_SSL=yes and USE_TELNET=yes collide with HTTPS, Telnet, and the HTTP redirect port", func(t *testing.T) {
 		varIni := strings.Replace(fullManagementAccessVarIni, `USE_SSL="no"`, `USE_SSL="yes"`, 1)
 		varIni = strings.Replace(varIni, `USE_TELNET="no"`, `USE_TELNET="yes"`, 1)
 		varIni = strings.Replace(varIni, `PORTTELNET="23"`, `PORTTELNET="2323"`, 1)
@@ -477,9 +477,9 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(2323)}); !errors.Is(err, ErrConflict) {
 			t.Fatalf("port 2323 with USE_TELNET=yes: err = %v, want ErrConflict", err)
 		}
-		// HTTP port 80 is inactive when USE_SSL=yes
-		if got, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(80)}); err != nil || got.Port != 80 {
-			t.Fatalf("port 80 with USE_SSL=yes: got=%+v err=%v", got, err)
+		// nginx keeps listening on the HTTP port to redirect to HTTPS when USE_SSL=yes
+		if _, err := ctrl.UpdateSSHSettings(context.Background(), &dto.SSHSettingsUpdateRequest{Port: intPtr(80)}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("port 80 with USE_SSL=yes: err = %v, want ErrConflict", err)
 		}
 	})
 
@@ -527,6 +527,59 @@ func TestSystemSettingsController_UpdateSSHSettings_PortCollisions(t *testing.T)
 			t.Errorf("got %+v, want enabled=false port=80", got)
 		}
 	})
+}
+
+func TestSystemSettingsController_UpdateSSHSettings_PortInUse(t *testing.T) {
+	sshDisabled := strings.Replace(fullManagementAccessVarIni, `USE_SSH="yes"`, `USE_SSH="no"`, 1)
+	tests := []struct {
+		name         string
+		varIni       string
+		listening    int
+		sshdRunning  bool
+		req          *dto.SSHSettingsUpdateRequest
+		wantConflict bool
+	}{
+		{"changing to a port in use", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, true},
+		{"changing to a free port", fullManagementAccessVarIni, 445, true, &dto.SSHSettingsUpdateRequest{Port: intPtr(2222)}, false},
+		{"resubmitting the current sshd port", fullManagementAccessVarIni, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true), Port: intPtr(22)}, false},
+		{"enabling on a port in use", sshDisabled, 22, false, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, true},
+		{"enabling while sshd already runs on the port", sshDisabled, 22, true, &dto.SSHSettingsUpdateRequest{Enabled: boolPtr(true)}, false},
+		{"storing a port in use while SSH stays disabled", sshDisabled, 445, false, &dto.SSHSettingsUpdateRequest{Port: intPtr(445)}, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newSSHFakeEmhttpdHarness(t, tt.varIni, "")
+			ctrl := NewSystemSettingsController(SystemSettingsOptions{
+				VarIniPath:        h.varIniPath,
+				EmhttpdSocketPath: h.sockPath,
+				AgentPort:         8043,
+				PollInterval:      5 * time.Millisecond,
+				PollTimeout:       200 * time.Millisecond,
+				PortListening:     func(port int) bool { return port == tt.listening },
+				ListProcessNames: func() map[string]struct{} {
+					if tt.sshdRunning {
+						return map[string]struct{}{"sshd": {}}
+					}
+					return nil
+				},
+			})
+
+			_, err := ctrl.UpdateSSHSettings(context.Background(), tt.req)
+			if tt.wantConflict {
+				if !errors.Is(err, ErrConflict) {
+					t.Fatalf("err = %v, want ErrConflict", err)
+				}
+				if h.formCount() != 0 {
+					t.Errorf("expected 0 emhttpd calls on conflict, got %d", h.formCount())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
 }
 
 func TestSystemSettingsController_UpdateSSHSettings_PartialVerbatimAndRecovery(t *testing.T) {

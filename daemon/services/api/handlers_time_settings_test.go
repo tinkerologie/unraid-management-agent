@@ -279,6 +279,7 @@ func TestTimeSettingsHTTP_UpdateAndCacheRefreshAndMiddleware(t *testing.T) {
 			EmhttpdSocketPath: h.sockPath,
 			PollInterval:      5 * time.Millisecond,
 			PollTimeout:       300 * time.Millisecond,
+			Now:               func() time.Time { return time.Date(2026, 4, 12, 9, 30, 0, 0, time.UTC) }, // 10:30 in London
 			ListProcessNames:  func() map[string]struct{} { return map[string]struct{}{"ntpd": {}} },
 			ResetTZ: func(_ context.Context) error {
 				resetCalls.Add(1)

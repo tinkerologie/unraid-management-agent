@@ -371,6 +371,41 @@ func TestResolveNotificationDirsFromCfg(t *testing.T) {
 	}
 }
 
+func TestResolveNotificationDirsFromStockDefaults(t *testing.T) {
+	dir := t.TempDir()
+	origDefaultCfg := dynamixDefaultCfg
+	dynamixDefaultCfg = filepath.Join(dir, "default.cfg")
+	t.Cleanup(func() { dynamixDefaultCfg = origDefaultCfg })
+	if err := os.WriteFile(dynamixDefaultCfg, []byte("[notify]\nposition=\"top-right\"\npath=\"/tmp/notifications\"\n"), 0o600); err != nil {
+		t.Fatalf("write default.cfg: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		cfg  string // empty means no dynamix.cfg
+		want string
+	}{
+		{"no dynamix.cfg", "", "/tmp/notifications"},
+		{"no notify section", "[display]\npath=\"/ignored\"\n", "/tmp/notifications"},
+		{"no path key", "[notify]\nposition=\"center\"\n", "/tmp/notifications"},
+		{"user path wins", "[notify]\npath=\"/mnt/cache/notifications\"\n", "/mnt/cache/notifications"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "dynamix.cfg")
+			if tt.cfg != "" {
+				if err := os.WriteFile(cfgPath, []byte(tt.cfg), 0o600); err != nil {
+					t.Fatalf("write dynamix.cfg: %v", err)
+				}
+			}
+			unread, archive := ResolveNotificationDirs(cfgPath)
+			if unread != tt.want+"/unread" || archive != tt.want+"/archive" {
+				t.Errorf("ResolveNotificationDirs() = %q, %q, want base %q", unread, archive, tt.want)
+			}
+		})
+	}
+}
+
 func TestResolveNotificationDirsEmptyPath(t *testing.T) {
 	// An empty path= value should fall back to the default, not produce "/unread"
 	f, err := os.CreateTemp("", "dynamix-*.cfg")

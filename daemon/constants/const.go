@@ -66,6 +66,8 @@ const (
 
 	// DynamixCfg is the path to the dynamix plugin configuration (contains temp thresholds).
 	DynamixCfg = "/boot/config/plugins/dynamix/dynamix.cfg"
+	// DynamixDefaultCfg holds the stock dynamix settings that DynamixCfg overrides.
+	DynamixDefaultCfg = "/usr/local/emhttp/plugins/dynamix/default.cfg"
 	// TimezonesKeyPath is the path to Unraid's selectable timezone table (IANA|Display Label).
 	TimezonesKeyPath = "/usr/local/emhttp/plugins/dynamix/include/timezones.key"
 	// ResetTZScript is Unraid's best-effort timezone watcher reset script.

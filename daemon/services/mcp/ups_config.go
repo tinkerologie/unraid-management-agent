@@ -52,7 +52,7 @@ type updateUPSConfigArgs struct {
 	UPSCable            *string         `json:"ups_cable,omitempty" jsonschema:"UPS cable type: usb, simple, smart, ether, or custom"`
 	CustomUPSCable      *string         `json:"custom_ups_cable,omitempty" jsonschema:"Custom cable identifier when ups_cable is custom (max 40 chars)"`
 	UPSType             *string         `json:"ups_type,omitempty" jsonschema:"UPS protocol/driver type: usb, apcsmart, net, snmp, dumb, pcnet, or modbus"`
-	Device              *string         `json:"device,omitempty" jsonschema:"UPS device path or network target (required when ups_type is not usb; cleared when ups_type is usb)"`
+	Device              *string         `json:"device,omitempty" jsonschema:"UPS device path or network target (required unless ups_type is usb or modbus; cleared when ups_type is usb)"`
 	OverrideUPSCapacity dto.NullableInt `json:"override_ups_capacity,omitzero" jsonschema:"Override nominal UPS capacity in watts (>= 0); pass null to clear override; omit to preserve"`
 	BatteryLevel        *int            `json:"battery_level,omitempty" jsonschema:"Battery charge percentage threshold to initiate shutdown (0-100)"`
 	Minutes             *int            `json:"minutes,omitempty" jsonschema:"Remaining runtime minutes threshold to initiate shutdown (>= 0)"`

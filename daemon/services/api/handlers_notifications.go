@@ -354,6 +354,7 @@ func (s *Server) handleArchiveNotification(w http.ResponseWriter, r *http.Reques
 //	@Success		200	{object}	map[string]string	"Notification unarchived"
 //	@Failure		400	{object}	dto.Response		"Invalid notification ID"
 //	@Failure		403	{object}	map[string]string	"Network write lock active"
+//	@Failure		409	{object}	dto.Response		"Unread notification already exists"
 //	@Failure		500	{object}	dto.Response		"Failed to unarchive"
 //	@Router			/notifications/{id}/unarchive [post]
 func (s *Server) handleUnarchiveNotification(w http.ResponseWriter, r *http.Request) {
@@ -364,6 +365,10 @@ func (s *Server) handleUnarchiveNotification(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		if errors.Is(err, controllers.ErrInvalidNotificationInput) {
 			respondWithError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if errors.Is(err, controllers.ErrConflict) {
+			respondWithError(w, http.StatusConflict, err.Error())
 			return
 		}
 		logger.Error("API: Failed to unarchive notification %q: %v", id, err)
