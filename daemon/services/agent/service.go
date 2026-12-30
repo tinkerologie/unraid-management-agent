@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -94,9 +95,24 @@ func (s *Service) nextPrefSeq() int {
 }
 
 // ConfirmPreference activates a pending learned preference.
-func (s *Service) ConfirmPreference(id string) error {
+// If the preference is an auto_approve_tool preference, the caller's token
+// scope must permit the target tool (unknown or out-of-domain tools fail closed
+// with ErrForbidden).
+func (s *Service) ConfirmPreference(ctx context.Context, id string) error {
 	if s.memory == nil {
 		return errors.New("memory disabled")
+	}
+	if pref, ok := s.memory.GetPreference(id); ok && pref.Kind == dto.KindAutoApproveTool {
+		principal := CallerPrincipalFromContext(ctx)
+		if principal != nil && principal.IsAuthenticated() && !principal.IsAdmin() {
+			if s.tools == nil {
+				return fmt.Errorf("%w: confirming auto-approval for %q requires the admin role", ErrForbidden, pref.Subject)
+			}
+			tool, found := s.tools.Get(pref.Subject)
+			if !found || !principalPermitsTool(principal, tool) {
+				return fmt.Errorf("%w: confirming auto-approval for tool %q is not permitted by the API token scope", ErrForbidden, pref.Subject)
+			}
+		}
 	}
 	if err := s.memory.ConfirmPreference(id); err != nil {
 		return err
@@ -111,7 +127,7 @@ func (s *Service) autoApprovedByPreference(toolName string) bool {
 		return false
 	}
 	for _, p := range s.memory.ActivePreferences() {
-		if p.Kind == "auto_approve_tool" && p.Subject == toolName {
+		if p.Kind == dto.KindAutoApproveTool && p.Subject == toolName {
 			return true
 		}
 	}
@@ -147,6 +163,10 @@ func (s *Service) StartSession(ctx context.Context, goal string) (dto.AgentSessi
 		return dto.AgentSession{}, errors.New("agent is disabled")
 	}
 	sess := dto.AgentSession{ID: s.nextID(), Goal: goal, Status: dto.SessionRunning, StartedAt: time.Now()}
+	if principal := CallerPrincipalFromContext(ctx); principal != nil && principal.IsAuthenticated() {
+		sess.AuthRole = string(principal.Role)
+		sess.AuthDomains = slices.Clone(principal.Domains)
+	}
 	sess.Transcript = []dto.AgentMessage{{Role: "user", Content: goal}}
 	s.injectRecall(&sess)
 	if steps := s.plan(ctx, goal); len(steps) > 0 {
@@ -179,6 +199,20 @@ func (s *Service) ApproveAction(ctx context.Context, sessionID, actionID string,
 	}
 	if sess.PendingApproval.ActionID != actionID {
 		return dto.AgentSession{}, fmt.Errorf("action_id %q does not match the pending approval", actionID)
+	}
+	if approve {
+		toolName := sess.PendingApproval.ToolName
+		if s.tools == nil {
+			if !scopePermitsUnknownTool(ctx, &sess) {
+				return dto.AgentSession{}, fmt.Errorf("%w: action %q is not permitted by the API token scope", ErrForbidden, toolName)
+			}
+		} else if tool, found := s.tools.Get(toolName); found {
+			if !scopePermitsTool(ctx, &sess, tool) {
+				return dto.AgentSession{}, fmt.Errorf("%w: action %q is not permitted by the API token scope", ErrForbidden, toolName)
+			}
+		} else if !scopePermitsUnknownTool(ctx, &sess) {
+			return dto.AgentSession{}, fmt.Errorf("%w: action %q is not permitted by the API token scope", ErrForbidden, toolName)
+		}
 	}
 
 	s.runLoop(ctx, &sess, &approve)
@@ -225,6 +259,10 @@ func (s *Service) startAutonomousSession(ctx context.Context, ev dto.AgentWakeEv
 		"Investigate using read-only tools and, within policy, remediate it.",
 		ev.Source, ev.Severity, ev.Title, ev.Detail)
 	sess := dto.AgentSession{ID: s.nextID(), Goal: goal, Status: dto.SessionRunning, StartedAt: time.Now()}
+	if principal := CallerPrincipalFromContext(ctx); principal != nil && principal.IsAuthenticated() {
+		sess.AuthRole = string(principal.Role)
+		sess.AuthDomains = slices.Clone(principal.Domains)
+	}
 	sess.Transcript = []dto.AgentMessage{{Role: "user", Content: goal}}
 	s.injectRecall(&sess)
 	s.emit(&sess, "session_started", nil)

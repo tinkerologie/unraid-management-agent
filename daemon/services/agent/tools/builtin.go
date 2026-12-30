@@ -63,7 +63,7 @@ func BuildDefault(state StateProvider, docker DockerActor) *Registry {
 	})
 
 	r.Register(Tool{
-		Name: "restart_container", RiskTier: dto.RiskLow,
+		Name: "restart_container", RiskTier: dto.RiskLow, Domain: "docker",
 		Description: "Restart a Docker container by ID. Low-risk, reversible.",
 		Schema:      []byte(`{"type":"object","properties":{"container_id":{"type":"string"}},"required":["container_id"]}`),
 		Invoke: func(_ context.Context, argsJSON string) (string, error) {

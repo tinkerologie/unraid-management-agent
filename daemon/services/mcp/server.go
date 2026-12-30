@@ -138,7 +138,8 @@ type Server struct {
 	toolsListLoggedSessions   sync.Map
 	// networkWriteLock makes every write tool read-only for network (HTTP)
 	// clients while no API token is configured (#245). STDIO never sets it.
-	networkWriteLock bool
+	networkWriteLock   bool
+	networkWriteLockFn func() bool
 }
 
 // NewServer creates a new MCP server instance.
@@ -204,24 +205,41 @@ func (s *Server) GetToolPolicyStore() *ToolPolicyStore {
 }
 
 // SetNetworkWriteLock locks all write tools for network clients. The HTTP boot
-// path calls it with ctx.WritesLocked(); the STDIO path does not.
+// path calls SetNetworkWriteLockFunc(apiServer.WritesLocked) so runtime token
+// creation and revocation update the lock dynamically; the STDIO path does not.
 func (s *Server) SetNetworkWriteLock(locked bool) {
 	s.networkWriteLock = locked
+	s.networkWriteLockFn = nil
+}
+
+// SetNetworkWriteLockFunc configures a dynamic network write-lock predicate
+// evaluated on each request (e.g. apiServer.WritesLocked). Passing nil clears
+// the predicate and falls back to the static networkWriteLock flag.
+func (s *Server) SetNetworkWriteLockFunc(fn func() bool) {
+	s.networkWriteLockFn = fn
+}
+
+func (s *Server) isNetworkWriteLocked() bool {
+	if s.networkWriteLockFn != nil {
+		return s.networkWriteLockFn()
+	}
+	return s.networkWriteLock
 }
 
 // globalReadOnly reports whether every write tool is blocked, either by
 // read-only mode or by the network write lock.
 func (s *Server) globalReadOnly() bool {
-	return s.ctx.ReadOnly || s.networkWriteLock
+	return (s.ctx != nil && s.ctx.ReadOnly) || s.isNetworkWriteLocked()
 }
 
 // blockedMessage explains why a write tool with an effective read-only policy
 // was blocked, naming the cause so the user knows what to change.
 func (s *Server) blockedMessage(toolName string) string {
+	readOnly := s.ctx != nil && s.ctx.ReadOnly
 	switch {
-	case s.networkWriteLock && !s.ctx.ReadOnly:
+	case s.isNetworkWriteLocked() && !readOnly:
 		return writesLockedBlockedMessage
-	case s.ctx.ReadOnly:
+	case readOnly:
 		return readOnlyBlockedMessage
 	default:
 		return fmt.Sprintf("Blocked by tool access policy: '%s' is set to read-only", toolName)
@@ -252,8 +270,8 @@ func (s *Server) Initialize() error {
 		},
 	)
 
-	// Add receiving middleware for hidden tools enforcement (protocol compliance)
-	// and secret-safe connection/handshake diagnostics.
+	// Add receiving middleware for hidden tools and HTTP RBAC enforcement
+	// (protocol compliance) and secret-safe connection/handshake diagnostics.
 	s.mcpServer.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "tools/call" {
@@ -261,6 +279,10 @@ func (s *Server) Initialize() error {
 					toolName := callReq.Params.Name
 					if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(toolName, s.globalReadOnly()) == domain.PolicyHidden {
 						return nil, fmt.Errorf("unknown tool %q", toolName)
+					}
+					if principal := mcpRequestPrincipal(req); principal != nil && !mcpToolAllowedForPrincipal(toolName, principal) {
+						logger.Warning("MCP: RBAC denied tools/call %q for role=%s domains=%v", toolName, principal.Role, principal.Domains)
+						return mcpPermissionDeniedResult(toolName, principal), nil
 					}
 				}
 			}
@@ -322,15 +344,19 @@ func (s *Server) Initialize() error {
 			if method == "tools/list" {
 				visibleCount := 0
 				if lr, ok := res.(*mcp.ListToolsResult); ok && lr.Tools != nil {
-					if s.toolPolicyStore != nil {
-						filtered := make([]*mcp.Tool, 0, len(lr.Tools))
-						for _, t := range lr.Tools {
-							if s.toolPolicyStore.GetEffectivePolicy(t.Name, s.globalReadOnly()) != domain.PolicyHidden {
-								filtered = append(filtered, t)
-							}
+					principal := mcpRequestPrincipal(req)
+					globalRO := s.globalReadOnly()
+					filtered := make([]*mcp.Tool, 0, len(lr.Tools))
+					for _, t := range lr.Tools {
+						if s.toolPolicyStore != nil && s.toolPolicyStore.GetEffectivePolicy(t.Name, globalRO) == domain.PolicyHidden {
+							continue
 						}
-						lr.Tools = filtered
+						if !mcpToolAllowedForPrincipal(t.Name, principal) {
+							continue
+						}
+						filtered = append(filtered, t)
 					}
+					lr.Tools = filtered
 					visibleCount = len(lr.Tools)
 				}
 				api.RecordMCPConnectionEvent("tools_list_ok")
@@ -2345,7 +2371,7 @@ func (s *Server) registerRemediationTools() {
 			DestructiveHint: new(true),
 			IdempotentHint:  false,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPHealthReportArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPHealthReportArgs) (*mcp.CallToolResult, any, error) {
 		containers := s.cacheProvider.GetDockerCache()
 		if containers == nil {
 			containers = []dto.ContainerInfo{}
@@ -2375,6 +2401,12 @@ func (s *Server) registerRemediationTools() {
 				"report":   report,
 				"executed": false,
 			})
+		}
+
+		// HTTP scoped token RBAC composes as most-restrictive intersection with ToolPolicy.
+		if denied := checkHealthReportExecutionRBAC(req, args.Actions); denied != nil {
+			logger.Warning("MCP: RBAC denied system_health_report action execution")
+			return denied, nil, nil
 		}
 
 		// Read-only mode: return the report but never execute actions.
@@ -2438,7 +2470,15 @@ func (s *Server) registerRemediationTools() {
 			IdempotentHint:  true,
 			DestructiveHint: new(true),
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPRunRunbookArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPRunRunbookArgs) (*mcp.CallToolResult, any, error) {
+		// Enforce HTTP scoped token RBAC before executing a confirmed runbook.
+		if args.Confirm {
+			if denied := checkRunbookExecutionRBAC(req, args.Name); denied != nil {
+				logger.Warning("MCP: RBAC denied run_runbook %q execution", args.Name)
+				return denied, nil, nil
+			}
+		}
+
 		targets := args.Targets
 
 		// Auto-resolve targets for restart_unhealthy_containers when none supplied.
@@ -2619,13 +2659,16 @@ func (s *Server) registerAlertingTools() {
 			DestructiveHint: new(false),
 			IdempotentHint:  false,
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPCreateAlertRuleArgs) (*mcp.CallToolResult, any, error) {
+	}, func(_ context.Context, req *mcp.CallToolRequest, args dto.MCPCreateAlertRuleArgs) (*mcp.CallToolResult, any, error) {
 		if s.alertStore == nil || s.alertEngine == nil {
 			return textResult("Alerting engine not initialized"), nil, nil
 		}
 
 		if args.ID == "" || args.Name == "" || args.Expression == "" {
 			return textResult("id, name, and expression are required"), nil, nil
+		}
+		if denied := checkAlertChannelsMCP(req, args.Channels); denied != nil {
+			return denied, nil, nil
 		}
 
 		rule := dto.AlertRule{
@@ -2741,18 +2784,27 @@ func (s *Server) registerAlertingTools() {
 			DestructiveHint: new(false),
 			IdempotentHint:  true,
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPEnableAlertTemplateArgs) (*mcp.CallToolResult, any, error) {
+	}, func(_ context.Context, req *mcp.CallToolRequest, args dto.MCPEnableAlertTemplateArgs) (*mcp.CallToolResult, any, error) {
 		if s.alertStore == nil || s.alertEngine == nil {
 			return textResult("Alerting engine not initialized"), nil, nil
+		}
+		if denied := checkAlertChannelsMCP(req, args.Channels); denied != nil {
+			return denied, nil, nil
 		}
 
 		rule, ok := alerting.RuleFromTemplate(args.TemplateID, args.Channels)
 		if !ok {
 			return textResult(fmt.Sprintf("unknown template: %s", args.TemplateID)), nil, nil
 		}
+		if denied := checkAlertChannelsMCP(req, rule.Channels); denied != nil {
+			return denied, nil, nil
+		}
 
 		// Idempotent upsert: update if rule already exists, otherwise create.
-		if _, err := s.alertStore.GetRule(rule.ID); err == nil {
+		if existing, err := s.alertStore.GetRule(rule.ID); err == nil {
+			if denied := checkAlertChannelsMCP(req, existing.Channels); denied != nil {
+				return denied, nil, nil
+			}
 			if err := s.alertStore.UpdateRule(rule); err != nil {
 				return textResult(fmt.Sprintf("Failed to update alert rule: %v", err)), nil, nil
 			}
@@ -2826,12 +2878,15 @@ func (s *Server) registerWatchdogTools() {
 			DestructiveHint: new(false),
 			IdempotentHint:  true,
 		},
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args dto.MCPCreateHealthCheckArgs) (*mcp.CallToolResult, any, error) {
+	}, func(_ context.Context, req *mcp.CallToolRequest, args dto.MCPCreateHealthCheckArgs) (*mcp.CallToolResult, any, error) {
 		if s.watchdogStore == nil {
 			return textResult("Watchdog not initialized"), nil, nil
 		}
 		if args.ID == "" || args.Name == "" || args.Type == "" || args.Target == "" {
 			return textResult("id, name, type, and target are required"), nil, nil
+		}
+		if denied := checkWatchdogOnFailMCP(req, args.OnFail); denied != nil {
+			return denied, nil, nil
 		}
 		checkType := dto.HealthCheckType(args.Type)
 		if checkType != dto.HealthCheckHTTP && checkType != dto.HealthCheckTCP && checkType != dto.HealthCheckContainer {
@@ -2906,9 +2961,20 @@ func (s *Server) registerWatchdogTools() {
 			DestructiveHint: new(false),
 			IdempotentHint:  true,
 		},
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args dto.MCPHealthCheckIDArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args dto.MCPHealthCheckIDArgs) (*mcp.CallToolResult, any, error) {
 		if s.watchdogRunner == nil {
 			return textResult("Watchdog not initialized"), nil, nil
+		}
+		var savedCheck *dto.HealthCheck
+		if s.watchdogStore != nil {
+			savedCheck, _ = s.watchdogStore.GetCheck(args.CheckID)
+		} else {
+			savedCheck, _ = s.watchdogRunner.GetCheck(args.CheckID)
+		}
+		if savedCheck != nil {
+			if denied := checkWatchdogOnFailMCP(req, savedCheck.OnFail); denied != nil {
+				return denied, nil, nil
+			}
 		}
 		status, err := s.watchdogRunner.RunSingleCheck(ctx, args.CheckID)
 		if err != nil {
@@ -2948,15 +3014,21 @@ func (s *Server) registerAgentTools() {
 		Name: "agent_start_session",
 		Description: "Start an autonomous agent session to investigate or remediate a goal. " +
 			"May return status 'awaiting_approval' if the agent requests approval for a tool call.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args startArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args startArgs) (*mcp.CallToolResult, any, error) {
 		if s.agentSvc == nil || !s.agentSvc.Enabled() {
 			return textResult("Agent is disabled."), nil, nil
 		}
 		if args.Goal == "" {
 			return textResult("Error: 'goal' is required."), nil, nil
 		}
+		ctx = agent.WithCallerPrincipal(ctx, mcpRequestPrincipal(req))
 		sess, err := s.agentSvc.StartSession(ctx, args.Goal)
 		if err != nil {
+			if errors.Is(err, agent.ErrForbidden) {
+				res := textResult("Permission denied: " + err.Error())
+				res.IsError = true
+				return res, nil, nil
+			}
 			return textResult("Error: " + err.Error()), nil, nil
 		}
 		return jsonResult(sess)
@@ -2999,12 +3071,18 @@ func (s *Server) registerAgentTools() {
 	addWriteTool(s, &mcp.Tool{
 		Name:        "agent_approve_action",
 		Description: "Approve or deny a pending Agent Core tool call and resume its session.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args approveArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args approveArgs) (*mcp.CallToolResult, any, error) {
 		if s.agentSvc == nil || !s.agentSvc.Enabled() {
 			return textResult("Agent is disabled."), nil, nil
 		}
+		ctx = agent.WithCallerPrincipal(ctx, mcpRequestPrincipal(req))
 		sess, err := s.agentSvc.ApproveAction(ctx, args.SessionID, args.ActionID, args.Approve)
 		if err != nil {
+			if errors.Is(err, agent.ErrForbidden) {
+				res := textResult("Permission denied: " + err.Error())
+				res.IsError = true
+				return res, nil, nil
+			}
 			return textResult("Error: " + err.Error()), nil, nil
 		}
 		return jsonResult(sess)
@@ -3017,12 +3095,18 @@ func (s *Server) registerAgentTools() {
 	addWriteTool(s, &mcp.Tool{
 		Name:        "agent_send_message",
 		Description: "Continue a finished agent session with a follow-up message, then run it.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args sendArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args sendArgs) (*mcp.CallToolResult, any, error) {
 		if s.agentSvc == nil || !s.agentSvc.Enabled() {
 			return textResult("Agent is disabled."), nil, nil
 		}
+		ctx = agent.WithCallerPrincipal(ctx, mcpRequestPrincipal(req))
 		sess, err := s.agentSvc.SendMessage(ctx, args.SessionID, args.Message)
 		if err != nil {
+			if errors.Is(err, agent.ErrForbidden) {
+				res := textResult("Permission denied: " + err.Error())
+				res.IsError = true
+				return res, nil, nil
+			}
 			return textResult("Error: " + err.Error()), nil, nil
 		}
 		return jsonResult(sess)
@@ -3048,11 +3132,17 @@ func (s *Server) registerAgentTools() {
 	addWriteTool(s, &mcp.Tool{
 		Name:        "agent_confirm_preference",
 		Description: "Confirm (activate) a pending learned preference.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args confirmArgs) (*mcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, req *mcp.CallToolRequest, args confirmArgs) (*mcp.CallToolResult, any, error) {
 		if s.agentSvc == nil || !s.agentSvc.Enabled() {
 			return textResult("Agent is disabled."), nil, nil
 		}
-		if err := s.agentSvc.ConfirmPreference(args.PreferenceID); err != nil {
+		ctx = agent.WithCallerPrincipal(ctx, mcpRequestPrincipal(req))
+		if err := s.agentSvc.ConfirmPreference(ctx, args.PreferenceID); err != nil {
+			if errors.Is(err, agent.ErrForbidden) {
+				res := textResult("Permission denied: " + err.Error())
+				res.IsError = true
+				return res, nil, nil
+			}
 			return textResult("Error: " + err.Error()), nil, nil
 		}
 		return textResult("Preference confirmed."), nil, nil

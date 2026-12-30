@@ -4,8 +4,8 @@ For clients that cannot speak MCP (ChatGPT Custom GPTs, shell scripts, other
 integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 
 - **Base path:** `http://<unraid-ip>:8043/api/v1`
-- **Auth:** none by default (trusted LAN / VPN).
-- **Full spec:** `http://<unraid-ip>:8043/swagger/` (148 documented paths). The
+- **Auth:** optional by default (trusted LAN / VPN; writes locked until a token is configured). Supports legacy `API_TOKEN` (implicit `admin`) and managed scoped `uma_...` tokens (`read_only`, domain-scoped `operator`, `admin`).
+- **Full spec:** `http://<unraid-ip>:8043/swagger/` (198 documented paths). The
   curated subset for ChatGPT Actions is in `docs/integrations/chatgpt/openapi-actions.yaml`.
 - **Conventions:** Docker endpoints use the container id/name as `{id}`; VM
   endpoints use the VM name as `{name}`. Control endpoints are `POST`.
@@ -14,7 +14,9 @@ integrations). MCP-capable agents should prefer the tools in `mcp-tools.md`.
 
 | Path | Returns |
 | --- | --- |
-| `/health` | Liveness check |
+| `/health` | Liveness check (always auth-exempt) |
+| `/auth/me` | Current authenticated principal (`id`, `name`, `role`, `domains`, `legacy`) |
+| `/auth/tokens` | List managed API token metadata (`admin` only; `POST /auth/tokens` creates, `DELETE /auth/tokens/{id}` revokes; REST-only) |
 | `/health/report` | Aggregated health report |
 | `/system` | System info (CPU + state breakdown & per-package power/temp, RAM, uptime, temps) |
 | `/system/boot` | Current boot device, Unraid 7.3+ internal-boot eligibility flags (`var.ini`), and non-USB candidate drive warnings |

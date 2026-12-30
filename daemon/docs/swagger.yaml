@@ -385,6 +385,12 @@ definitions:
     properties:
       answer:
         type: string
+      auth_domains:
+        items:
+          type: string
+        type: array
+      auth_role:
+        type: string
       ended_at:
         type: string
       error:
@@ -698,6 +704,21 @@ definitions:
           $ref: '#/definitions/dto.AssignableDisk'
         type: array
       timestamp:
+        type: string
+    type: object
+  dto.AuthMeResponse:
+    properties:
+      domains:
+        items:
+          type: string
+        type: array
+      id:
+        type: string
+      legacy:
+        type: boolean
+      name:
+        type: string
+      role:
         type: string
     type: object
   dto.AvailableDriveSensor:
@@ -1817,6 +1838,44 @@ definitions:
       updates_available:
         example: 2
         type: integer
+    type: object
+  dto.CreateTokenRequest:
+    properties:
+      domains:
+        items:
+          type: string
+        type: array
+      expires_at:
+        type: string
+      name:
+        type: string
+      role:
+        type: string
+    type: object
+  dto.CreateTokenResponse:
+    properties:
+      created_at:
+        type: string
+      domains:
+        items:
+          type: string
+        type: array
+      expires_at:
+        type: string
+      id:
+        type: string
+      last_used_at:
+        type: string
+      name:
+        type: string
+      prefix:
+        type: string
+      revoked:
+        type: boolean
+      role:
+        type: string
+      token:
+        type: string
     type: object
   dto.DegradedSubsystems:
     properties:
@@ -5066,6 +5125,17 @@ definitions:
       timestamp:
         type: string
     type: object
+  dto.RevokeTokenResponse:
+    properties:
+      message:
+        type: string
+      success:
+        type: boolean
+      timestamp:
+        type: string
+      token:
+        $ref: '#/definitions/dto.TokenInfo'
+    type: object
   dto.RiskTier:
     enum:
     - read_only
@@ -6363,6 +6433,38 @@ definitions:
         description: IANA timezone identifier
         example: America/New_York
         type: string
+    type: object
+  dto.TokenInfo:
+    properties:
+      created_at:
+        type: string
+      domains:
+        items:
+          type: string
+        type: array
+      expires_at:
+        type: string
+      id:
+        type: string
+      last_used_at:
+        type: string
+      name:
+        type: string
+      prefix:
+        type: string
+      revoked:
+        type: boolean
+      role:
+        type: string
+    type: object
+  dto.TokenListResponse:
+    properties:
+      legacy_api_token_configured:
+        type: boolean
+      tokens:
+        items:
+          $ref: '#/definitions/dto.TokenInfo'
+        type: array
     type: object
   dto.TuningInfo:
     properties:
@@ -8378,6 +8480,158 @@ paths:
       summary: Stop array
       tags:
       - Array
+  /auth/me:
+    get:
+      description: Returns the effective authorization principal (ID, name, role,
+        optional operator domains, and legacy flag) for the presented bearer token.
+        Requires authentication; returns 401 Unauthorized when unauthenticated.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Authenticated principal information
+          schema:
+            $ref: '#/definitions/dto.AuthMeResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Get current authenticated principal
+      tags:
+      - Authentication
+  /auth/tokens:
+    get:
+      description: Lists metadata for all managed API tokens along with whether the
+        legacy API_TOKEN is configured. Never returns plaintext secrets or SHA-256
+        hashes. Requires an admin bearer token.
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Managed API token metadata list
+          schema:
+            $ref: '#/definitions/dto.TokenListResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Admin bearer API token required
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: Token store not initialized
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: List managed API tokens
+      tags:
+      - Authentication
+    post:
+      consumes:
+      - application/json
+      description: Creates a new SHA-256 hashed managed API token with a role (read_only,
+        operator, or admin), optional operator domain allowlist, and optional future
+        expiration timestamp. Returns the plaintext uma_ token secret exactly once
+        with 201 Created. Requires an admin bearer token.
+      parameters:
+      - description: Scoped token specification
+        in: body
+        name: request
+        required: true
+        schema:
+          $ref: '#/definitions/dto.CreateTokenRequest'
+      produces:
+      - application/json
+      responses:
+        "201":
+          description: Created token with one-time plaintext secret
+          schema:
+            $ref: '#/definitions/dto.CreateTokenResponse'
+        "400":
+          description: Invalid token request
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Admin bearer API token required
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "413":
+          description: Request body too large
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to persist API token
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: Token store not initialized
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Create a scoped API token
+      tags:
+      - Authentication
+  /auth/tokens/{id}:
+    delete:
+      description: Revokes a managed API token by ID. Returns 404 Not Found if the
+        token ID is unknown and 409 Conflict if revoking it would remove the last
+        active non-expired admin token while no legacy API_TOKEN is configured. Requires
+        an admin bearer token.
+      parameters:
+      - description: Managed API token ID
+        in: path
+        name: id
+        required: true
+        type: string
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: Token revoked successfully
+          schema:
+            $ref: '#/definitions/dto.RevokeTokenResponse'
+        "400":
+          description: Invalid token ID
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "403":
+          description: Admin bearer API token required
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "404":
+          description: Token not found
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "409":
+          description: Cannot revoke the last active admin token without legacy API_TOKEN
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "500":
+          description: Failed to persist token revocation
+          schema:
+            $ref: '#/definitions/dto.Response'
+        "503":
+          description: Token store not initialized
+          schema:
+            $ref: '#/definitions/dto.Response'
+      security:
+      - BearerAuth: []
+      summary: Revoke a managed API token
+      tags:
+      - Authentication
   /capabilities:
     get:
       description: Read the capability snapshot for OS paths, binaries, and detected
@@ -13224,9 +13478,11 @@ schemes:
 - https
 securityDefinitions:
   BearerAuth:
-    description: Bearer authentication is optional. To require it, set API_TOKEN.
-      Send "Bearer <token>" on each protected request. The agent keeps /api/v1/health
-      and /swagger/ open.
+    description: Bearer authentication activates when legacy API_TOKEN is set or at
+      least one active managed API token (uma_*) exists in tokens.json. Send "Bearer
+      <token>" on each protected request. Legacy API_TOKEN grants implicit admin access;
+      managed tokens enforce read_only, operator (with optional domain allowlist),
+      or admin roles. The agent keeps /api/v1/health and /swagger/ open.
     in: header
     name: Authorization
     type: apiKey
@@ -13277,3 +13533,6 @@ tags:
 - description: System tuning endpoints (turbo boost, disk cache, inotify, NIC offloads,
     ring buffers)
   name: Tuning
+- description: Scoped multi-key API token management and current principal inspection
+    (read_only, operator, admin)
+  name: Authentication

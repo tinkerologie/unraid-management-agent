@@ -82,7 +82,9 @@ func TestInstanceName(t *testing.T) {
 func TestTxtRecordsOmitMCPWhenDisabled(t *testing.T) {
 	s := NewService(domain.DiscoveryConfig{}, "tower", 8043, "1.0", "", false)
 	s.SetMCPDisabled(true)
-	got := s.txtRecords()
+	s.mu.Lock()
+	got := s.txtRecordsLocked()
+	s.mu.Unlock()
 	for _, rec := range got {
 		if strings.HasPrefix(rec, "mcp_") {
 			t.Errorf("txtRecords() = %v, must not advertise MCP", got)
@@ -109,7 +111,9 @@ func TestTxtRecords(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			s := NewService(domain.DiscoveryConfig{Enabled: true}, "tower", 8043, "2026.06.01", "", tt.tlsEnabled)
 			s.SetAuthEnabled(tt.authEnabled)
-			got := s.txtRecords()
+			s.mu.Lock()
+			got := s.txtRecordsLocked()
+			s.mu.Unlock()
 
 			want := []string{
 				"version=2026.06.01",
@@ -202,6 +206,7 @@ func fakeNetwork(t *testing.T, ifaces []netInterface, route string) {
 
 type registration struct {
 	ips    []string
+	txt    []string
 	ifaces []string
 }
 
@@ -219,10 +224,10 @@ func fakeRegister(t *testing.T) (*[]registration, *sync.Mutex, *atomic.Int32) {
 		regs      []registration
 		shutdowns atomic.Int32
 	)
-	registerProxy = func(_, _, _ string, _ int, _ string, ips, _ []string, ifaces []net.Interface) (advertiser, error) {
+	registerProxy = func(_, _, _ string, _ int, _ string, ips, text []string, ifaces []net.Interface) (advertiser, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		r := registration{ips: ips}
+		r := registration{ips: slices.Clone(ips), txt: slices.Clone(text)}
 		for _, iface := range ifaces {
 			r.ifaces = append(r.ifaces, iface.Name)
 		}
@@ -336,6 +341,149 @@ func TestStartRegistersOnOneInterfaceWithOneAddress(t *testing.T) {
 	if shutdowns.Load() != 1 {
 		t.Errorf("server shutdowns = %d, want 1", shutdowns.Load())
 	}
+}
+
+func TestSetAuthEnabledReregistersWhileRunning(t *testing.T) {
+	fakeNetwork(t, unraidHost(), "192.168.20.21")
+	regs, mu, shutdowns := fakeRegister(t)
+
+	s := NewService(domain.DiscoveryConfig{Enabled: true}, "tower", 8043, "2026.06.01", "", false)
+	if err := s.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Shutdown()
+
+	// Unchanged false is a no-op.
+	s.SetAuthEnabled(false)
+	mu.Lock()
+	count := len(*regs)
+	firstTXT := slices.Clone((*regs)[0].txt)
+	mu.Unlock()
+	if count != 1 || shutdowns.Load() != 0 {
+		t.Fatalf("no-op SetAuthEnabled(false): regs=%d shutdowns=%d, want 1 and 0", count, shutdowns.Load())
+	}
+	if !slices.Contains(firstTXT, "mcp_auth=none") {
+		t.Fatalf("initial TXT = %v, want mcp_auth=none", firstTXT)
+	}
+
+	// Transition false -> true shuts down old advertiser and re-registers with mcp_auth=bearer.
+	s.SetAuthEnabled(true)
+	if !s.AuthEnabled() {
+		t.Fatal("AuthEnabled() = false, want true")
+	}
+	mu.Lock()
+	count = len(*regs)
+	secondTXT := slices.Clone((*regs)[len(*regs)-1].txt)
+	mu.Unlock()
+	if count != 2 || shutdowns.Load() != 1 {
+		t.Fatalf("after SetAuthEnabled(true): regs=%d shutdowns=%d, want 2 and 1", count, shutdowns.Load())
+	}
+	if !slices.Contains(secondTXT, "mcp_auth=bearer") {
+		t.Fatalf("re-registered TXT = %v, want mcp_auth=bearer", secondTXT)
+	}
+
+	// Unchanged true is a no-op.
+	s.SetAuthEnabled(true)
+	mu.Lock()
+	count = len(*regs)
+	mu.Unlock()
+	if count != 2 || shutdowns.Load() != 1 {
+		t.Fatalf("no-op SetAuthEnabled(true): regs=%d shutdowns=%d, want 2 and 1", count, shutdowns.Load())
+	}
+
+	// Transition true -> false shuts down old advertiser and re-registers with mcp_auth=none.
+	s.SetAuthEnabled(false)
+	if s.AuthEnabled() {
+		t.Fatal("AuthEnabled() = true, want false")
+	}
+	mu.Lock()
+	count = len(*regs)
+	thirdTXT := slices.Clone((*regs)[len(*regs)-1].txt)
+	mu.Unlock()
+	if count != 3 || shutdowns.Load() != 2 {
+		t.Fatalf("after SetAuthEnabled(false): regs=%d shutdowns=%d, want 3 and 2", count, shutdowns.Load())
+	}
+	if !slices.Contains(thirdTXT, "mcp_auth=none") {
+		t.Fatalf("re-registered TXT = %v, want mcp_auth=none", thirdTXT)
+	}
+}
+
+func TestSetAuthEnabledRecoversAfterTransientRegistrationFailure(t *testing.T) {
+	origInterval := retryInterval
+	retryInterval = 15 * time.Millisecond
+	t.Cleanup(func() { retryInterval = origInterval })
+
+	var (
+		netMu  sync.Mutex
+		ifaces = unraidHost()
+	)
+	origList, origRoute := listInterfaces, routeIPv4
+	t.Cleanup(func() { listInterfaces, routeIPv4 = origList, origRoute })
+	listInterfaces = func() ([]netInterface, error) {
+		netMu.Lock()
+		defer netMu.Unlock()
+		return slices.Clone(ifaces), nil
+	}
+	routeIPv4 = func() net.IP { return nil }
+
+	regs, mu, shutdowns := fakeRegister(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := NewService(domain.DiscoveryConfig{Enabled: true}, "tower", 8043, "2026.06.01", "", false)
+	s.SetAuthEnabled(true)
+	if err := s.Start(ctx); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Shutdown()
+
+	// Simulate LAN interface briefly going down right as the last managed token expires.
+	netMu.Lock()
+	ifaces = []netInterface{fakeIface(1, "lo", net.FlagUp|net.FlagLoopback|net.FlagMulticast, "127.0.0.1")}
+	netMu.Unlock()
+
+	s.SetAuthEnabled(false)
+	if shutdowns.Load() != 1 {
+		t.Fatalf("expected old advertiser to shut down on auth change, got %d", shutdowns.Load())
+	}
+
+	// Changing auth again while retry is already running updates desired state without spawning a duplicate loop.
+	s.SetAuthEnabled(true)
+	s.SetAuthEnabled(false)
+
+	// Bring the LAN interface back; retry must recover and advertise mcp_auth=none.
+	netMu.Lock()
+	ifaces = unraidHost()
+	netMu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(*regs)
+		var lastTXT []string
+		if n >= 2 {
+			lastTXT = slices.Clone((*regs)[n-1].txt)
+		}
+		mu.Unlock()
+		if n >= 2 {
+			if !slices.Contains(lastTXT, "mcp_auth=none") {
+				t.Fatalf("recovered TXT = %v, want mcp_auth=none", lastTXT)
+			}
+			// Subsequent live auth flip must still work after recovery cleared s.stop.
+			s.SetAuthEnabled(true)
+			mu.Lock()
+			n2 := len(*regs)
+			finalTXT := slices.Clone((*regs)[n2-1].txt)
+			mu.Unlock()
+			if n2 != n+1 || !slices.Contains(finalTXT, "mcp_auth=bearer") {
+				t.Fatalf("post-recovery SetAuthEnabled(true): regs=%d txt=%v, want %d with mcp_auth=bearer", n2, finalTXT, n+1)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for discovery to recover after transient live-refresh failure")
 }
 
 func TestStartRetriesUntilALANInterfaceAppears(t *testing.T) {

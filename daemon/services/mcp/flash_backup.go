@@ -66,6 +66,25 @@ func flashBackupErrorResult(prefix string, err error) (*mcp.CallToolResult, any,
 	return res, nil, nil
 }
 
+func checkFlashBackupHTTPAuth(callReq *mcp.CallToolRequest) *mcp.CallToolResult {
+	if callReq == nil || callReq.Extra == nil || callReq.Extra.Header == nil {
+		return nil
+	}
+	if !api.HasMCPRequestCredential(callReq.Extra.TokenInfo) {
+		logger.Warning("MCP: rejected unauthenticated HTTP backup_flash_drive call")
+		res := textResult("Flash backup creation over HTTP MCP requires a verified bearer API token")
+		res.IsError = true
+		return res
+	}
+	if principal := api.MCPRequestPrincipal(callReq.Extra.TokenInfo); principal != nil && !principal.IsAdmin() {
+		logger.Warning("MCP: rejected non-admin HTTP backup_flash_drive call for role=%s", principal.Role)
+		res := textResult("Permission denied: flash backup creation over HTTP MCP requires the admin role")
+		res.IsError = true
+		return res
+	}
+	return nil
+}
+
 // registerFlashBackupTools registers MCP tools for creating local Unraid USB
 // flash drive (/boot) backups.
 func (s *Server) registerFlashBackupTools() {
@@ -78,11 +97,8 @@ func (s *Server) registerFlashBackupTools() {
 			DestructiveHint: new(false),
 		},
 	}, func(ctx context.Context, callReq *mcp.CallToolRequest, args backupFlashDriveArgs) (*mcp.CallToolResult, any, error) {
-		if callReq != nil && callReq.Extra != nil && callReq.Extra.Header != nil && !api.HasMCPRequestCredential(callReq.Extra.TokenInfo) {
-			logger.Warning("MCP: rejected unauthenticated HTTP backup_flash_drive call")
-			res := textResult("Flash backup creation over HTTP MCP requires a verified bearer API token")
-			res.IsError = true
-			return res, nil, nil
+		if denied := checkFlashBackupHTTPAuth(callReq); denied != nil {
+			return denied, nil, nil
 		}
 
 		if !args.Confirm {

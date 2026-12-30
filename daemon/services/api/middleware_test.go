@@ -386,7 +386,7 @@ func TestAuthMiddleware(t *testing.T) {
 
 	// reached records whether the request made it past the middleware.
 	newHandler := func(configured string, reached *bool) http.Handler {
-		return authMiddlewareWithMCPSecret(configured, "")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		return authMiddlewareWithStore(configured, "", nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			*reached = true
 			w.WriteHeader(http.StatusOK)
 		}))
@@ -716,7 +716,7 @@ func TestAuthMiddlewareWithMCPSecret(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reached := false
-			h := authMiddlewareWithMCPSecret(tt.apiToken, tt.mcpSecret)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			h := authMiddlewareWithStore(tt.apiToken, tt.mcpSecret, nil)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				reached = true
 				w.WriteHeader(http.StatusOK)
 			}))
@@ -789,7 +789,7 @@ func TestWriteLockMiddleware(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			reached := false
-			handler := writeLockMiddleware(tt.locked)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			handler := writeLockMiddlewareDynamic(func() bool { return tt.locked })(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				reached = true
 				w.WriteHeader(http.StatusOK)
 			}))

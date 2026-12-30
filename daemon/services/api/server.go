@@ -105,6 +105,8 @@ type Server struct {
 	hardwareInventoryProvider *collectors.HardwareInventoryProvider
 	agentSvc                  *agent.Service
 	toolPolicyStore           *domain.ToolPolicyStore
+	tokenStoreMu              sync.RWMutex
+	tokenStore                *domain.TokenStore
 
 	communityAppsCatalog   *communityapps.Catalog
 	communityAppsService   *communityapps.Service
@@ -234,8 +236,9 @@ func (s *Server) setupRoutes() {
 	// Rate limiting precedes authentication so that unauthenticated floods are
 	// throttled before any credential comparison is performed.
 	s.router.Use(rateLimitMiddleware(newPerClientRateLimiter(rate.Limit(rateLimitPerSecond), rateLimitBurst)))
-	s.router.Use(authMiddlewareWithMCPSecret(s.ctx.APIToken, s.ctx.MCPConnectSecret))
-	s.router.Use(writeLockMiddleware(s.ctx.WritesLocked()))
+	s.router.Use(authMiddlewareWithStore(s.ctx.APIToken, s.ctx.MCPConnectSecret, s.TokenStore))
+	s.router.Use(writeLockMiddlewareDynamic(s.WritesLocked))
+	s.router.Use(rbacMiddleware)
 	s.router.Use(loggingMiddleware)
 	s.router.Use(s.freshnessMiddleware)
 
@@ -261,6 +264,12 @@ func (s *Server) setupRoutes() {
 	))
 
 	api := s.router.PathPrefix("/api/v1").Subrouter()
+
+	// Authentication endpoints
+	api.HandleFunc("/auth/me", s.handleAuthMe).Methods(http.MethodGet)
+	api.HandleFunc("/auth/tokens", s.handleAuthTokensList).Methods(http.MethodGet)
+	api.HandleFunc("/auth/tokens", s.handleAuthTokenCreate).Methods(http.MethodPost)
+	api.HandleFunc("/auth/tokens/{id}", s.handleAuthTokenRevoke).Methods(http.MethodDelete)
 
 	// Health check
 	api.HandleFunc("/health", s.handleHealth).Methods("GET")
@@ -1400,6 +1409,47 @@ func (s *Server) SetAgent(svc *agent.Service) {
 // SetToolPolicyStore injects the tool policy store for per-tool access control.
 func (s *Server) SetToolPolicyStore(tps *domain.ToolPolicyStore) {
 	s.toolPolicyStore = tps
+}
+
+// SetTokenStore injects the managed API token store for scoped token auth and management.
+func (s *Server) SetTokenStore(ts *domain.TokenStore) {
+	s.tokenStoreMu.Lock()
+	s.tokenStore = ts
+	s.tokenStoreMu.Unlock()
+}
+
+// TokenStore returns the managed API token store, or nil if none is configured.
+func (s *Server) TokenStore() *domain.TokenStore {
+	s.tokenStoreMu.RLock()
+	ts := s.tokenStore
+	s.tokenStoreMu.RUnlock()
+	return ts
+}
+
+// AuthActive reports whether bearer authentication is currently enforced via
+// either the legacy API_TOKEN or at least one active managed token.
+func (s *Server) AuthActive() bool {
+	hasManaged := false
+	if ts := s.TokenStore(); ts != nil {
+		hasManaged = ts.HasActiveTokens()
+	}
+	if s.ctx == nil {
+		return hasManaged
+	}
+	return s.ctx.AuthEnabled(hasManaged)
+}
+
+// WritesLocked reports whether unauthenticated network writes are currently
+// locked (ADR 0005), accounting dynamically for active managed tokens.
+func (s *Server) WritesLocked() bool {
+	hasManaged := false
+	if ts := s.TokenStore(); ts != nil {
+		hasManaged = ts.HasActiveTokens()
+	}
+	if s.ctx == nil {
+		return !hasManaged
+	}
+	return s.ctx.WritesLockedWithManagedTokens(hasManaged)
 }
 
 // BroadcastAgentEvent implements agent.Broadcaster: streams agent events to WS clients

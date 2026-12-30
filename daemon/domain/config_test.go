@@ -234,3 +234,31 @@ func TestConfigWritesLocked(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigAuthAndWritesLockedWithManagedTokens(t *testing.T) {
+	tests := []struct {
+		name             string
+		token            string
+		optOut           bool
+		hasManagedTokens bool
+		wantAuth         bool
+		wantLock         bool
+	}{
+		{name: "no legacy or managed tokens locks writes", wantAuth: false, wantLock: true},
+		{name: "active managed token activates auth and unlocks writes", hasManagedTokens: true, wantAuth: true, wantLock: false},
+		{name: "legacy token activates auth without managed tokens", token: "legacy", wantAuth: true, wantLock: false},
+		{name: "opt-out unlocks writes when neither token exists", optOut: true, wantAuth: false, wantLock: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Config{APIToken: tt.token, AllowUnauthenticatedWrites: tt.optOut}
+			if got := c.AuthEnabled(tt.hasManagedTokens); got != tt.wantAuth {
+				t.Errorf("AuthEnabled(%v) = %v, want %v", tt.hasManagedTokens, got, tt.wantAuth)
+			}
+			if got := c.WritesLockedWithManagedTokens(tt.hasManagedTokens); got != tt.wantLock {
+				t.Errorf("WritesLockedWithManagedTokens(%v) = %v, want %v", tt.hasManagedTokens, got, tt.wantLock)
+			}
+		})
+	}
+}

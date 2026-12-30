@@ -1,0 +1,14 @@
+{
+  "token": "uma_0000000000000000000000000000000000000000000",
+  "id": "tok_0000000000000004",
+  "name": "automation-docker",
+  "prefix": "uma_00000000",
+  "role": "operator",
+  "domains": [
+    "docker",
+    "vm"
+  ],
+  "created_at": "2026-01-01T00:00:00Z",
+  "expires_at": "2099-01-01T00:00:00Z",
+  "revoked": false
+}

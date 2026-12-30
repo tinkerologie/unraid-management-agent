@@ -285,3 +285,140 @@ func TestAgentCancelEndpoint(t *testing.T) {
 		t.Fatalf("cancel failed: code=%d body=%s", rr.Code, rr.Body.String())
 	}
 }
+
+type recordingAgentTestDocker struct{ restarts []string }
+
+func (d *recordingAgentTestDocker) Restart(id string) error {
+	d.restarts = append(d.restarts, id)
+	return nil
+}
+
+func TestAgentRESTDomainScopeEnforcement(t *testing.T) {
+	tokenStore := domain.NewTokenStore(t.TempDir())
+	sysOnly, err := tokenStore.Create(domain.CreateTokenInput{Name: "sys-only", Role: domain.AuthRoleOperator, Domains: []string{"system"}})
+	if err != nil {
+		t.Fatalf("create sys-only: %v", err)
+	}
+	sysDocker, err := tokenStore.Create(domain.CreateTokenInput{Name: "sys-docker", Role: domain.AuthRoleOperator, Domains: []string{"system", "docker"}})
+	if err != nil {
+		t.Fatalf("create sys-docker: %v", err)
+	}
+	adminTok, err := tokenStore.Create(domain.CreateTokenInput{Name: "admin", Role: domain.AuthRoleAdmin})
+	if err != nil {
+		t.Fatalf("create admin: %v", err)
+	}
+
+	doAgentReq := func(s *Server, method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		rr := httptest.NewRecorder()
+		s.GetRouter().ServeHTTP(rr, req)
+		return rr
+	}
+
+	t.Run("system-only cannot auto-execute restart_container while system+docker can", func(t *testing.T) {
+		docker := &recordingAgentTestDocker{}
+		s := NewServer(&domain.Context{Config: domain.Config{Port: 8043, WebSocketDisabled: true}, Hub: domain.NewEventBus(10)})
+		t.Cleanup(s.Stop)
+		s.SetTokenStore(tokenStore)
+
+		cfg := dto.DefaultAgentConfig()
+		cfg.Enabled = true
+		cfg.Autonomy[dto.RiskLow] = dto.ModeAuto
+		p := llm.NewMockProvider(
+			&llm.ChatResponse{Text: "[]"},
+			&llm.ChatResponse{ToolCalls: []llm.ToolCall{{ID: "r1", Name: "restart_container", Args: `{"container_id":"0123456789ab"}`}}},
+			&llm.ChatResponse{Text: "Refused."},
+			&llm.ChatResponse{Text: "[]"},
+			&llm.ChatResponse{ToolCalls: []llm.ToolCall{{ID: "r2", Name: "restart_container", Args: `{"container_id":"0123456789ab"}`}}},
+			&llm.ChatResponse{Text: "Restarted."},
+		)
+		reg := tools.BuildDefault(agentTestState{}, docker)
+		svc := agent.NewService(cfg, p, reg, agent.NewStore(t.TempDir()), memory.NewStore(t.TempDir(), 0), s)
+		s.SetAgent(svc)
+
+		rr1 := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions", sysOnly.Token, `{"goal":"restart plex"}`)
+		if rr1.Code != http.StatusOK {
+			t.Fatalf("sys-only start status = %d body=%s", rr1.Code, rr1.Body.String())
+		}
+		if len(docker.restarts) != 0 {
+			t.Fatalf("sys-only must not restart container, got %v", docker.restarts)
+		}
+
+		rr2 := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions", sysDocker.Token, `{"goal":"restart plex"}`)
+		if rr2.Code != http.StatusOK {
+			t.Fatalf("sys+docker start status = %d body=%s", rr2.Code, rr2.Body.String())
+		}
+		if len(docker.restarts) != 1 || docker.restarts[0] != "0123456789ab" {
+			t.Fatalf("sys+docker should restart container, got %v", docker.restarts)
+		}
+	})
+
+	t.Run("system-only gets 403 on approve and confirm_preference for restart_container", func(t *testing.T) {
+		docker := &recordingAgentTestDocker{}
+		s := NewServer(&domain.Context{Config: domain.Config{Port: 8043, WebSocketDisabled: true}, Hub: domain.NewEventBus(10)})
+		t.Cleanup(s.Stop)
+		s.SetTokenStore(tokenStore)
+
+		cfg := dto.DefaultAgentConfig()
+		cfg.Enabled = true
+		cfg.Autonomy[dto.RiskLow] = dto.ModeApprove
+		p := llm.NewMockProvider(
+			&llm.ChatResponse{Text: "[]"},
+			&llm.ChatResponse{ToolCalls: []llm.ToolCall{{ID: "ap1", Name: "restart_container", Args: `{"container_id":"0123456789ab"}`}}},
+			&llm.ChatResponse{Text: "Done."},
+		)
+		mem := memory.NewStore(t.TempDir(), 0)
+		mem.AddPreference(dto.AgentPreference{
+			ID:      "pref-1",
+			Kind:    dto.KindAutoApproveTool,
+			Subject: "restart_container",
+			Status:  dto.PreferencePending,
+		})
+		reg := tools.BuildDefault(agentTestState{}, docker)
+		svc := agent.NewService(cfg, p, reg, agent.NewStore(t.TempDir()), mem, s)
+		s.SetAgent(svc)
+
+		// Admin starts session and pauses on restart_container.
+		sr := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions", adminTok.Token, `{"goal":"restart plex"}`)
+		var paused dto.AgentSession
+		if err := json.Unmarshal(sr.Body.Bytes(), &paused); err != nil || paused.Status != dto.SessionAwaitingApproval {
+			t.Fatalf("expected awaiting_approval, got code=%d body=%s", sr.Code, sr.Body.String())
+		}
+
+		// system-only CANNOT approve -> 403 with no-store.
+		rrApproveDenied := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions/"+paused.ID+"/approve", sysOnly.Token, `{"action_id":"ap1","approve":true}`)
+		if rrApproveDenied.Code != http.StatusForbidden {
+			t.Errorf("sys-only approve status = %d, want 403 (body=%s)", rrApproveDenied.Code, rrApproveDenied.Body.String())
+		}
+		if got := rrApproveDenied.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+
+		// system-only CANNOT confirm auto_approve_tool for restart_container -> 403 with no-store.
+		rrPrefDenied := doAgentReq(s, http.MethodPost, "/api/v1/agent/preferences/pref-1/confirm", sysOnly.Token, "")
+		if rrPrefDenied.Code != http.StatusForbidden {
+			t.Errorf("sys-only confirm preference status = %d, want 403 (body=%s)", rrPrefDenied.Code, rrPrefDenied.Body.String())
+		}
+		if got := rrPrefDenied.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("Cache-Control = %q, want no-store", got)
+		}
+
+		// system+docker CAN approve and confirm preference.
+		rrApproveOK := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions/"+paused.ID+"/approve", sysDocker.Token, `{"action_id":"ap1","approve":true}`)
+		if rrApproveOK.Code != http.StatusOK || len(docker.restarts) != 1 {
+			t.Fatalf("sys+docker approve failed: code=%d restarts=%v body=%s", rrApproveOK.Code, docker.restarts, rrApproveOK.Body.String())
+		}
+		rrPrefOK := doAgentReq(s, http.MethodPost, "/api/v1/agent/preferences/pref-1/confirm", sysDocker.Token, "")
+		if rrPrefOK.Code != http.StatusOK {
+			t.Fatalf("sys+docker confirm preference failed: code=%d body=%s", rrPrefOK.Code, rrPrefOK.Body.String())
+		}
+
+		// Follow-up message via /messages propagates caller principal too.
+		rrMsg := doAgentReq(s, http.MethodPost, "/api/v1/agent/sessions/"+paused.ID+"/messages", sysOnly.Token, `{"message":"check again"}`)
+		if rrMsg.Code != http.StatusOK && rrMsg.Code != http.StatusBadRequest {
+			t.Fatalf("unexpected /messages status = %d body=%s", rrMsg.Code, rrMsg.Body.String())
+		}
+	})
+}

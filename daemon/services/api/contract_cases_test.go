@@ -66,7 +66,7 @@ func restMethodContract(id, method, path, body, model, description string, statu
 }
 
 func producerContractCases() []contractCapture {
-	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts(), flashBackupContracts(), hardwareCPUBootContracts())
+	return slices.Concat(networkAndPoolContracts(), powerContracts(), notificationContracts(), shareAndHealthContracts(), operationalHealthContracts(), unraidCompatibilityContracts(), systemSettingsContracts(), diskAndArraySlotContracts(), flashBackupContracts(), hardwareCPUBootContracts(), authContracts())
 }
 
 func diskAndArraySlotContracts() []contractCapture {
@@ -1138,5 +1138,207 @@ func hardwareCPUBootContracts() []contractCapture {
 			"Unraid 6.12/7.2 graceful fallback omitting 7.3+ internal-boot keys when absent", 200,
 			configureBoot(apiSampleBootVarIniLegacy, nil, func(context.Context) (string, error) { return "", errors.New("lsblk unavailable") }),
 			"object", "list", "omitted"),
+	}
+}
+
+func authContracts() []contractCapture {
+	const (
+		contractAdminPlaintext = "uma_contract_admin_token_0000000000000000000001"
+		contractOpPlaintext    = "uma_contract_operator_token_0000000000000000002"
+		contractROPlaintext    = "uma_contract_readonly_token_0000000000000000003"
+	)
+
+	hashHex := func(secret string) string {
+		sum := sha256.Sum256([]byte(secret))
+		return hex.EncodeToString(sum[:])
+	}
+
+	seedDeterministicTokens := func(t *testing.T, s *Server) {
+		t.Helper()
+		dir := t.TempDir()
+		storeJSON := fmt.Sprintf(`{
+  "version": 1,
+  "tokens": [
+    {
+      "id": "tok_0000000000000001",
+      "name": "admin-cli",
+      "prefix": "uma_contract",
+      "hash_sha256": %q,
+      "role": "admin",
+      "created_at": "2026-01-01T00:00:00Z",
+      "revoked": false
+    },
+    {
+      "id": "tok_0000000000000002",
+      "name": "home-assistant",
+      "prefix": "uma_contract",
+      "hash_sha256": %q,
+      "role": "operator",
+      "domains": ["docker", "vm"],
+      "created_at": "2026-01-01T00:00:00Z",
+      "expires_at": "2099-01-01T00:00:00Z",
+      "last_used_at": "2026-01-01T00:00:00Z",
+      "revoked": false
+    },
+    {
+      "id": "tok_0000000000000003",
+      "name": "grafana",
+      "prefix": "uma_contract",
+      "hash_sha256": %q,
+      "role": "read_only",
+      "created_at": "2026-01-01T00:00:00Z",
+      "revoked": false
+    }
+  ]
+}
+`, hashHex(contractAdminPlaintext), hashHex(contractOpPlaintext), hashHex(contractROPlaintext))
+		if err := os.WriteFile(filepath.Join(dir, domain.AuthTokensConfigFile), []byte(storeJSON), 0o600); err != nil {
+			t.Fatalf("write deterministic tokens.json: %v", err)
+		}
+		store := domain.NewTokenStore(dir)
+		if err := store.Load(); err != nil {
+			t.Fatalf("load deterministic token store: %v", err)
+		}
+		s.SetTokenStore(store)
+	}
+
+	createCase := contractCapture{
+		contractCase: contractCase{
+			ID:               "auth-tokens-create",
+			Transport:        "rest",
+			Method:           http.MethodPost,
+			Path:             "/api/v1/auth/tokens",
+			Status:           http.StatusCreated,
+			Model:            "dto.CreateTokenResponse",
+			Case:             "Create a domain-scoped operator API token returning one-time plaintext secret and metadata",
+			Semantics:        []string{"object", "list"},
+			Origin:           "producer-reachable",
+			NormalizedFields: []string{"/token", "/id", "/prefix", "/created_at"},
+		},
+		body:           `{"name":"automation-docker","role":"operator","domains":["vm","docker"],"expires_at":"2099-01-01T00:00:00Z"}`,
+		configureWithT: seedDeterministicTokens,
+		normalizeFn: func(t *testing.T, raw []byte) []byte {
+			t.Helper()
+			var resp dto.CreateTokenResponse
+			if err := json.Unmarshal(raw, &resp); err != nil {
+				t.Fatalf("unmarshal CreateTokenResponse: %v", err)
+			}
+			if !strings.HasPrefix(resp.Token, domain.TokenPrefix) || len(resp.Token) != len(domain.TokenPrefix)+43 {
+				t.Fatalf("unexpected generated token shape: len=%d prefix_ok=%v", len(resp.Token), strings.HasPrefix(resp.Token, domain.TokenPrefix))
+			}
+			if !strings.HasPrefix(resp.ID, "tok_") || len(resp.ID) != 20 {
+				t.Fatalf("unexpected generated token id %q", resp.ID)
+			}
+			if resp.Prefix != resp.Token[:12] {
+				t.Fatalf("prefix %q != token[:12]", resp.Prefix)
+			}
+			resp.Token = "uma_0000000000000000000000000000000000000000000"
+			resp.ID = "tok_0000000000000004"
+			resp.Prefix = "uma_00000000"
+			resp.CreatedAt = contractTime
+			out, err := json.Marshal(resp)
+			if err != nil {
+				t.Fatalf("marshal normalized CreateTokenResponse: %v", err)
+			}
+			return out
+		},
+	}
+
+	meLegacyCase := restMethodContract(
+		"auth-me-legacy",
+		http.MethodGet,
+		"/auth/me",
+		"",
+		"dto.AuthMeResponse",
+		"Current principal for legacy global API_TOKEN (implicit admin)",
+		http.StatusOK,
+		seedDeterministicTokens,
+		"object",
+		"omitted",
+	)
+
+	meManagedCase := contractCapture{
+		contractCase: contractCase{
+			ID:        "auth-me-managed",
+			Transport: "rest",
+			Method:    http.MethodGet,
+			Path:      "/api/v1/auth/me",
+			Status:    http.StatusOK,
+			Model:     "dto.AuthMeResponse",
+			Case:      "Current principal for a domain-scoped managed operator API token",
+			Semantics: []string{"object", "list"},
+			Origin:    "producer-reachable",
+		},
+		configureWithT: seedDeterministicTokens,
+		bearerFn:       func(*testing.T, *Server) string { return contractOpPlaintext },
+	}
+
+	listCase := restMethodContract(
+		"auth-tokens-list",
+		http.MethodGet,
+		"/auth/tokens",
+		"",
+		"dto.TokenListResponse",
+		"Admin listing of managed API token metadata with zero secret or hash exposure",
+		http.StatusOK,
+		seedDeterministicTokens,
+		"object",
+		"list",
+		"omitted",
+	)
+
+	revokeCase := normalizeTimestamp(restMethodContract(
+		"auth-tokens-revoke",
+		http.MethodDelete,
+		"/auth/tokens/tok_0000000000000002",
+		"",
+		"dto.RevokeTokenResponse",
+		"Admin revocation of a managed API token by ID",
+		http.StatusOK,
+		seedDeterministicTokens,
+		"object",
+	))
+
+	revokeLastAdminCase := normalizeTimestamp(contractCapture{
+		contractCase: contractCase{
+			ID:        "auth-tokens-revoke-last-admin",
+			Transport: "rest",
+			Method:    http.MethodDelete,
+			Path:      "/api/v1/auth/tokens/tok_0000000000000001",
+			Status:    http.StatusConflict,
+			Model:     "dto.Response",
+			Case:      "Lockout guard rejects revoking the last active admin token when no legacy API_TOKEN is configured",
+			Semantics: []string{"object"},
+			Origin:    "producer-reachable",
+		},
+		noLegacyToken:  true,
+		configureWithT: seedDeterministicTokens,
+		bearerFn:       func(*testing.T, *Server) string { return contractAdminPlaintext },
+	})
+
+	rbacForbiddenCase := contractCapture{
+		contractCase: contractCase{
+			ID:        "auth-rbac-forbidden",
+			Transport: "rest",
+			Method:    http.MethodPost,
+			Path:      "/api/v1/docker/abc123def456/start",
+			Status:    http.StatusForbidden,
+			Model:     "error",
+			Case:      "RBAC denies a read_only API token attempting a mutating container control route",
+			Semantics: []string{"object"},
+			Origin:    "producer-reachable",
+		},
+		configureWithT: seedDeterministicTokens,
+		bearerFn:       func(*testing.T, *Server) string { return contractROPlaintext },
+	}
+
+	return []contractCapture{
+		meLegacyCase,
+		meManagedCase,
+		listCase,
+		createCase,
+		revokeCase,
+		revokeLastAdminCase,
+		rbacForbiddenCase,
 	}
 }

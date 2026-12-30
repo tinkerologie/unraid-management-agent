@@ -44,6 +44,8 @@ type contractCapture struct {
 	contractCase
 	body           string
 	bodyFn         func(*testing.T, *Server) string
+	bearerFn       func(*testing.T, *Server) string
+	noLegacyToken  bool
 	configure      func(*Server)
 	configureWithT func(*testing.T, *Server)
 	normalizeFn    func(*testing.T, []byte) []byte
@@ -78,7 +80,7 @@ func TestProducerContractFixtures(t *testing.T) {
 			if _, exists := files[c.Fixture]; exists {
 				t.Fatalf("duplicate fixture ID %q", c.ID)
 			}
-			s := newContractServer(t)
+			s := newContractServerWithLegacyToken(t, !c.noLegacyToken)
 			if c.configure != nil {
 				c.configure(s)
 			}
@@ -113,10 +115,18 @@ func TestProducerContractFixtures(t *testing.T) {
 }
 
 func newContractServer(t *testing.T) *Server {
+	return newContractServerWithLegacyToken(t, true)
+}
+
+func newContractServerWithLegacyToken(t *testing.T, withLegacyToken bool) *Server {
 	t.Helper()
+	apiToken := ""
+	if withLegacyToken {
+		apiToken = contractBearer
+	}
 	s := NewServer(&domain.Context{
 		Hub:    domain.NewEventBus(32),
-		Config: domain.Config{APIToken: contractBearer, MetricsDisabled: true},
+		Config: domain.Config{APIToken: apiToken, MetricsDisabled: true},
 	})
 	t.Cleanup(s.Stop)
 	return s
@@ -138,7 +148,13 @@ func captureContractResponse(t *testing.T, s *Server, c contractCapture) []byte 
 	} else {
 		req = httptest.NewRequest(c.Method, c.Path, nil)
 	}
-	req.Header.Set("Authorization", "Bearer "+contractBearer)
+	bearer := contractBearer
+	if c.bearerFn != nil {
+		bearer = c.bearerFn(t, s)
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
 	start := time.Now()
 	s.GetRouter().ServeHTTP(w, req)
 	if w.Code != c.Status {

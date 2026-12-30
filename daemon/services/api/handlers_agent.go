@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/agent"
 )
 
 // maxGoalLen bounds the agent session goal text to a sane size.
@@ -50,8 +52,14 @@ func (s *Server) handleAgentStartSession(w http.ResponseWriter, r *http.Request)
 		respondWithError(w, http.StatusBadRequest, "goal too long")
 		return
 	}
-	sess, err := s.agentSvc.StartSession(r.Context(), body.Goal)
+	ctx := agent.WithCallerPrincipal(r.Context(), AuthPrincipalFromContext(r.Context()))
+	sess, err := s.agentSvc.StartSession(ctx, body.Goal)
 	if err != nil {
+		if errors.Is(err, agent.ErrForbidden) {
+			setAuthNoCacheHeaders(w)
+			respondWithError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		respondWithError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -131,8 +139,14 @@ func (s *Server) handleAgentApprove(w http.ResponseWriter, r *http.Request) {
 		respondWithError(w, http.StatusBadRequest, "request body must include 'action_id' and 'approve'")
 		return
 	}
-	sess, err := s.agentSvc.ApproveAction(r.Context(), id, body.ActionID, body.Approve)
+	ctx := agent.WithCallerPrincipal(r.Context(), AuthPrincipalFromContext(r.Context()))
+	sess, err := s.agentSvc.ApproveAction(ctx, id, body.ActionID, body.Approve)
 	if err != nil {
+		if errors.Is(err, agent.ErrForbidden) {
+			setAuthNoCacheHeaders(w)
+			respondWithError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -189,8 +203,14 @@ func (s *Server) handleAgentSendMessage(w http.ResponseWriter, r *http.Request) 
 		respondWithError(w, http.StatusBadRequest, "request body must include a non-empty 'message'")
 		return
 	}
-	sess, err := s.agentSvc.SendMessage(r.Context(), id, body.Message)
+	ctx := agent.WithCallerPrincipal(r.Context(), AuthPrincipalFromContext(r.Context()))
+	sess, err := s.agentSvc.SendMessage(ctx, id, body.Message)
 	if err != nil {
+		if errors.Is(err, agent.ErrForbidden) {
+			setAuthNoCacheHeaders(w)
+			respondWithError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -233,7 +253,13 @@ func (s *Server) handleAgentConfirmPreference(w http.ResponseWriter, r *http.Req
 		respondJSON(w, http.StatusServiceUnavailable, dto.Response{Success: false, Message: "agent is disabled", Timestamp: time.Now()})
 		return
 	}
-	if err := s.agentSvc.ConfirmPreference(mux.Vars(r)["id"]); err != nil {
+	ctx := agent.WithCallerPrincipal(r.Context(), AuthPrincipalFromContext(r.Context()))
+	if err := s.agentSvc.ConfirmPreference(ctx, mux.Vars(r)["id"]); err != nil {
+		if errors.Is(err, agent.ErrForbidden) {
+			setAuthNoCacheHeaders(w)
+			respondWithError(w, http.StatusForbidden, err.Error())
+			return
+		}
 		respondWithError(w, http.StatusBadRequest, err.Error())
 		return
 	}

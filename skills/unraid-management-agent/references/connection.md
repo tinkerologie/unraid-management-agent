@@ -10,8 +10,13 @@ The agent serves MCP over two transports. Pick by client.
 Replace `<unraid-ip>` with the server's address (default port `8043`). The
 protocol is MCP `2025-06-18` via the official Go SDK.
 
-> **Authentication:** none by default. The agent is designed for a trusted LAN or
-> behind a VPN/reverse proxy. Do not assume an API key or auth header exists.
+> **Authentication:** optional by default (trusted LAN/VPN; network writes are
+> locked until a token is configured unless `ALLOW_UNAUTHENTICATED_WRITES=true`).
+> When legacy `API_TOKEN` or managed scoped API tokens (`uma_...`) are enabled,
+> send `Authorization: Bearer <token>`. Scoped tokens enforce `read_only`,
+> optional domain-scoped `operator`, or `admin` permissions across REST and HTTP
+> MCP (`/mcp` and `/mcp-stateless`). `/mcp/<connect-secret>` remains MCP-only.
+> Do not assume an API key or auth header exists unless the user says so.
 
 ## Streamable HTTP (recommended)
 

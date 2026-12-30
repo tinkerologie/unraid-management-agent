@@ -762,11 +762,11 @@ Claude Desktop.
 
 ### Authentication
 
-Set an API token to require `Authorization: Bearer <token>` on protected routes.
-The health endpoint and Swagger UI do not require a token.
-The optional MCP connect URL uses its path secret.
+Bearer authentication activates automatically whenever either the legacy `API_TOKEN` is set **or** at least one active (non-revoked, non-expired) managed scoped API token exists in `/boot/config/plugins/unraid-management-agent/tokens.json`.
+Protected routes require `Authorization: Bearer <token>`. The health endpoint (`GET /api/v1/health`) and Swagger UI (`/swagger/`) remain open.
+The optional MCP connect URL (`/mcp/<secret>`) uses its path secret for MCP only.
 
-Without a token, network clients can read data. The network write lock applies unless you enable **Allow Write Access Without a Token**:
+Without any configured token (neither `API_TOKEN` nor active managed tokens), network clients can read data. The network write lock applies dynamically unless you enable **Allow Write Access Without a Token**:
 
 - REST `POST`, `PUT`, `PATCH` and `DELETE` requests return `403 Forbidden` with
   `{"error": "Write access is disabled because no API token is configured. Set API_TOKEN in the plugin settings (or the API_TOKEN environment variable) and send it as 'Authorization: Bearer <token>'."}`
@@ -774,6 +774,21 @@ Without a token, network clients can read data. The network write lock applies u
 - Local MCP through `mcp-stdio` operates outside the network write lock.
 
 The lock permits `GET`, `HEAD`, and `OPTIONS` requests. It also permits WebSocket subscriptions and MCP read tools.
+
+#### Scoped Managed API Tokens (`tokens.json`)
+
+To issue least-privilege credentials per consumer (for example, `read_only` for Grafana/Prometheus, domain-scoped `operator` for Home Assistant, and `admin` for interactive maintenance), manage tokens via the admin-only REST API (`/api/v1/auth/tokens`) and inspect the active credential via `GET /api/v1/auth/me`:
+
+- **Bootstrap with legacy `API_TOKEN`:** Configure `API_TOKEN` first (implicit `admin`, `legacy: true`), then mint scoped `uma_...` tokens via `POST /api/v1/auth/tokens`. Once at least one active managed `admin` token exists, you may clear `API_TOKEN` or retain it as an emergency break-glass credential.
+- **Hashed persistence at rest:** Managed tokens are persisted atomically to `/boot/config/plugins/unraid-management-agent/tokens.json` (`0600`, tolerating FAT32 `Chmod` errors on `/boot`) as lowercase SHA-256 hex digests only — plaintext tokens are returned once on `201 Created` and never stored, logged, or included in diagnostics bundles.
+- **Roles & domains:**
+  - `read_only`: monitoring `GET`s, `/metrics`, `/api/v1/ws`, `/api/v1/auth/me`, and read-only MCP tools (denied `/api/v1/system/flash/backup`, `/api/v1/auth/tokens*`, and all mutations).
+  - `operator`: inherits `read_only` plus operational writes across all 15 canonical domains (`alerts`, `array`, `collectors`, `disks`, `docker`, `logs`, `notifications`, `scripts`, `services`, `settings`, `shares`, `system`, `ups`, `vm`, `watchdog`) or narrowed to an explicit `domains` allowlist. Always denied `admin`-only endpoints (`/api/v1/auth/tokens*`, flash backups, ADR 0007 `.plg` plugin lifecycle mutations, array slot assignment, and `PUT /api/v1/mcp/tool-policy`).
+  - `admin`: full access across all REST endpoints and MCP tools.
+- **Lockout protection:** `DELETE /api/v1/auth/tokens/{id}` refuses (`409 Conflict`) to revoke the last active non-expired `admin` token when no legacy `API_TOKEN` is configured.
+- **Corrupted store fails closed:** If `tokens.json` is malformed on disk, daemon startup fails closed rather than silently disabling authentication.
+
+See [REST API Authentication](../api/rest-api.md#authentication) and [ADR 0009](../adr/0009-scoped-api-tokens-and-rbac.md) for the complete endpoint reference and role/domain matrix.
 
 #### Allow write access without a token (not recommended)
 

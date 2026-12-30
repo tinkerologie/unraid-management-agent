@@ -65,3 +65,25 @@ func TestMCPVerifierRejectsPlaceholderWithoutTransportProof(t *testing.T) {
 		t.Fatalf("placeholder bearer returned %d: %s", response.Code, response.Body)
 	}
 }
+
+func TestMCPCredentialHelpersEdgeCases(t *testing.T) {
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/system", nil)
+	if got := withAuthPrincipal(r, nil); got != r {
+		t.Fatal("withAuthPrincipal(r, nil) must return original request")
+	}
+	if got := AuthPrincipalFromContext(nil); got != nil { //nolint:staticcheck // testing explicit nil context guard
+		t.Fatalf("AuthPrincipalFromContext(nil) = %+v, want nil", got)
+	}
+	if hasVerifiedCredential(nil) { //nolint:staticcheck // testing explicit nil context guard
+		t.Fatal("hasVerifiedCredential(nil) = true, want false")
+	}
+	if HasMCPRequestCredential(nil) {
+		t.Fatal("HasMCPRequestCredential(nil) = true, want false")
+	}
+	if got := MCPRequestPrincipal(nil); got != nil {
+		t.Fatalf("MCPRequestPrincipal(nil) = %+v, want nil", got)
+	}
+	if got := MCPRequestPrincipal(&auth.TokenInfo{Extra: map[string]any{"principal": "forged"}}); got != nil {
+		t.Fatalf("forged principal must return nil, got %+v", got)
+	}
+}

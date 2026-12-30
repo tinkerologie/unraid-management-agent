@@ -106,6 +106,32 @@ func TestRedact(t *testing.T) {
 			input: "connecting with password=secret to server",
 			want:  "connecting with password=[REDACTED] to server",
 		},
+		// Managed UMA API tokens (uma_ prefix)
+		{
+			name:  "standalone uma_ token",
+			input: "uma_abcdefghijklmnopqrstuvwxyz0123456789-_ABC", // pragma: allowlist secret
+			want:  "[REDACTED]",
+		},
+		{
+			name:  "standalone uma_ token ending with hyphen",
+			input: "failed auth for uma_AbCdEf0123456789_- in handler",
+			want:  "failed auth for [REDACTED] in handler",
+		},
+		{
+			name:  "uma_ token inside JSON string",
+			input: `{"token":"uma_AbCdEf0123456789-_XYZ"}`, // pragma: allowlist secret
+			want:  `{"token":"[REDACTED]"}`,
+		},
+		{
+			name:  "uma_ token in query parameter",
+			input: "GET /api/v1/auth/tokens/uma_secret_token-123",
+			want:  "GET /api/v1/auth/tokens/[REDACTED]",
+		},
+		{
+			name:  "numa_node identifier is not falsely redacted",
+			input: "cpu topology numa_node0=online numa_hit=42",
+			want:  "cpu topology numa_node0=online numa_hit=42",
+		},
 	}
 
 	for _, tt := range tests {

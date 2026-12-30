@@ -1181,6 +1181,229 @@
                 }
             }
         },
+        "/auth/me": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Returns the effective authorization principal (ID, name, role, optional operator domains, and legacy flag) for the presented bearer token. Requires authentication; returns 401 Unauthorized when unauthenticated.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Authentication"
+                ],
+                "summary": "Get current authenticated principal",
+                "responses": {
+                    "200": {
+                        "description": "Authenticated principal information",
+                        "schema": {
+                            "$ref": "#/definitions/dto.AuthMeResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/tokens": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Lists metadata for all managed API tokens along with whether the legacy API_TOKEN is configured. Never returns plaintext secrets or SHA-256 hashes. Requires an admin bearer token.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Authentication"
+                ],
+                "summary": "List managed API tokens",
+                "responses": {
+                    "200": {
+                        "description": "Managed API token metadata list",
+                        "schema": {
+                            "$ref": "#/definitions/dto.TokenListResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Admin bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Token store not initialized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Creates a new SHA-256 hashed managed API token with a role (read_only, operator, or admin), optional operator domain allowlist, and optional future expiration timestamp. Returns the plaintext uma_ token secret exactly once with 201 Created. Requires an admin bearer token.",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Authentication"
+                ],
+                "summary": "Create a scoped API token",
+                "parameters": [
+                    {
+                        "description": "Scoped token specification",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/dto.CreateTokenRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created token with one-time plaintext secret",
+                        "schema": {
+                            "$ref": "#/definitions/dto.CreateTokenResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid token request",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Admin bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "413": {
+                        "description": "Request body too large",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to persist API token",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Token store not initialized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/tokens/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Revokes a managed API token by ID. Returns 404 Not Found if the token ID is unknown and 409 Conflict if revoking it would remove the last active non-expired admin token while no legacy API_TOKEN is configured. Requires an admin bearer token.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "Authentication"
+                ],
+                "summary": "Revoke a managed API token",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Managed API token ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Token revoked successfully",
+                        "schema": {
+                            "$ref": "#/definitions/dto.RevokeTokenResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Invalid token ID",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "403": {
+                        "description": "Admin bearer API token required",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "404": {
+                        "description": "Token not found",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "409": {
+                        "description": "Cannot revoke the last active admin token without legacy API_TOKEN",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "500": {
+                        "description": "Failed to persist token revocation",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    },
+                    "503": {
+                        "description": "Token store not initialized",
+                        "schema": {
+                            "$ref": "#/definitions/dto.Response"
+                        }
+                    }
+                }
+            }
+        },
         "/capabilities": {
             "get": {
                 "description": "Read the capability snapshot for OS paths, binaries, and detected hardware. Hardware classes include hardware.psu, hardware.nic_optics, hardware.storage_topology, hardware.gpu, hardware.ups, hardware.nut, hardware.zfs, and hardware.fan_control. A result can include a state (present, absent, or unknown) and a detail that explains the result. The snapshot checked_at field gives the time of the check. The agent checks PSU inventory every 30 seconds and on USB or hwmon events. It checks other capabilities every 15 minutes. Use refresh=true to request a new check. The agent uses the cached snapshot if the previous check was less than 30 seconds ago. Automatic collectors follow the hardware state.",
@@ -8844,6 +9067,15 @@
                 "answer": {
                     "type": "string"
                 },
+                "auth_domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "auth_role": {
+                    "type": "string"
+                },
                 "ended_at": {
                     "type": "string"
                 },
@@ -9292,6 +9524,29 @@
                     }
                 },
                 "timestamp": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.AuthMeResponse": {
+            "type": "object",
+            "properties": {
+                "domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "id": {
+                    "type": "string"
+                },
+                "legacy": {
+                    "type": "boolean"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "role": {
                     "type": "string"
                 }
             }
@@ -10796,6 +11051,64 @@
                 "updates_available": {
                     "type": "integer",
                     "example": 2
+                }
+            }
+        },
+        "dto.CreateTokenRequest": {
+            "type": "object",
+            "properties": {
+                "domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "role": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.CreateTokenResponse": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "last_used_at": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "prefix": {
+                    "type": "string"
+                },
+                "revoked": {
+                    "type": "boolean"
+                },
+                "role": {
+                    "type": "string"
+                },
+                "token": {
+                    "type": "string"
                 }
             }
         },
@@ -15189,6 +15502,23 @@
                 }
             }
         },
+        "dto.RevokeTokenResponse": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string"
+                },
+                "success": {
+                    "type": "boolean"
+                },
+                "timestamp": {
+                    "type": "string"
+                },
+                "token": {
+                    "$ref": "#/definitions/dto.TokenInfo"
+                }
+            }
+        },
         "dto.RiskTier": {
             "type": "string",
             "enum": [
@@ -16785,6 +17115,55 @@
                 }
             }
         },
+        "dto.TokenInfo": {
+            "type": "object",
+            "properties": {
+                "created_at": {
+                    "type": "string"
+                },
+                "domains": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "last_used_at": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "prefix": {
+                    "type": "string"
+                },
+                "revoked": {
+                    "type": "boolean"
+                },
+                "role": {
+                    "type": "string"
+                }
+            }
+        },
+        "dto.TokenListResponse": {
+            "type": "object",
+            "properties": {
+                "legacy_api_token_configured": {
+                    "type": "boolean"
+                },
+                "tokens": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/dto.TokenInfo"
+                    }
+                }
+            }
+        },
         "dto.TuningInfo": {
             "type": "object",
             "properties": {
@@ -18373,7 +18752,7 @@
     },
     "securityDefinitions": {
         "BearerAuth": {
-            "description": "Bearer authentication is optional. To require it, set API_TOKEN. Send \"Bearer \u003ctoken\u003e\" on each protected request. The agent keeps /api/v1/health and /swagger/ open.",
+            "description": "Bearer authentication activates when legacy API_TOKEN is set or at least one active managed API token (uma_*) exists in tokens.json. Send \"Bearer \u003ctoken\u003e\" on each protected request. Legacy API_TOKEN grants implicit admin access; managed tokens enforce read_only, operator (with optional domain allowlist), or admin roles. The agent keeps /api/v1/health and /swagger/ open.",
             "type": "apiKey",
             "name": "Authorization",
             "in": "header"
@@ -18467,6 +18846,10 @@
         {
             "description": "System tuning endpoints (turbo boost, disk cache, inotify, NIC offloads, ring buffers)",
             "name": "Tuning"
+        },
+        {
+            "description": "Scoped multi-key API token management and current principal inspection (read_only, operator, admin)",
+            "name": "Authentication"
         }
     ]
 }

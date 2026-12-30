@@ -15,6 +15,8 @@ import (
 	"github.com/gorilla/mux"
 	"golang.org/x/time/rate"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 	"github.com/tinkerologie/unraid-management-agent/daemon/logger"
 )
 
@@ -66,6 +68,12 @@ func isAuthExempt(u *url.URL) bool {
 	return u.Path == healthPath || strings.HasPrefix(u.Path, swaggerPathPrefix)
 }
 
+// isAuthAPIPath reports whether the URL targets an /api/v1/auth/* endpoint
+// whose responses (including middleware-rejected 401/403) must carry no-store headers.
+func isAuthAPIPath(u *url.URL) bool {
+	return u != nil && strings.HasPrefix(u.Path, "/api/v1/auth/")
+}
+
 // isMCPPath reports whether the URL targets a Streamable HTTP MCP endpoint.
 func isMCPPath(u *url.URL) bool {
 	if u == nil {
@@ -107,6 +115,12 @@ func redactMCPPath(path string) string {
 	return path
 }
 
+// redactLogPath redacts both /mcp/<secret> segments and any standalone uma_ tokens
+// that a misconfigured client may accidentally include in a request URL path.
+func redactLogPath(path string) string {
+	return lib.Redact(redactMCPPath(path))
+}
+
 // mcpRejectionLogLimiter rate-limits info-level MCP rejection logs so a
 // misconfigured polling client cannot flood the log file.
 var mcpRejectionLogLimiter = rate.NewLimiter(rate.Every(5*time.Second), 5)
@@ -126,19 +140,28 @@ func logMCPRejection(category, method, path string) {
 // short-circuits OPTIONS. That matters because browsers do not send
 // Authorization on a preflight, so requiring it here would break legitimate
 // cross-origin clients.
-// authMiddlewareWithMCPSecret enforces Bearer token authentication when token
-// is non-empty, with an optional MCP-only connect secret. When mcpConnectSecret
-// is non-empty, requests to the exact path "/mcp/<mcpConnectSecret>" bypass the
-// bearer check on a constant-time match.
-func authMiddlewareWithMCPSecret(token, mcpConnectSecret string) mux.MiddlewareFunc {
+// authMiddlewareWithStore enforces bearer authentication whenever either the
+// legacy API_TOKEN is configured or the managed token store has at least one
+// active (non-revoked, non-expired) token. It attaches the verified
+// domain.AuthPrincipal to the request context for downstream RBAC and MCP layers.
+func authMiddlewareWithStore(token, mcpConnectSecret string, tokenStoreFn func() *domain.TokenStore) mux.MiddlewareFunc {
 	expected := []byte(strings.TrimSpace(token))
+	var expectedHash [sha256.Size]byte
+	if len(expected) > 0 {
+		expectedHash = sha256.Sum256(expected)
+	}
 	expectedSecret := []byte(strings.TrimSpace(mcpConnectSecret))
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL != nil && strings.HasPrefix(r.URL.Path, "/mcp/") && r.URL.Path != "/mcp/" {
 				if isMCPConnectSecretExempt(r.URL, expectedSecret) {
-					next.ServeHTTP(w, markVerifiedCredential(r))
+					principal := &domain.AuthPrincipal{
+						Role:   domain.AuthRoleAdmin,
+						Legacy: true,
+						Source: domain.AuthSourceMCPConnectSecret,
+					}
+					next.ServeHTTP(w, withAuthPrincipal(r, principal))
 					return
 				}
 				RecordMCPConnectionEvent("not_found")
@@ -147,7 +170,12 @@ func authMiddlewareWithMCPSecret(token, mcpConnectSecret string) mux.MiddlewareF
 				return
 			}
 
-			if len(expected) == 0 {
+			var store *domain.TokenStore
+			if tokenStoreFn != nil {
+				store = tokenStoreFn()
+			}
+			authActive := len(expected) > 0 || (store != nil && store.HasActiveTokens())
+			if !authActive {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -158,23 +186,38 @@ func authMiddlewareWithMCPSecret(token, mcpConnectSecret string) mux.MiddlewareF
 			}
 
 			presented := bearerToken(r)
-			// ConstantTimeCompare returns 0 for unequal lengths, so a length
-			// mismatch is rejected without leaking timing information about
-			// the token's contents.
-			if subtle.ConstantTimeCompare([]byte(presented), expected) != 1 {
-				safePath := redactMCPPath(r.URL.Path)
-				if isMCPPath(r.URL) {
-					RecordMCPConnectionEvent("auth_rejected")
-					logMCPRejection("auth", r.Method, safePath)
-				} else {
-					logger.Debug("Rejected unauthenticated request: %s %s", r.Method, safePath)
+			if len(expected) > 0 && presented != "" {
+				presentedHash := sha256.Sum256([]byte(presented))
+				if subtle.ConstantTimeCompare(presentedHash[:], expectedHash[:]) == 1 {
+					principal := &domain.AuthPrincipal{
+						Role:   domain.AuthRoleAdmin,
+						Legacy: true,
+						Source: domain.AuthSourceLegacyAPIToken,
+					}
+					next.ServeHTTP(w, withAuthPrincipal(r, principal))
+					return
 				}
-				w.Header().Set("WWW-Authenticate", `Bearer realm="unraid-management-agent"`)
-				respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
-				return
 			}
 
-			next.ServeHTTP(w, markVerifiedCredential(r))
+			if store != nil && presented != "" {
+				if principal, ok := store.Authenticate(presented); ok {
+					next.ServeHTTP(w, withAuthPrincipal(r, principal))
+					return
+				}
+			}
+
+			safePath := redactLogPath(r.URL.Path)
+			if isMCPPath(r.URL) {
+				RecordMCPConnectionEvent("auth_rejected")
+				logMCPRejection("auth", r.Method, safePath)
+			} else {
+				logger.Debug("Rejected unauthenticated request: %s %s", r.Method, safePath)
+			}
+			if isAuthAPIPath(r.URL) {
+				setAuthNoCacheHeaders(w)
+			}
+			w.Header().Set("WWW-Authenticate", authWWWAuthenticateHeader)
+			respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "Unauthorized"})
 		})
 	}
 }
@@ -232,7 +275,7 @@ func loggingMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		logger.Debug("%s %s %d %v", r.Method, redactMCPPath(r.URL.Path), rec.status, time.Since(start))
+		logger.Debug("%s %s %d %v", r.Method, redactLogPath(r.URL.Path), rec.status, time.Since(start))
 	})
 }
 
@@ -382,7 +425,7 @@ func rateLimitMiddleware(p *perClientRateLimiter) mux.MiddlewareFunc {
 			if !p.allow(key) {
 				// Log rejections so clients hitting the limit are diagnosable;
 				// rate-limited requests short-circuit before loggingMiddleware.
-				logger.Debug("Rate limit exceeded for client %s: %s %s", key, r.Method, redactMCPPath(r.URL.Path))
+				logger.Debug("Rate limit exceeded for client %s: %s %s", key, r.Method, redactLogPath(r.URL.Path))
 				http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 				return
 			}
@@ -396,19 +439,23 @@ const writesLockedMessage = "Write access is disabled because no API token is co
 	"Set API_TOKEN in the plugin settings (or the API_TOKEN environment variable) " +
 	"and send it as 'Authorization: Bearer <token>'."
 
-// writeLockMiddleware refuses state-changing requests while writesLocked is
-// true, i.e. no API token is configured and the opt-out is off (#245). Safe
-// methods pass, so monitoring clients keep working. MCP paths pass because
+// writeLockMiddlewareDynamic evaluates isLocked per request so creating or
+// revoking managed tokens updates network write-lock behavior immediately.
+// Safe methods pass, so monitoring clients keep working. MCP paths pass because
 // every MCP message is a POST; the MCP server locks its write tools instead.
-func writeLockMiddleware(writesLocked bool) mux.MiddlewareFunc {
+func writeLockMiddlewareDynamic(isLocked func() bool) mux.MiddlewareFunc {
 	return func(next http.Handler) http.Handler {
-		if !writesLocked {
-			return next
-		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions || isMCPPath(r.URL) {
 				next.ServeHTTP(w, r)
 				return
+			}
+			if isLocked == nil || !isLocked() {
+				next.ServeHTTP(w, r)
+				return
+			}
+			if isAuthAPIPath(r.URL) {
+				setAuthNoCacheHeaders(w)
 			}
 			respondJSON(w, http.StatusForbidden, map[string]string{"error": writesLockedMessage})
 		})

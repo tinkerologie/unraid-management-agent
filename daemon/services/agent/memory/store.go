@@ -129,6 +129,18 @@ func (s *Store) ListPreferences() []dto.AgentPreference {
 	return out
 }
 
+// GetPreference returns a single preference by ID.
+func (s *Store) GetPreference(id string) (dto.AgentPreference, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, p := range s.preferences {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return dto.AgentPreference{}, false
+}
+
 // ConfirmPreference flips a pending preference to active.
 func (s *Store) ConfirmPreference(id string) error {
 	s.mu.Lock()

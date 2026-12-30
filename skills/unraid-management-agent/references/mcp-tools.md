@@ -10,6 +10,15 @@ Tool names are exact. Do not invent or alias them.
 
 > Counts: 163 tools + 5 resources + 6 prompts. Resources and prompts are listed
 > in `diagnostics.md`.
+>
+> **Scoped API token RBAC (HTTP MCP):** When authenticating to `/mcp` or
+> `/mcp-stateless` with a managed `uma_...` token, `tools/list` and `tools/call`
+> enforce `read_only`, optional domain-scoped `operator`, or `admin` roles
+> (composed as the most-restrictive intersection with `--read-only` and tool
+> policies). Plugin lifecycle mutations (`install_plugin`, `update_plugin`,
+> `update_all_plugins`, `remove_plugin`, `cancel_plugin_operation`) and
+> `backup_flash_drive` require `admin`. API token CRUD is strictly REST-only
+> (`/api/v1/auth/tokens*`).
 
 ---
 
