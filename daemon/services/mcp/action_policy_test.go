@@ -1,10 +1,13 @@
 package mcp
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
+	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/api"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
@@ -67,9 +70,63 @@ func TestAutomatedActionsFollowControlToolPolicy(t *testing.T) {
 	open := setupActionPolicyServer(t, nil)
 	csOpen, cleanupOpen := connectClientToServer(t, open)
 	defer cleanupOpen()
+	calls = append(calls, struct {
+		tool string
+		args map[string]any
+	}{"create_alert_rule", map[string]any{"id": "r3", "name": "r3", "expression": "CPU > 90", "channels": []string{"unraid"}}})
 	for _, tc := range calls {
 		if _, text := callToolJSON(t, csOpen, tc.tool, tc.args); strings.Contains(text, "tool access policy") {
 			t.Errorf("%s %v was blocked with default policies: %s", tc.tool, tc.args, text)
 		}
+	}
+	for _, id := range []string{"r1", "r2", "r3", "tmpl-array-fill"} {
+		if _, err := open.alertStore.GetRule(id); err != nil {
+			t.Errorf("allowed alert rule %s was not saved: %v", id, err)
+		}
+	}
+	if _, err := open.watchdogStore.GetCheck("hc1"); err != nil {
+		t.Errorf("allowed health check was not saved: %v", err)
+	}
+}
+
+// A check saved before the policy was restricted can still restart a container
+// when its probe fails, so running it by hand must honor the policy too.
+func TestRunHealthCheckFollowsControlToolPolicy(t *testing.T) {
+	// The probe succeeds, so an allowed run never reaches Docker.
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer target.Close()
+
+	tests := []struct {
+		name    string
+		policy  domain.ToolPolicyValue
+		onFail  string
+		blocked bool
+	}{
+		{"hidden", domain.PolicyHidden, "restart_container:uma-test-missing", true},
+		{"read only", domain.PolicyReadOnly, "restart_container:uma-test-missing", true},
+		{"ask", domain.PolicyAsk, "restart_container:uma-test-missing", true},
+		{"allow", domain.PolicyAllow, "restart_container:uma-test-missing", false},
+		{"default", domain.PolicyDefault, "restart_container:uma-test-missing", false},
+		{"hidden without container action", domain.PolicyHidden, "notify", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := setupActionPolicyServer(t, map[string]domain.ToolPolicyValue{"container_action": tc.policy})
+			check := dto.HealthCheck{
+				ID: "saved", Name: "saved", Type: dto.HealthCheckHTTP, Target: target.URL,
+				IntervalSeconds: 60, TimeoutSeconds: 5, SuccessCode: http.StatusOK, OnFail: tc.onFail,
+			}
+			if err := server.watchdogStore.CreateCheck(check); err != nil {
+				t.Fatalf("save health check: %v", err)
+			}
+			cs, cleanup := connectClientToServer(t, server)
+			defer cleanup()
+
+			_, text := callToolJSON(t, cs, "run_health_check", map[string]any{"check_id": "saved"})
+			probed := len(server.watchdogRunner.GetStatuses()) > 0
+			if got := strings.Contains(text, "tool access policy"); got != tc.blocked || probed == tc.blocked {
+				t.Errorf("blocked=%v probed=%v, want blocked=%v: %s", got, probed, tc.blocked, text)
+			}
+		})
 	}
 }

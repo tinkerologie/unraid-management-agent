@@ -422,6 +422,8 @@ export MQTT_USE_TLS=true
 
 The daemon defaults to QoS 0 and retains telemetry and discovery payloads. Use `MQTT_QOS` and `MQTT_RETAIN` to change those defaults. `POST /api/v1/mqtt/publish` accepts `qos` (0 to 2) and `retained` for a single message, and uses the defaults when they are omitted. Availability is always retained, notification events are never retained, and retained deletions use QoS 1. Cleanup of a legacy ZFS pool payload on an enabled aggregate path uses QoS 0 so a reconnect cannot replay a stale deletion over the aggregate's new state.
 
+Publish commands without the retain flag. The agent ignores retained messages on its command topics, because the broker would replay them on every reconnect.
+
 ### Clean Session
 
 `clean_session: false` keeps the broker session between connections. The agent still connects with a clean session whenever it has to remove outdated retained records, for example when commands or individual telemetry topics are disabled. The log then shows `configured clean_session=false overridden`.

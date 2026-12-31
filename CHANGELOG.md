@@ -79,8 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Fix a daemon crash when fan curves start after `PUT /fans/config` was sent without `poll_interval_seconds`: the stored interval of 0 made `time.NewTicker` panic. The curve loop now falls back to 5 seconds.
-- Remove the parentheses from a comment in the default `config.cfg` written by the plg. PHP's `parse_ini_file` rejected the whole file because of them, so the settings page read every key, the API token included, as unset. The installer also repairs that comment in an existing `config.cfg` on upgrade.
-
+- Remove the parentheses from a comment in the default `config.cfg` written by the plg. PHP's `parse_ini_file` rejected the whole file because of them, so the settings page read every key, the API token included, as unset. The installer also repairs that comment, in its current and 2025 wording, in an existing `config.cfg` on upgrade.
 - Close gaps found in a post-merge review of the unreleased features:
 
   - **Scoped API tokens (#464, #465, #466, #467)**: Publishing to the agent's own `cmd/*` MQTT topics and reading unredacted container secrets over MCP (`include_secrets`) now need the `admin` role. WebSocket and SSE log streams close once their token is revoked or expires. Authentication stays on after the last token expires instead of opening the API. `last_used_at` is written to flash at most hourly.
@@ -110,9 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reject `$` and backticks in values written to `ident.cfg` and share `.cfg` files. Unraid's rc scripts load `ident.cfg` with `source`, so such a value ran as a root shell command.
 - Escape the snapshot name and description in the libvirt snapshot XML, so caller text can no longer add elements such as an external memory file path.
-- Ignore retained MQTT command messages. The broker replays them on every reconnect, so one retained `cmd/system/shutdown` shut the server down again and again.
+- Ignore retained MQTT command messages. The broker replays them on every reconnect, so one retained `cmd/system/shutdown` shut the server down again and again. The agent logs a warning when it drops one.
 - Redact Discord, Slack, Teams and Telegram webhook credentials carried in the URL path, and Teams workflow `sig` signatures, from log lines in the diagnostics bundle.
-- MCP `create_alert_rule`, `enable_alert_template` and `create_health_check` now refuse a container or VM action while `container_action` or `vm_action` is hidden, read-only or set to ask by tool policy.
+- MCP `create_alert_rule`, `enable_alert_template`, `create_health_check` and `run_health_check` now refuse a container or VM action while `container_action` or `vm_action` is hidden, read-only or set to ask by tool policy.
 
 ## [2026.12.03] - 2026-12-18
 

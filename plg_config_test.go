@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -47,5 +49,39 @@ func TestCORSOriginDisabledByDefault(t *testing.T) {
 	}
 	if c.CORSOrigin != "" {
 		t.Errorf("default CORS_ORIGIN = %q, want empty (no Access-Control-Allow-Origin header)", c.CORSOrigin)
+	}
+}
+
+// The installer must repair every default comment that shipped with
+// parentheses, and leave the rest of the user's config.cfg alone.
+func TestPlgInstallerRepairsConfigComments(t *testing.T) {
+	plg, err := os.ReadFile("unraid-management-agent.plg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repair string
+	for line := range strings.SplitSeq(string(plg), "\n") {
+		if strings.HasPrefix(line, "sed -i ") && strings.Contains(line, "/config.cfg") {
+			repair = strings.Replace(line, "sed -i ", "sed ", 1)
+		}
+	}
+	if repair == "" {
+		t.Fatal("config.cfg repair command not found in the plg")
+	}
+
+	dir := t.TempDir()
+	in := "# Collection Intervals (seconds)\n# Collection intervals (seconds) - Power-optimized defaults\nAPI_TOKEN='a (b) c'\n"
+	want := "# Collection intervals in seconds\n# Collection intervals in seconds - Power-optimized defaults\nAPI_TOKEN='a (b) c'\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.cfg"), []byte(in), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-c", repair) // #nosec G204 -- command comes from the repository's own plg
+	cmd.Env = append(os.Environ(), "CONFIG_DIR="+dir)
+	got, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("repair command failed: %v", err)
+	}
+	if string(got) != want {
+		t.Errorf("repaired config = %q, want %q", got, want)
 	}
 }

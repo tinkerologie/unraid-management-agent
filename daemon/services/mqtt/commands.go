@@ -50,6 +50,7 @@ func (c *Client) handleCommand(msg pahomqtt.Message) {
 	// The broker replays a retained message on every reconnect; a command
 	// must act once, when it is sent.
 	if msg.Retained() {
+		logger.Warning("MQTT: Ignored a retained command message; publish commands without the retain flag")
 		return
 	}
 	defer func() {

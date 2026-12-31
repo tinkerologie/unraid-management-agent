@@ -7,6 +7,7 @@ import (
 
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/services/alerting"
+	"github.com/tinkerologie/unraid-management-agent/daemon/services/watchdog"
 )
 
 // ToolPolicyStore aliases domain.ToolPolicyStore.
@@ -42,4 +43,10 @@ func (s *Server) alertActionsDenied(channels []string) *mcp.CallToolResult {
 		}
 	}
 	return nil
+}
+
+// onFailActionDenied applies automatedActionDenied to a health check's on_fail action.
+func (s *Server) onFailActionDenied(onFail string) *mcp.CallToolResult {
+	dom, _, _ := watchdog.OnFailRequiredDomain(onFail)
+	return s.automatedActionDenied(dom)
 }

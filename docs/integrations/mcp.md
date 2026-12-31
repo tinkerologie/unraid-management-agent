@@ -1113,6 +1113,12 @@ The agent supports fine-grained, per-tool access policy configuration to control
 4. **Configured Per-Tool Policy**: Explicit policy configured for that tool (`read_only`, `allow`, `ask`).
 5. **Default**: Standard plugin behavior.
 
+### Automated actions
+
+An alert `action://` channel or a health check `on_fail: restart_container:<id>` runs later with nobody there to confirm it.
+While `container_action` (for containers) or `vm_action` (for VMs) is `hidden`, `read_only`, or `ask`, the agent refuses such an action in `create_alert_rule`, `enable_alert_template`, `create_health_check`, and `run_health_check`.
+Rules and checks saved earlier keep running on their schedule. Delete them to stop their actions.
+
 ### Configuration Methods
 
 #### 1. Unraid WebUI

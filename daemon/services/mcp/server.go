@@ -2903,8 +2903,7 @@ func (s *Server) registerWatchdogTools() {
 		if denied := checkWatchdogOnFailMCP(req, args.OnFail); denied != nil {
 			return denied, nil, nil
 		}
-		onFailDomain, _, _ := watchdog.OnFailRequiredDomain(args.OnFail)
-		if denied := s.automatedActionDenied(onFailDomain); denied != nil {
+		if denied := s.onFailActionDenied(args.OnFail); denied != nil {
 			return denied, nil, nil
 		}
 		checkType := dto.HealthCheckType(args.Type)
@@ -2992,6 +2991,9 @@ func (s *Server) registerWatchdogTools() {
 		}
 		if savedCheck != nil {
 			if denied := checkWatchdogOnFailMCP(req, savedCheck.OnFail); denied != nil {
+				return denied, nil, nil
+			}
+			if denied := s.onFailActionDenied(savedCheck.OnFail); denied != nil {
 				return denied, nil, nil
 			}
 		}
