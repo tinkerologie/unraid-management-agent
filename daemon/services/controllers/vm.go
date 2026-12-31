@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/xml"
 	"fmt"
 	"net/url"
 	"strings"
@@ -237,6 +238,22 @@ func (vc *VMController) ForceStop(vmName string) error {
 	return nil
 }
 
+// snapshotXML builds the libvirt snapshot request for a name and an optional description.
+// Both values come from the API caller, so they are escaped as XML text.
+func snapshotXML(name, description string) string {
+	var b strings.Builder
+	b.WriteString("<domainsnapshot><name>")
+	_ = xml.EscapeText(&b, []byte(name)) // a strings.Builder write cannot fail
+	b.WriteString("</name>")
+	if description != "" {
+		b.WriteString("<description>")
+		_ = xml.EscapeText(&b, []byte(description))
+		b.WriteString("</description>")
+	}
+	b.WriteString("</domainsnapshot>")
+	return b.String()
+}
+
 // CreateSnapshot creates a snapshot of a virtual machine using the libvirt API.
 func (vc *VMController) CreateSnapshot(vmName, snapshotName, description string) error {
 	logger.Info("Creating snapshot '%s' for VM: %s", snapshotName, vmName)
@@ -247,13 +264,7 @@ func (vc *VMController) CreateSnapshot(vmName, snapshotName, description string)
 	}
 	defer l.Disconnect() //nolint:errcheck
 
-	// Build snapshot XML
-	descXML := ""
-	if description != "" {
-		descXML = fmt.Sprintf("<description>%s</description>", description)
-	}
-
-	xmlDesc := fmt.Sprintf(`<domainsnapshot><name>%s</name>%s</domainsnapshot>`, snapshotName, descXML)
+	xmlDesc := snapshotXML(snapshotName, description)
 
 	// Create the snapshot (flags=0 for default behavior)
 	_, err = l.DomainSnapshotCreateXML(domain, xmlDesc, 0)

@@ -30,7 +30,8 @@ var (
 	passwordPattern  = regexp.MustCompile(`(?i)(password\s*[=:]\s*)(\S+)`)
 	bearerPattern    = regexp.MustCompile(`(?i)(Bearer\s+)(\S+)`)
 	shoutrrrPattern  = regexp.MustCompile(`(?i)((?:ntfy|gotify|discord|slack|telegram|pushover|smtp|teams|matrix|generic)://)([^\s]+)`)
-	webhookPattern   = regexp.MustCompile(`(?i)(https?://[^\s]*?(?:/webhook/|[?&]token=|[?&]key=))([^\s&]+)`)
+	webhookPattern   = regexp.MustCompile(`(?i)(https?://[^\s]*?(?:/webhook[^/\s]*/|api\.telegram\.org(?::\d+)?/bot|hooks\.slack\.com(?::\d+)?/services/))([^\s&]+)`)
+	queryCredPattern = regexp.MustCompile(`(?i)([?&](?:token|key|sig)=)([^\s&]+)`)
 	csrfTokenPattern = regexp.MustCompile(`(?i)(csrf_token\s*[=:]\s*)(\S+)`)
 	umaTokenPattern  = regexp.MustCompile(`\buma_[A-Za-z0-9_-]+`)
 )
@@ -45,6 +46,7 @@ func Redact(value string) string {
 	value = bearerPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = shoutrrrPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = webhookPattern.ReplaceAllString(value, "${1}[REDACTED]")
+	value = queryCredPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = csrfTokenPattern.ReplaceAllString(value, "${1}[REDACTED]")
 	value = umaTokenPattern.ReplaceAllString(value, "[REDACTED]")
 

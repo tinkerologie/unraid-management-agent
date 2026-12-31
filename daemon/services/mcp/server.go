@@ -2679,6 +2679,9 @@ func (s *Server) registerAlertingTools() {
 		if denied := checkAlertChannelsMCP(req, args.Channels); denied != nil {
 			return denied, nil, nil
 		}
+		if denied := s.alertActionsDenied(args.Channels); denied != nil {
+			return denied, nil, nil
+		}
 
 		rule := dto.AlertRule{
 			ID:              args.ID,
@@ -2808,6 +2811,9 @@ func (s *Server) registerAlertingTools() {
 		if denied := checkAlertChannelsMCP(req, rule.Channels); denied != nil {
 			return denied, nil, nil
 		}
+		if denied := s.alertActionsDenied(rule.Channels); denied != nil {
+			return denied, nil, nil
+		}
 
 		// Idempotent upsert: update if rule already exists, otherwise create.
 		if existing, err := s.alertStore.GetRule(rule.ID); err == nil {
@@ -2897,6 +2903,9 @@ func (s *Server) registerWatchdogTools() {
 		if denied := checkWatchdogOnFailMCP(req, args.OnFail); denied != nil {
 			return denied, nil, nil
 		}
+		if denied := s.onFailActionDenied(args.OnFail); denied != nil {
+			return denied, nil, nil
+		}
 		checkType := dto.HealthCheckType(args.Type)
 		if checkType != dto.HealthCheckHTTP && checkType != dto.HealthCheckTCP && checkType != dto.HealthCheckContainer {
 			return textResult("type must be http, tcp, or container"), nil, nil
@@ -2982,6 +2991,9 @@ func (s *Server) registerWatchdogTools() {
 		}
 		if savedCheck != nil {
 			if denied := checkWatchdogOnFailMCP(req, savedCheck.OnFail); denied != nil {
+				return denied, nil, nil
+			}
+			if denied := s.onFailActionDenied(savedCheck.OnFail); denied != nil {
 				return denied, nil, nil
 			}
 		}

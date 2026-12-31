@@ -129,7 +129,7 @@ ENABLE_CORS="yes"
 # manual uses the intervals below
 COLLECTION_MODE="dynamic"
 
-# Collection intervals (seconds) - Power-optimized defaults
+# Collection intervals in seconds - Power-optimized defaults
 # Higher intervals reduce CPU wakeups and power consumption
 # Set any interval to 0 to disable that collector
 INTERVAL_SYSTEM="15"
@@ -170,6 +170,10 @@ INTERVAL_MOVER="30"
 PLUGIN_NAME="unraid-management-agent"
 CONFIG_DIR="/boot/config/plugins/${PLUGIN_NAME}"
 INSTALL_DIR="/usr/local/emhttp/plugins/${PLUGIN_NAME}"
+
+# Earlier versions wrote this comment with parentheses, which makes PHP's
+# parse_ini_file reject the whole config.cfg. Repair it on upgrade.
+sed -i 's/^# Collection [Ii]ntervals (seconds)/# Collection intervals in seconds/' "${CONFIG_DIR}/config.cfg" 2>/dev/null
 
 # Find the downloaded bundle and extract version from filename
 BUNDLE=$(ls ${CONFIG_DIR}/${PLUGIN_NAME}-*.tgz 2>/dev/null | sort -V | tail -n 1)

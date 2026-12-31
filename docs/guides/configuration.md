@@ -276,19 +276,19 @@ while the hardware is present. To keep a fixed interval, choose it (or
    PORT=8043
    DEBUG=false
 
-   # Bind the API server to a specific IP (empty = all interfaces).
+   # Bind the API server to a specific IP, or leave empty for all interfaces.
    # Handy on multi-VLAN systems so Home Assistant connects via the right network.
    BIND_ADDRESS=192.168.40.10
 
-   # Block all state-changing MCP tools (AI agents can only read)
+   # Block all state-changing MCP tools so AI agents can only read
    READ_ONLY=false
 
-   # Per-tool MCP access policies (comma-separated tool=policy pairs)
+   # Per-tool MCP access policies, comma separated. Join tool and policy with an equals sign
    # Options: default, hidden, read_only, allow, ask
    TOOL_POLICY=""
 
-   # Require "Authorization: Bearer <token>" on the API and /mcp.
-   # Empty (the default) leaves the API unauthenticated.
+   # Require an Authorization Bearer token on the API and /mcp.
+   # Empty, the default, leaves the API unauthenticated.
    API_TOKEN=
 
    # MQTT Settings
@@ -299,7 +299,7 @@ while the hardware is present. To keep a fixed interval, choose it (or
    MQTT_PASSWORD=your_password
    MQTT_TOPIC_PREFIX=unraid
 
-   # Collection Intervals (seconds)
+   # Collection intervals in seconds
    INTERVAL_SYSTEM=5
    INTERVAL_ARRAY=10
    INTERVAL_DISK=30
@@ -696,6 +696,13 @@ grep DEBUG /var/log/unraid-management-agent.log
 ## Security
 
 ### Network Security
+
+#### Cross-origin browser access (CORS)
+
+By default the agent sends no `Access-Control-Allow-Origin` header, so a web page on another
+origin cannot read its API responses. To allow one browser client, set its exact origin as
+`cors_origin` in `config.yml` or as the `CORS_ORIGIN` environment variable, for example
+`https://dashboard.example.com`. Clients that are not browsers are unaffected.
 
 #### WAN IP lookup
 
