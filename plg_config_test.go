@@ -2,12 +2,13 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/alecthomas/kong"
+
+	"github.com/tinkerologie/unraid-management-agent/daemon/lib"
 )
 
 // PHP's parse_ini_file rejects the whole file when a line without "=" (such
@@ -75,13 +76,12 @@ func TestPlgInstallerRepairsConfigComments(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "config.cfg"), []byte(in), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "-c", repair) // #nosec G204 -- command comes from the repository's own plg
-	cmd.Env = append(os.Environ(), "CONFIG_DIR="+dir)
-	got, err := cmd.Output()
+	t.Setenv("CONFIG_DIR", dir)
+	got, err := lib.ExecCommandOutput("bash", "-c", repair)
 	if err != nil {
 		t.Fatalf("repair command failed: %v", err)
 	}
-	if string(got) != want {
+	if got != want {
 		t.Errorf("repaired config = %q, want %q", got, want)
 	}
 }
