@@ -72,7 +72,7 @@ var cli struct {
 	ToolPolicy string `default:"" env:"TOOL_POLICY" help:"comma-separated list of tool=policy entries (e.g. array_action=hidden,system_reboot=ask)"`
 
 	// CORS
-	CORSOrigin string `default:"*" env:"CORS_ORIGIN" help:"Access-Control-Allow-Origin value (default: *)"`
+	CORSOrigin string `default:"" env:"CORS_ORIGIN" help:"Access-Control-Allow-Origin value (empty = no CORS headers, so browsers block cross-origin reads)"`
 
 	// API token - when set, requests must present "Authorization: Bearer <token>",
 	// except the health endpoint and the Swagger UI. Prefer API_TOKEN or the config

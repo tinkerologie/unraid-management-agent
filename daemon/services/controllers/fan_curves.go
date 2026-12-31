@@ -186,6 +186,11 @@ func (e *FanCurveEngine) Start(interval time.Duration) {
 	e.running = true
 	e.mu.Unlock()
 
+	// A config saved without poll_interval_seconds holds 0, and time.NewTicker
+	// panics on a non-positive interval. Fall back to the config default.
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
 	go e.loop(ctx, interval)
 }
 

@@ -65,7 +65,9 @@ func validateBootConfigValue(field, value string) error {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
 			return fmt.Errorf("%w: %s contains disallowed control character", ErrInvalidBootConfigValue, field)
 		}
-		if r == '"' || r == '\\' {
+		// Unraid's rc scripts load these files with `source`, so $ and ` would
+		// run as shell inside the double quotes.
+		if r == '"' || r == '\\' || r == '$' || r == '`' {
 			return fmt.Errorf("%w: %s contains disallowed character %q", ErrInvalidBootConfigValue, field, r)
 		}
 	}

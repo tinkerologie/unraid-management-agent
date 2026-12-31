@@ -770,3 +770,13 @@ func TestNotificationEventsCanPublishWithoutStatus(t *testing.T) {
 		t.Fatalf("unexpected notification publications: %v", got)
 	}
 }
+
+// A retained command is replayed by the broker on every reconnect, so a stray
+// retained shutdown would repeat forever.
+func TestRetainedCommandIsIgnored(t *testing.T) {
+	command := &commandProbe{retainedFixtureMessage: retainedFixtureMessage{topic: "unraid/cmd/system/fixture-only", retained: true}}
+	NewClient(DefaultConfig(), "tower", "test", nil).handleCommand(command)
+	if command.inspected {
+		t.Fatal("retained command reached dispatch")
+	}
+}

@@ -2679,6 +2679,9 @@ func (s *Server) registerAlertingTools() {
 		if denied := checkAlertChannelsMCP(req, args.Channels); denied != nil {
 			return denied, nil, nil
 		}
+		if denied := s.alertActionsDenied(args.Channels); denied != nil {
+			return denied, nil, nil
+		}
 
 		rule := dto.AlertRule{
 			ID:              args.ID,
@@ -2808,6 +2811,9 @@ func (s *Server) registerAlertingTools() {
 		if denied := checkAlertChannelsMCP(req, rule.Channels); denied != nil {
 			return denied, nil, nil
 		}
+		if denied := s.alertActionsDenied(rule.Channels); denied != nil {
+			return denied, nil, nil
+		}
 
 		// Idempotent upsert: update if rule already exists, otherwise create.
 		if existing, err := s.alertStore.GetRule(rule.ID); err == nil {
@@ -2895,6 +2901,10 @@ func (s *Server) registerWatchdogTools() {
 			return textResult("id, name, type, and target are required"), nil, nil
 		}
 		if denied := checkWatchdogOnFailMCP(req, args.OnFail); denied != nil {
+			return denied, nil, nil
+		}
+		onFailDomain, _, _ := watchdog.OnFailRequiredDomain(args.OnFail)
+		if denied := s.automatedActionDenied(onFailDomain); denied != nil {
 			return denied, nil, nil
 		}
 		checkType := dto.HealthCheckType(args.Type)
