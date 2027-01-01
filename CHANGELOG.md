@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2027.01.00] - 2027-01-01
+
 ### Added
 
 - Add scoped multi-key API tokens and role-based access control (`read_only`, domain-scoped `operator`, `admin`) across REST, WebSocket, and HTTP MCP (#446, #447, #448, #449):
