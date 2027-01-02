@@ -560,14 +560,16 @@ func TestSMARTProvider_ReleaseCallerPreservesStuckInflightGuard(t *testing.T) {
 	clock := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 	stuck := make(chan struct{})
 	release := sync.OnceFunc(func() { close(stuck) })
-	defer release()
 
 	runner := &fakeSmartctl{
 		outputs:  map[string]string{"sdb": readSmartctlFixture(t, "scsi.json")},
 		inflight: map[string]chan struct{}{"sdb": stuck},
 	}
 	provider := newTestCache(t, runner, &clock)
-	defer provider.Close()
+	defer func() {
+		release()
+		provider.Close()
+	}()
 
 	// ZFS is the sole caller for sdb; smartctl returns but the OS process stays stuck.
 	provider.LookupDriveHealth(context.Background(), SMARTCallerZFS, refs("sdb"))
