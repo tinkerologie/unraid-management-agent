@@ -2,6 +2,7 @@ package collectors
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -26,11 +27,12 @@ type ZFSCollector struct {
 
 	// sysRoot and devRoot locate sysfs and /dev for resolving pool members to
 	// disks, disksIni is Unraid's disks.ini (spin states), and driveHealth
-	// caches the disks' SMART data (nil disables it).
+	// provides shared SMART data (nil disables it).
 	sysRoot     string
 	devRoot     string
 	disksIni    string
-	driveHealth *driveHealthCache
+	driveHealth *SMARTProvider
+	sharedSMART bool
 }
 
 // NewZFSCollector creates a new ZFS collector
@@ -41,14 +43,20 @@ func NewZFSCollector(ctx *domain.Context) *ZFSCollector {
 		sysRoot:     "/sys",
 		devRoot:     "/dev",
 		disksIni:    constants.DisksIni,
-		driveHealth: newDriveHealthCache(),
+		driveHealth: NewSMARTProvider(),
 	}
 	c.driveHealth.spinStates = func() map[string]bool { return unraidSpinStates(c.disksIni) }
 	return c
 }
 
-// collect gathers all ZFS data and publishes events
-func (c *ZFSCollector) collect() {
+// SetSMARTProvider injects a shared SMARTProvider owned above the collector.
+func (c *ZFSCollector) SetSMARTProvider(provider *SMARTProvider) {
+	c.driveHealth = provider
+	c.sharedSMART = provider != nil
+}
+
+// collectWithContext gathers all ZFS data honoring ctx and publishes events
+func (c *ZFSCollector) collectWithContext(ctx context.Context) {
 	defer func() {
 		if r := recover(); r != nil {
 			logger.LogPanicWithStack("ZFS collector (collect)", r)
@@ -62,7 +70,7 @@ func (c *ZFSCollector) collect() {
 	}
 
 	// Collect pools
-	pools, err := c.collectPools()
+	pools, err := c.collectPools(ctx)
 	if err != nil {
 		logger.Warning("Failed to collect ZFS pools: %v", err)
 	} else if len(pools) > 0 {
@@ -110,8 +118,8 @@ func (c *ZFSCollector) isZFSAvailable() bool {
 	return err == nil
 }
 
-// collectPools collects information about all ZFS pools
-func (c *ZFSCollector) collectPools() ([]dto.ZFSPool, error) {
+// collectPools collects information about all ZFS pools honoring ctx.
+func (c *ZFSCollector) collectPools(ctx context.Context) ([]dto.ZFSPool, error) {
 	// Get list of pool names
 	output, err := c.execOutput(constants.ZpoolBin, "list", "-H", "-o", "name")
 	if err != nil {
@@ -149,7 +157,7 @@ func (c *ZFSCollector) collectPools() ([]dto.ZFSPool, error) {
 		pools = append(pools, pool)
 	}
 
-	c.attachDrives(pools)
+	c.attachDrives(ctx, pools)
 
 	return pools, nil
 }

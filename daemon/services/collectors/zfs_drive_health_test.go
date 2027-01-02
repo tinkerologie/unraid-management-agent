@@ -1,6 +1,7 @@
 package collectors
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,9 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tinkerologie/unraid-management-agent/daemon/constants"
 	"github.com/tinkerologie/unraid-management-agent/daemon/domain"
 	"github.com/tinkerologie/unraid-management-agent/daemon/dto"
 )
+
+func lookupZFS(p *SMARTProvider, disks []diskRef) map[string]*dto.DriveHealth {
+	return p.LookupDriveHealth(context.Background(), SMARTCallerZFS, disks)
+}
 
 func readSmartctlFixture(t *testing.T, name string) string {
 	t.Helper()
@@ -142,7 +148,7 @@ func TestParseSmartctlJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, standby, err := parseSmartctlJSON(tt.output, now)
+			got, _, standby, err := parseSmartctlJSONFull(tt.output, nil, now)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -337,15 +343,16 @@ func (f *fakeSmartctl) takeCalls() []string {
 	return calls
 }
 
-func newTestCache(t *testing.T, runner *fakeSmartctl, clock *time.Time) *driveHealthCache {
+func newTestCache(t *testing.T, runner *fakeSmartctl, clock *time.Time) *SMARTProvider {
 	t.Helper()
 	binary := filepath.Join(t.TempDir(), "smartctl")
 	if err := os.WriteFile(binary, nil, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cache := newDriveHealthCache()
+	cache := NewSMARTProvider()
 	cache.binary = binary
 	cache.slots = make(chan struct{}, 2)
+	cache.spinStates = nil
 	cache.now = func() time.Time { return *clock }
 	cache.run = runner.run
 	return cache
@@ -387,7 +394,7 @@ func TestDriveHealthCacheLookup(t *testing.T) {
 	cache := newTestCache(t, runner, &clock)
 
 	// First lookup reads every distinct, valid disk once.
-	got := cache.lookup(refs("nvme0n1", "sdb", "nvme0n1", "sdx", "sdfail", "bad/name"))
+	got := lookupZFS(cache, refs("nvme0n1", "sdb", "nvme0n1", "sdx", "sdfail", "bad/name"))
 	if calls := runner.takeCalls(); !sameSet(calls, []string{"nvme0n1", "sdb", "sdx", "sdfail"}) {
 		t.Fatalf("calls = %v", calls)
 	}
@@ -406,7 +413,7 @@ func TestDriveHealthCacheLookup(t *testing.T) {
 
 	// Within the TTL nothing is re-read.
 	clock = clock.Add(time.Minute)
-	cache.lookup(refs("nvme0n1", "sdb", "sdx", "sdfail"))
+	lookupZFS(cache, refs("nvme0n1", "sdb", "sdx", "sdfail"))
 	if calls := runner.takeCalls(); len(calls) != 0 {
 		t.Fatalf("calls within TTL = %v", calls)
 	}
@@ -419,7 +426,7 @@ func TestDriveHealthCacheLookup(t *testing.T) {
 	runner.outputs["sdfail"] = readSmartctlFixture(t, "ata.json")
 	runner.mu.Unlock()
 	clock = clock.Add(driveHealthTTL)
-	got = cache.lookup(refs("nvme0n1", "sdb", "sdfail"))
+	got = lookupZFS(cache, refs("nvme0n1", "sdb", "sdfail"))
 	if calls := runner.takeCalls(); !sameSet(calls, []string{"nvme0n1", "sdb", "sdfail"}) {
 		t.Fatalf("calls after TTL = %v", calls)
 	}
@@ -441,7 +448,7 @@ func TestDriveHealthCacheLookup(t *testing.T) {
 	runner.outputs["sdb"] = readSmartctlFixture(t, "scsi.json")
 	runner.mu.Unlock()
 	clock = clock.Add(driveHealthTTL)
-	got = cache.lookup(refs("sdb"))
+	got = lookupZFS(cache, refs("sdb"))
 	if h := got["sdb"]; h == nil || h.Standby || !h.CollectedAt.Equal(clock) {
 		t.Errorf("sdb (awake again) = %+v", h)
 	}
@@ -457,11 +464,11 @@ func TestDriveHealthCacheSkipsStuckSmartctl(t *testing.T) {
 	}
 	cache := newTestCache(t, runner, &clock)
 
-	cache.lookup(refs("sdb"))
+	lookupZFS(cache, refs("sdb"))
 	runner.takeCalls()
 
 	clock = clock.Add(driveHealthTTL)
-	got := cache.lookup(refs("sdb"))
+	got := lookupZFS(cache, refs("sdb"))
 	if calls := runner.takeCalls(); len(calls) != 0 {
 		t.Fatalf("smartctl re-run while the previous one is stuck: %v", calls)
 	}
@@ -470,20 +477,21 @@ func TestDriveHealthCacheSkipsStuckSmartctl(t *testing.T) {
 	}
 
 	close(stuck)
-	cache.lookup(refs("sdb"))
+	lookupZFS(cache, refs("sdb"))
 	if calls := runner.takeCalls(); len(calls) != 1 {
 		t.Fatalf("calls after the stuck run exited = %v", calls)
 	}
 }
 
 func TestDriveHealthCacheWithoutSmartctl(t *testing.T) {
-	cache := newDriveHealthCache()
+	cache := NewSMARTProvider()
 	cache.binary = filepath.Join(t.TempDir(), "missing")
+	cache.spinStates = nil
 	cache.run = func(time.Duration, string, string) (string, <-chan struct{}, error) {
 		t.Fatal("smartctl must not run when the binary is missing")
 		return "", nil, nil
 	}
-	if got := cache.lookup(refs("sdb")); got != nil {
+	if got := lookupZFS(cache, refs("sdb")); got != nil {
 		t.Errorf("lookup() = %v, want nil", got)
 	}
 }
@@ -491,7 +499,7 @@ func TestDriveHealthCacheWithoutSmartctl(t *testing.T) {
 func TestRunSmartctlReportsStartFailure(t *testing.T) {
 	// smartctl is not installed on the test host (or /dev/zz-none does not
 	// exist), so either the start or the run fails.
-	if _, _, err := runSmartctl(time.Second, "zz-none", "scsi"); err == nil {
+	if _, _, err := runSmartctlBinary(context.Background(), constants.SmartctlBin, time.Second, "zz-none", "scsi"); err == nil {
 		t.Error("runSmartctl() on a missing device returned no error")
 	}
 }
@@ -513,7 +521,7 @@ func TestAttachDrives(t *testing.T) {
 		{Name: "slow", VDEVs: []dto.ZFSVdev{{Name: "sdb1", Type: "disk", State: "ONLINE"}}},
 		{Name: "unknown"},
 	}
-	collector.attachDrives(pools)
+	collector.attachDrives(context.Background(), pools)
 
 	fast := pools[0].Drives
 	if len(fast) != 2 || fast[0].Disk != "nvme0n1" || fast[0].Health == nil || *fast[0].Health.PercentageUsed != 89 {
@@ -535,7 +543,7 @@ func TestAttachDrives(t *testing.T) {
 
 	// Without a health cache the members are still listed.
 	pools = []dto.ZFSPool{{Name: "slow", VDEVs: []dto.ZFSVdev{{Name: "sdb1", Type: "disk", State: "ONLINE"}}}}
-	(&ZFSCollector{sysRoot: sysRoot, devRoot: devRoot}).attachDrives(pools)
+	(&ZFSCollector{sysRoot: sysRoot, devRoot: devRoot}).attachDrives(context.Background(), pools)
 	if d := pools[0].Drives; len(d) != 1 || d[0].Disk != "sdb" || d[0].Health != nil {
 		t.Errorf("drives without health cache = %+v", d)
 	}
@@ -570,7 +578,7 @@ func TestCollectPoolsAttachesDrives(t *testing.T) {
 	collector := &ZFSCollector{execOutput: exec, sysRoot: sysRoot, devRoot: devRoot,
 		driveHealth: newTestCache(t, runner, &clock)}
 
-	pools, err := collector.collectPools()
+	pools, err := collector.collectPools(context.Background())
 	if err != nil {
 		t.Fatalf("collectPools() error = %v", err)
 	}
@@ -658,7 +666,7 @@ func TestDriveHealthCacheDiskReplaced(t *testing.T) {
 	runner := &fakeSmartctl{outputs: map[string]string{"sdb": readSmartctlFixture(t, "scsi.json")}}
 	cache := newTestCache(t, runner, &clock)
 
-	if got := cache.lookup([]diskRef{{name: "sdb", generation: "1", smartType: "scsi"}}); got["sdb"] == nil {
+	if got := lookupZFS(cache, []diskRef{{name: "sdb", generation: "1", smartType: "scsi"}}); got["sdb"] == nil {
 		t.Fatal("first disk not read")
 	}
 	runner.takeCalls()
@@ -668,7 +676,7 @@ func TestDriveHealthCacheDiskReplaced(t *testing.T) {
 	runner.mu.Lock()
 	runner.outputs["sdb"] = readSmartctlFixture(t, "standby.json")
 	runner.mu.Unlock()
-	got := cache.lookup([]diskRef{{name: "sdb", generation: "2", smartType: "scsi"}})
+	got := lookupZFS(cache, []diskRef{{name: "sdb", generation: "2", smartType: "scsi"}})
 	if calls := runner.takeCalls(); len(calls) != 1 {
 		t.Fatalf("replacement disk not re-read within the TTL: %v", calls)
 	}
@@ -681,7 +689,7 @@ func TestDriveHealthCacheSkipsUnreadableDisks(t *testing.T) {
 	clock := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 	runner := &fakeSmartctl{outputs: map[string]string{}}
 	cache := newTestCache(t, runner, &clock)
-	got := cache.lookup([]diskRef{{name: "sdu"}})
+	got := lookupZFS(cache, []diskRef{{name: "sdu"}})
 	if calls := runner.takeCalls(); len(calls) != 0 || len(got) != 0 {
 		t.Errorf("calls = %v, result = %v; a disk without a SMART type must not be read", calls, got)
 	}
@@ -701,13 +709,13 @@ func TestDriveHealthCacheHoldsSlotsForStuckProcesses(t *testing.T) {
 	cache.slots = make(chan struct{}, 1)
 	cache.timeout = 20 * time.Millisecond
 
-	cache.lookup(refs("sda"))
+	lookupZFS(cache, refs("sda"))
 	if calls := runner.takeCalls(); len(calls) != 1 {
 		t.Fatalf("calls = %v", calls)
 	}
 
 	start := time.Now()
-	got := cache.lookup(refs("sda", "sdb"))
+	got := lookupZFS(cache, refs("sda", "sdb"))
 	if calls := runner.takeCalls(); len(calls) != 0 {
 		t.Fatalf("smartctl started while the only slot is held by a stuck process: %v", calls)
 	}
@@ -724,7 +732,7 @@ func TestDriveHealthCacheHoldsSlotsForStuckProcesses(t *testing.T) {
 	for len(cache.slots) > 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	got = cache.lookup(refs("sda", "sdb"))
+	got = lookupZFS(cache, refs("sda", "sdb"))
 	if calls := runner.takeCalls(); !sameSet(calls, []string{"sdb"}) {
 		t.Fatalf("calls after the stuck process exited = %v", calls)
 	}
@@ -744,7 +752,7 @@ func TestDriveHealthCacheSkipsSpunDownDisks(t *testing.T) {
 	asleep := diskRef{name: "sdd", smartType: "scsi", asleep: true}
 
 	// Asleep before it was ever read: not read, reported as standby.
-	got := cache.lookup([]diskRef{asleep})
+	got := lookupZFS(cache, []diskRef{asleep})
 	if calls := runner.takeCalls(); len(calls) != 0 {
 		t.Fatalf("spun-down disk was read: %v", calls)
 	}
@@ -754,7 +762,7 @@ func TestDriveHealthCacheSkipsSpunDownDisks(t *testing.T) {
 
 	// Spins up: read at once.
 	clock = clock.Add(time.Minute)
-	got = cache.lookup([]diskRef{awake})
+	got = lookupZFS(cache, []diskRef{awake})
 	if calls := runner.takeCalls(); len(calls) != 1 {
 		t.Fatalf("calls after spin-up = %v", calls)
 	}
@@ -764,13 +772,13 @@ func TestDriveHealthCacheSkipsSpunDownDisks(t *testing.T) {
 
 	// Spun down again within the TTL: last reading kept, flagged standby.
 	clock = clock.Add(time.Minute)
-	got = cache.lookup([]diskRef{asleep})
+	got = lookupZFS(cache, []diskRef{asleep})
 	if h := got["sdd"]; h == nil || !h.Standby || h.Protocol != "SCSI" {
 		t.Errorf("asleep after a read = %+v", h)
 	}
 	// Spins up again within the TTL: re-read straight away.
 	clock = clock.Add(time.Minute)
-	got = cache.lookup([]diskRef{awake})
+	got = lookupZFS(cache, []diskRef{awake})
 	if calls := runner.takeCalls(); len(calls) != 1 {
 		t.Fatalf("calls after second spin-up = %v", calls)
 	}
@@ -794,7 +802,7 @@ func TestDriveHealthCacheRechecksSpinStateBeforeReading(t *testing.T) {
 		// sdd spun down meanwhile, sde left Unraid, sdf still spinning.
 		return map[string]bool{"sdd": true, "sdf": false}
 	}
-	got := cache.lookup([]diskRef{
+	got := lookupZFS(cache, []diskRef{
 		{name: "sdd", smartType: "scsi", unraidOnly: true},
 		{name: "sde", smartType: "scsi", unraidOnly: true},
 		{name: "sdf", smartType: "scsi", unraidOnly: true},
@@ -838,8 +846,8 @@ func TestZFSCloseWaitsForRemovedDisksSmartctl(t *testing.T) {
 		inflight: map[string]chan struct{}{"sdb": reaped},
 	}
 	cache := newTestCache(t, runner, &clock)
-	cache.lookup(refs("sdb"))
-	cache.lookup(nil)
+	lookupZFS(cache, refs("sdb"))
+	lookupZFS(cache, nil)
 	if len(cache.entries) != 0 {
 		t.Fatal("removed disk is still in the SMART cache")
 	}

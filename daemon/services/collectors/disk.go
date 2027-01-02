@@ -3,11 +3,9 @@ package collectors
 import (
 	"bufio"
 	"context"
-	"errors"
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,8 +26,6 @@ var (
 	diskStatfs       = syscall.Statfs
 	zpoolListBin     = constants.ZpoolBin
 	zpoolListTimeout = 60 * time.Second
-	smartctlTimeout  = 60 * time.Second
-	readlinkTimeout  = 5 * time.Second
 )
 
 // DiskCollector collects detailed information about all disks in the Unraid system.
@@ -41,6 +37,9 @@ type DiskCollector struct {
 	prevCollectTime time.Time
 	varIni          string
 	disksIni        string
+	sysRoot         string
+	smartProvider   *SMARTProvider
+	sharedSMART     bool
 	probeSMART      func(*dto.DiskInfo)
 	probeDockerDisk func() *dto.DiskInfo
 	runLSBLK        func(context.Context) (string, error)
@@ -59,14 +58,30 @@ type zfsPoolUsage struct {
 // NewDiskCollector creates a new disk information collector with the given context.
 func NewDiskCollector(ctx *domain.Context) *DiskCollector {
 	c := &DiskCollector{
-		ctx:         ctx,
-		prevIOTicks: make(map[string]uint64),
-		varIni:      constants.VarIni,
-		disksIni:    constants.DisksIni,
+		ctx:           ctx,
+		prevIOTicks:   make(map[string]uint64),
+		varIni:        constants.VarIni,
+		disksIni:      constants.DisksIni,
+		sysRoot:       "/sys",
+		smartProvider: NewSMARTProvider(),
 	}
+	c.smartProvider.spinStates = func() map[string]bool { return unraidSpinStates(c.disksIni) }
 	c.probeDockerDisk = c.collectDockerVDisk
 	c.runLSBLK = defaultRunLSBLK
 	return c
+}
+
+// SetSMARTProvider injects a shared SMARTProvider owned above the collector.
+func (c *DiskCollector) SetSMARTProvider(provider *SMARTProvider) {
+	c.smartProvider = provider
+	c.sharedSMART = provider != nil
+}
+
+func (c *DiskCollector) sysRootPath() string {
+	if c.sysRoot != "" {
+		return c.sysRoot
+	}
+	return "/sys"
 }
 
 // Collect gathers detailed disk information and publishes it to the event bus.
@@ -389,6 +404,20 @@ func (c *DiskCollector) enrichDisks(ctx context.Context, disks []dto.DiskInfo, i
 	if ctx.Err() != nil {
 		return
 	}
+	var smartByDevice map[string]*DiskSMARTData
+	if idle && c.probeSMART == nil && c.smartProvider != nil {
+		spinStates := unraidSpinStates(c.disksIni)
+		refs := make([]diskRef, 0, len(disks))
+		for i := range disks {
+			if disks[i].Device != "" {
+				refs = append(refs, describeDisk(c.sysRootPath(), disks[i].Device, spinStates))
+			}
+		}
+		smartByDevice = c.smartProvider.LookupDiskSMART(ctx, SMARTCallerDisk, refs)
+		if ctx.Err() != nil {
+			return
+		}
+	}
 	smartSamples := make(map[diskIdentity]diskSMARTSample, len(disks))
 	capacitySamples := make(map[diskCapacityIdentity]diskCapacitySample, len(disks))
 
@@ -409,7 +438,7 @@ func (c *DiskCollector) enrichDisks(ctx context.Context, disks []dto.DiskInfo, i
 		if ctx.Err() != nil {
 			return
 		}
-		c.enrichDiskSMART(ctx, &disks[i], idle, smartSamples)
+		c.enrichDiskSMART(ctx, &disks[i], idle, smartByDevice, smartSamples)
 		if ctx.Err() != nil {
 			return
 		}
@@ -597,312 +626,31 @@ func (c *DiskCollector) enrichWithIOStats(disk *dto.DiskInfo) {
 	}
 }
 
-// isUSBDevice checks if a device is a USB device by examining its sysfs path.
-func (c *DiskCollector) isUSBDevice(ctx context.Context, device string) bool {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if ctx.Err() != nil {
-		return false
-	}
-
-	// Read the device's sysfs path to determine if it's USB
-	sysfsPath := "/sys/block/" + device + "/device"
-
-	// Read the symlink and resolve it to the full path
-	devicePath, err := os.Readlink(sysfsPath)
-	if err != nil {
-		// If we can't read the symlink, assume it's not USB
-		return false
-	}
-
-	// Resolve the relative path to an absolute path
-	// The symlink is relative (e.g., ../../../6:0:0:0), so we need to resolve it
-	fullPath, err := lib.ExecCommandWithContext(ctx, readlinkTimeout, "readlink", "-f", sysfsPath)
-	if err != nil || len(fullPath) == 0 {
-		// If we can't resolve the path, fall back to checking the relative path
-		fullPath = []string{devicePath}
-	}
-
-	// USB devices have "usb" in their full device path
-	// Example: /sys/devices/pci0000:00/0000:00:14.0/usb1/1-10/1-10:1.0/host6/target6:0:0/6:0:0:0
-	fullPathStr := strings.Join(fullPath, "")
-	isUSB := strings.Contains(fullPathStr, "/usb")
-
-	if isUSB {
-		logger.Debug("Disk: Device %s detected as USB device (path: %s)", device, fullPathStr)
-	}
-
-	return isUSB
-}
-
-// isBootDrive checks if a device is the Unraid boot drive by checking mount points
-func (c *DiskCollector) isBootDrive(device string) bool {
-	// Read /proc/mounts to check if this device is mounted at /boot
-	file, err := os.Open("/proc/mounts")
-	if err != nil {
-		return false
-	}
-	defer func() {
-		if err := file.Close(); err != nil {
-			logger.Debug("Error closing /proc/mounts: %v", err)
-		}
-	}()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			// Check if this device is mounted at /boot
-			// Example: /dev/sda1 /boot vfat ...
-			if strings.Contains(fields[0], device) && fields[1] == "/boot" {
-				logger.Debug("Disk: Device %s detected as boot drive (mounted at /boot)", device)
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// isNVMeDevice checks if a device is an NVMe device
-func (c *DiskCollector) isNVMeDevice(device string) bool {
-	// NVMe devices have "nvme" in their device name
-	// Example: nvme0n1, nvme1n1, etc.
-	isNVMe := strings.Contains(device, "nvme")
-
-	if isNVMe {
-		logger.Debug("Disk: Device %s detected as NVMe device", device)
-	}
-
-	return isNVMe
-}
-
-// enrichWithSMARTData adds SMART health status and attributes using smartctl.
-// For SATA/SAS drives it combines -H and -A in a single invocation with -n standby
-// so spun-down disks are never woken up. The attribute table is parsed into
-// SMARTAttributes and the PowerOnHours / PowerCycleCount convenience fields are
-// populated from their well-known attribute IDs.
+// enrichWithSMARTData adds SMART health status and attributes for a single disk
+// using the shared SMARTProvider (`smartctl -j -a -n standby,2,3 -d <type>`).
 func (c *DiskCollector) enrichWithSMARTData(ctx context.Context, disk *dto.DiskInfo) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || disk == nil || disk.Device == "" {
 		return
 	}
 
-	devicePath := "/dev/" + disk.Device
-
-	// Check if device exists
-	if _, err := os.Stat(devicePath); err != nil {
-		return
-	}
-
-	// Default to UNKNOWN if we can't read SMART data
 	disk.SMARTStatus = "UNKNOWN"
-
-	// Check if this is a USB flash drive (like the Unraid boot drive)
-	// USB flash drives typically don't support SMART monitoring
-	if c.isUSBDevice(ctx, disk.Device) {
-		if c.isBootDrive(disk.Device) {
-			logger.Debug("Disk: Skipping SMART check for %s (USB boot drive)", disk.Device)
-		} else {
-			logger.Debug("Disk: Skipping SMART check for %s (USB flash drive)", disk.Device)
-		}
-		// Keep status as UNKNOWN for USB flash drives
-		return
-	}
-	if ctx.Err() != nil {
+	if c.smartProvider == nil {
 		return
 	}
 
-	// Detect device type for optimized SMART collection
-	isNVMe := c.isNVMeDevice(disk.Device)
-
-	var lines []string
-	var err error
-
-	if isNVMe {
-		// NVMe drives don't support standby mode, so we skip the -n standby flag.
-		// -H only — NVMe attribute format differs from ATA; we parse health status only.
-		logger.Debug("Disk: Collecting SMART data for NVMe device %s (no standby check)", disk.Device)
-		lines, err = lib.ExecCommandWithContext(ctx, smartctlTimeout, "smartctl", "-H", devicePath)
-	} else {
-		// SATA/SAS drives: combine health check (-H) and attribute table (-A) in one
-		// call while respecting standby mode (-n standby). Adding -A does not change
-		// the exit-code semantics: exit 2 still means "disk in standby, skipped".
-		logger.Debug("Disk: Collecting SMART data for SATA/SAS device %s (with standby check)", disk.Device)
-		lines, err = lib.ExecCommandWithContext(ctx, smartctlTimeout, "smartctl", "-n", "standby", "-H", "-A", devicePath)
-	}
+	spinStates := unraidSpinStates(c.disksIni)
+	ref := describeDisk(c.sysRootPath(), disk.Device, spinStates)
+	data := c.smartProvider.LookupSingleDiskSMART(ctx, ref)
 	if ctx.Err() != nil {
 		logger.Debug("Disk: SMART check for %s canceled: %v", disk.Device, ctx.Err())
 		return
 	}
-
-	exitStatus, completed := smartExitStatus(err)
-	if !completed {
-		logger.Debug("Disk: SMART check for %s did not complete: %v", disk.Device, err)
-		return
+	if data != nil {
+		data.ApplyToDisk(disk)
 	}
-	applySMARTResult(disk, lines, exitStatus, isNVMe)
-}
-
-// smartExitStatus returns smartctl's exit status from the error ExecCommand
-// returned. completed is false when smartctl did not run to its own exit, as
-// with a timeout, a start failure or a signal.
-func smartExitStatus(err error) (status int, completed bool) {
-	if err == nil {
-		return 0, true
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() >= 0 {
-		return exitErr.ExitCode(), true
-	}
-	return 0, false
-}
-
-// applySMARTResult updates disk from the output of a smartctl run that exited
-// with exitStatus, a bitmask described in smartctl(8). disk.SMARTStatus is
-// expected to hold UNKNOWN on entry. Bits 0-2 mean smartctl could not read the
-// disk (bit 1 also covers a skipped standby disk). Bit 3 means the disk is
-// failing, whatever the health line says. Bits 4-7 do not affect the reading.
-func applySMARTResult(disk *dto.DiskInfo, lines []string, exitStatus int, isNVMe bool) {
-	disk.SMARTExitStatus = exitStatus
-
-	if exitStatus&(dto.SMARTExitCommandLine|dto.SMARTExitDeviceOpen) != 0 {
-		logger.Debug("Disk: Skipping SMART data for %s (disk may be in standby mode): exit status %d", disk.Device, exitStatus)
-		return
-	}
-	failing := exitStatus&dto.SMARTExitDiskFailing != 0
-	if exitStatus&dto.SMARTExitCommandFailed != 0 && !failing {
-		logger.Debug("Disk: SMART command failed for %s: exit status %d", disk.Device, exitStatus)
-		return
-	}
-
-	logger.Debug("Disk: Successfully retrieved SMART health for %s", disk.Device)
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		// Parse SMART health status (SATA/SAS drives)
-		// Example: "SMART overall-health self-assessment test result: PASSED"
-		if strings.Contains(line, "SMART overall-health self-assessment test result:") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				status := strings.TrimSpace(parts[1])
-				disk.SMARTStatus = strings.ToUpper(status)
-				logger.Debug("Disk: Parsed SATA/SAS SMART status for %s: %s", disk.Device, disk.SMARTStatus)
-			}
-		}
-
-		// Parse SMART health status (NVMe drives)
-		// Example: "SMART Health Status: OK"
-		if strings.Contains(line, "SMART Health Status:") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				status := strings.TrimSpace(parts[1])
-				// Normalize NVMe "OK" to "PASSED" for consistency
-				if strings.ToUpper(status) == "OK" {
-					disk.SMARTStatus = "PASSED"
-				} else {
-					disk.SMARTStatus = strings.ToUpper(status)
-				}
-				logger.Debug("Disk: Parsed NVMe SMART status for %s: %s (original: %s)", disk.Device, disk.SMARTStatus, status)
-			}
-		}
-	}
-	if failing {
-		disk.SMARTStatus = "FAILED"
-	}
-
-	// Parse the ATA attribute table (only present for SATA/SAS with -A).
-	if !isNVMe {
-		attrs := parseSMARTAttributes(lines)
-		if len(attrs) > 0 {
-			disk.SMARTAttributes = attrs
-			// Populate convenience fields from well-known attribute IDs.
-			if a, ok := attrs["9"]; ok {
-				if v, parseErr := strconv.ParseUint(strings.Fields(a.RawValue)[0], 10, 64); parseErr == nil {
-					disk.PowerOnHours = v
-				}
-			}
-			if a, ok := attrs["12"]; ok {
-				if v, parseErr := strconv.ParseUint(strings.Fields(a.RawValue)[0], 10, 64); parseErr == nil {
-					disk.PowerCycleCount = v
-				}
-			}
-		}
-	}
-}
-
-// parseSMARTAttributes parses the ATA SMART attribute table from smartctl -A output.
-// Each data row looks like (columns separated by whitespace):
-//
-//	ID# ATTRIBUTE_NAME FLAG VALUE WORST THRESH TYPE UPDATED WHEN_FAILED RAW_VALUE
-//	  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       0
-//
-// The map key is the decimal attribute ID as a string (e.g. "5", "197").
-// Parsing is defensive: malformed lines are silently skipped.
-func parseSMARTAttributes(lines []string) map[string]dto.SMARTAttribute {
-	// Guard against panics from unexpected input.
-	defer func() {
-		if r := recover(); r != nil {
-			logger.Debug("Disk: recovered panic in parseSMARTAttributes: %v", r)
-		}
-	}()
-
-	attrs := make(map[string]dto.SMARTAttribute)
-	inTable := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-
-		// The table starts after the header line that begins with "ID#".
-		if strings.HasPrefix(line, "ID#") {
-			inTable = true
-			continue
-		}
-		if !inTable || line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		// Minimum required: ID, NAME, FLAG, VALUE, WORST, THRESH, TYPE, UPDATED, WHEN_FAILED, RAW_VALUE
-		if len(fields) < 10 {
-			continue
-		}
-
-		idVal, err := strconv.Atoi(fields[0])
-		if err != nil {
-			// Not a numeric ID row (e.g. footer text); stop scanning.
-			break
-		}
-
-		value, _ := strconv.Atoi(fields[3])
-		worst, _ := strconv.Atoi(fields[4])
-		threshold, _ := strconv.Atoi(fields[5])
-
-		// RAW_VALUE is the last field; there may be extra whitespace but Fields()
-		// handles that. The raw value can include a trailing space-separated note
-		// (e.g. "4294967295" or "0 (0 200 0 0 0)") — capture everything from
-		// field 9 onward to preserve the full raw string.
-		rawValue := strings.Join(fields[9:], " ")
-
-		attr := dto.SMARTAttribute{
-			ID:         idVal,
-			Name:       fields[1],
-			Value:      value,
-			Worst:      worst,
-			Threshold:  threshold,
-			WhenFailed: fields[8],
-			RawValue:   rawValue,
-		}
-
-		key := strconv.Itoa(idVal)
-		attrs[key] = attr
-	}
-
-	return attrs
 }
 
 // enrichWithMountInfo adds mount metadata and reports whether it measured capacity.

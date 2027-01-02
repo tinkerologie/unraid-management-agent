@@ -1326,16 +1326,24 @@ func TestDiskCollector_ZFSPoolUsageTimeoutAndCancellation(t *testing.T) {
 }
 
 func TestDiskCollector_SMARTCancellation(t *testing.T) {
+	sysRoot, _ := fakeSysfs(t)
 	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "smartctl")
 	marker := filepath.Join(binDir, "smartctl-started")
 	script := "#!/bin/sh\necho started > \"" + marker + "\"\nexec sleep 30\n"
-	if err := os.WriteFile(filepath.Join(binDir, "smartctl"), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake smartctl: %v", err)
 	}
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	provider := NewSMARTProvider()
+	provider.binary = binPath
+	provider.spinStates = nil
+	defer provider.Close()
 
 	c := NewDiskCollector(&domain.Context{})
-	disk := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED", SMARTExitStatus: 128}
+	c.sysRoot = sysRoot
+	c.SetSMARTProvider(provider)
+	disk := &dto.DiskInfo{Device: "sdc", SMARTStatus: "PASSED", SMARTExitStatus: 128}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1343,7 +1351,7 @@ func TestDiskCollector_SMARTCancellation(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.enrichDiskSMART(ctx, disk, true, make(map[diskIdentity]diskSMARTSample))
+		c.enrichDiskSMART(ctx, disk, true, nil, make(map[diskIdentity]diskSMARTSample))
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -1377,7 +1385,7 @@ func TestDiskCollector_SMARTCancellation(t *testing.T) {
 	// Pre-canceled context skips smartctl completely.
 	canceledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	diskSkipped := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED"}
+	diskSkipped := &dto.DiskInfo{Device: "sdc", SMARTStatus: "PASSED"}
 	c.enrichWithSMARTData(canceledCtx, diskSkipped)
 	if diskSkipped.SMARTStatus != "PASSED" {
 		t.Errorf("pre-canceled SMART probe modified disk: %+v", diskSkipped)
@@ -1386,12 +1394,6 @@ func TestDiskCollector_SMARTCancellation(t *testing.T) {
 	// Nil context defaults to Background cleanly (nonexistent device returns early).
 	var nilCtx context.Context
 	c.enrichWithSMARTData(nilCtx, &dto.DiskInfo{Device: "does-not-exist-uma-test"})
-	if c.isUSBDevice(canceledCtx, "sda") {
-		t.Error("pre-canceled isUSBDevice should return false")
-	}
-	if c.isUSBDevice(nilCtx, "does-not-exist-uma-test") {
-		t.Error("nil-ctx isUSBDevice for nonexistent device should return false")
-	}
 }
 
 func TestLSBLKSATADiskBehindSASHBA(t *testing.T) {

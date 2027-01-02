@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -468,32 +469,17 @@ device="sda"`
 	})
 }
 
-// TestIsNVMeDevice tests NVMe device detection
-func TestIsNVMeDevice(t *testing.T) {
-	hub := domain.NewEventBus(10)
-	ctx := &domain.Context{Hub: hub}
-	collector := NewDiskCollector(ctx)
-
-	tests := []struct {
-		device   string
-		expected bool
-	}{
-		{"nvme0n1", true},
-		{"nvme1n1", true},
-		{"nvme0n1p1", true},
-		{"sda", false},
-		{"sdb1", false},
-		{"md0", false},
-		{"loop0", false},
+// TestDescribeDiskNVMe verifies sysfs-based NVMe device detection.
+func TestDescribeDiskNVMe(t *testing.T) {
+	sysRoot, _ := fakeSysfs(t)
+	if ref := describeDisk(sysRoot, "nvme0n1", nil); ref.smartType != "nvme" {
+		t.Errorf("describeDisk(nvme0n1).smartType = %q, want %q", ref.smartType, "nvme")
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.device, func(t *testing.T) {
-			result := collector.isNVMeDevice(tt.device)
-			if result != tt.expected {
-				t.Errorf("isNVMeDevice(%q) = %v, want %v", tt.device, result, tt.expected)
-			}
-		})
+	if ref := describeDisk(sysRoot, "sdb", nil); ref.smartType != "scsi" {
+		t.Errorf("describeDisk(sdb).smartType = %q, want %q", ref.smartType, "scsi")
+	}
+	if ref := describeDisk(sysRoot, "sdc", nil); ref.smartType != "sat" {
+		t.Errorf("describeDisk(sdc).smartType = %q, want %q", ref.smartType, "sat")
 	}
 }
 
@@ -857,96 +843,117 @@ func TestEnrichWithZFSPoolUsage(t *testing.T) {
 	})
 }
 
-// TestParseSMARTAttributes tests parsing of the ATA SMART attribute table
-// produced by smartctl -A.
-func TestParseSMARTAttributes(t *testing.T) {
-	// Sample output lines as returned by smartctl -A (trimmed).
-	sampleLines := []string{
-		"=== START OF READ SMART DATA SECTION ===",
-		"SMART Attributes Data Structure revision number: 16",
-		"Vendor Specific SMART Attributes with Thresholds:",
-		"ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE",
-		"  1 Raw_Read_Error_Rate     0x000f   200   200   051    Pre-fail  Always       -       0",
-		"  5 Reallocated_Sector_Ct   0x0033   100   100   010    Pre-fail  Always       -       3",
-		"  9 Power_On_Hours          0x0032   095   095   000    Old_age   Always       -       25123",
-		" 12 Power_Cycle_Count       0x0032   100   100   000    Old_age   Always       -       47",
-		"197 Current_Pending_Sector  0x0012   100   100   000    Old_age   Always       -       2",
-		"198 Offline_Uncorrectable   0x0010   100   100   000    Old_age   Offline      -       0",
-		"",
-	}
+// TestProjectDiskSMARTFromJSON tests projecting ATA/SAS/NVMe smartctl -j -a
+// JSON output into DiskInfo SMART fields, attributes, and exit-status semantics.
+func TestProjectDiskSMARTFromJSON(t *testing.T) {
+	now := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
 
-	tests := []struct {
-		name    string
-		lines   []string
-		wantLen int
-		checks  map[string]struct { // key → expected field values
-			id       int
-			attrName string
-			rawValue string
+	t.Run("ata fixture projects attributes, hours, and cycles", func(t *testing.T) {
+		out := readSmartctlFixture(t, "ata.json")
+		_, diskData, standby, err := parseSmartctlJSONFull(out, nil, now)
+		if err != nil || standby || diskData == nil {
+			t.Fatalf("parseSmartctlJSONFull() = (%+v, standby=%v, err=%v)", diskData, standby, err)
 		}
-	}{
-		{
-			name:    "parses full attribute table",
-			lines:   sampleLines,
-			wantLen: 6,
-			checks: map[string]struct {
-				id       int
-				attrName string
-				rawValue string
-			}{
-				"5": {
-					id:       5,
-					attrName: "Reallocated_Sector_Ct",
-					rawValue: "3",
-				},
-				"197": {
-					id:       197,
-					attrName: "Current_Pending_Sector",
-					rawValue: "2",
-				},
-				"9": {
-					id:       9,
-					attrName: "Power_On_Hours",
-					rawValue: "25123",
-				},
-			},
-		},
-		{
-			name:    "returns empty map when no table present",
-			lines:   []string{"SMART overall-health self-assessment test result: PASSED"},
-			wantLen: 0,
-		},
-		{
-			name:    "handles nil / empty input",
-			lines:   nil,
-			wantLen: 0,
-		},
-	}
+		disk := &dto.DiskInfo{Device: "sdc"}
+		diskData.ApplyToDisk(disk)
+		if disk.SMARTStatus != "PASSED" || disk.SMARTExitStatus != 0 {
+			t.Errorf("status=%q exit=%d, want PASSED/0", disk.SMARTStatus, disk.SMARTExitStatus)
+		}
+		if disk.PowerOnHours != 14791 || disk.PowerCycleCount != 123 {
+			t.Errorf("PowerOnHours=%d PowerCycleCount=%d, want 14791/123", disk.PowerOnHours, disk.PowerCycleCount)
+		}
+		if got := disk.SMARTAttributes["5"]; got.ID != 5 || got.Name != "Reallocated_Sector_Ct" || got.RawValue != "0" {
+			t.Errorf("attr 5 = %+v", got)
+		}
+		if got := disk.SMARTAttributes["194"]; got.RawValue != "32 (Min/Max 18/42)" {
+			t.Errorf("attr 194 = %+v", got)
+		}
+	})
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := parseSMARTAttributes(tt.lines)
-			if len(got) != tt.wantLen {
-				t.Fatalf("parseSMARTAttributes() len = %d, want %d (got: %v)", len(got), tt.wantLen, got)
-			}
-			for key, want := range tt.checks {
-				attr, ok := got[key]
-				if !ok {
-					t.Errorf("parseSMARTAttributes(): missing key %q", key)
-					continue
+	t.Run("nvme fixture projects status, hours, and cycles", func(t *testing.T) {
+		out := readSmartctlFixture(t, "nvme.json")
+		_, diskData, standby, err := parseSmartctlJSONFull(out, nil, now)
+		if err != nil || standby || diskData == nil {
+			t.Fatalf("parseSmartctlJSONFull() = (%+v, standby=%v, err=%v)", diskData, standby, err)
+		}
+		disk := &dto.DiskInfo{Device: "nvme0n1"}
+		diskData.ApplyToDisk(disk)
+		if disk.SMARTStatus != "PASSED" || disk.PowerOnHours != 31520 || disk.PowerCycleCount != 681 {
+			t.Errorf("nvme projection = status:%q hours:%d cycles:%d", disk.SMARTStatus, disk.PowerOnHours, disk.PowerCycleCount)
+		}
+	})
+
+	t.Run("scsi fixture projects status, hours, and start-stop cycles", func(t *testing.T) {
+		out := readSmartctlFixture(t, "scsi.json")
+		_, diskData, standby, err := parseSmartctlJSONFull(out, nil, now)
+		if err != nil || standby || diskData == nil {
+			t.Fatalf("parseSmartctlJSONFull() = (%+v, standby=%v, err=%v)", diskData, standby, err)
+		}
+		disk := &dto.DiskInfo{Device: "sdb"}
+		diskData.ApplyToDisk(disk)
+		if disk.SMARTStatus != "PASSED" || disk.PowerOnHours != 14219 || disk.PowerCycleCount != 9 {
+			t.Errorf("scsi projection = status:%q hours:%d cycles:%d", disk.SMARTStatus, disk.PowerOnHours, disk.PowerCycleCount)
+		}
+	})
+
+	t.Run("exit status bitmask semantics", func(t *testing.T) {
+		makeATAJSON := func(exit int, passed bool) string {
+			return `{"smartctl":{"exit_status":` + strconv.Itoa(exit) + `},"device":{"protocol":"ATA"},"model_name":"M",` +
+				`"smart_status":{"passed":` + strconv.FormatBool(passed) + `},` +
+				`"ata_smart_attributes":{"table":[` +
+				`{"id":9,"name":"Power_On_Hours","value":93,"worst":93,"thresh":0,"when_failed":"","raw":{"value":6400,"string":"6400"}},` +
+				`{"id":12,"name":"Power_Cycle_Count","value":100,"worst":100,"thresh":20,"when_failed":"","raw":{"value":37,"string":"37"}},` +
+				`{"id":190,"name":"Airflow_Temperature_Cel","value":74,"worst":39,"thresh":40,"when_failed":"In_the_past","raw":{"value":26,"string":"26 (Min/Max 21/50 #9)"}}` +
+				`]}}`
+		}
+		tests := []struct {
+			name       string
+			json       string
+			wantStatus string
+			wantExit   int
+			wantAttrs  bool
+		}{
+			{"clean", makeATAJSON(0, true), "PASSED", 0, true},
+			{"pre-fail now", makeATAJSON(16, true), "PASSED", 16, true},
+			{"past threshold", makeATAJSON(32, true), "PASSED", 32, true},
+			{"past threshold and error log", makeATAJSON(96, true), "PASSED", 96, true},
+			{"self-test log", makeATAJSON(128, true), "PASSED", 128, true},
+			{"standby", readSmartctlFixture(t, "standby.json"), "UNKNOWN", 2, false},
+			{"bad command line ignores output", makeATAJSON(1, true), "UNKNOWN", 1, false},
+			{"command failed", makeATAJSON(4, true), "UNKNOWN", 4, false},
+			{"failing", makeATAJSON(8, false), "FAILED", 8, true},
+			{"failing wins over command failed and passed output", makeATAJSON(12, true), "FAILED", 12, true},
+			{"failing keeps informational bits", makeATAJSON(40, false), "FAILED", 40, true},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, diskData, _, _ := parseSmartctlJSONFull(tt.json, nil, now)
+				if diskData == nil {
+					t.Fatal("diskData is nil")
 				}
-				if attr.ID != want.id {
-					t.Errorf("attr[%q].ID = %d, want %d", key, attr.ID, want.id)
+				disk := &dto.DiskInfo{Device: "sdc", SMARTStatus: "UNKNOWN"}
+				diskData.ApplyToDisk(disk)
+				if disk.SMARTStatus != tt.wantStatus {
+					t.Errorf("SMARTStatus = %q, want %q", disk.SMARTStatus, tt.wantStatus)
 				}
-				if attr.Name != want.attrName {
-					t.Errorf("attr[%q].Name = %q, want %q", key, attr.Name, want.attrName)
+				if disk.SMARTExitStatus != tt.wantExit {
+					t.Errorf("SMARTExitStatus = %d, want %d", disk.SMARTExitStatus, tt.wantExit)
 				}
-				if attr.RawValue != want.rawValue {
-					t.Errorf("attr[%q].RawValue = %q, want %q", key, attr.RawValue, want.rawValue)
+				if got := len(disk.SMARTAttributes) > 0; got != tt.wantAttrs {
+					t.Fatalf("attributes present = %v, want %v", got, tt.wantAttrs)
 				}
-			}
-		})
-	}
+				if !tt.wantAttrs {
+					return
+				}
+				if got := disk.SMARTAttributes["190"]; got.WhenFailed != "In_the_past" || got.RawValue != "26 (Min/Max 21/50 #9)" {
+					t.Errorf("attribute 190 = %+v", got)
+				}
+				if disk.PowerOnHours != 6400 || disk.PowerCycleCount != 37 {
+					t.Errorf("PowerOnHours = %d, PowerCycleCount = %d", disk.PowerOnHours, disk.PowerCycleCount)
+				}
+			})
+		}
+	})
 }
 
 // TestEnrichWithModelAndSerialEmptyID tests enrichment when ID is empty
@@ -970,103 +977,52 @@ func TestEnrichWithModelAndSerialEmptyID(t *testing.T) {
 	}
 }
 
-func TestApplySMARTResult(t *testing.T) {
-	sata := func(health string) []string {
-		return []string{
-			"SMART overall-health self-assessment test result: " + health,
-			"ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE",
-			"  9 Power_On_Hours          0x0032   093   093   000    Old_age   Always       -       6400",
-			" 12 Power_Cycle_Count       0x0032   100   100   020    Old_age   Always       -       37",
-			"190 Airflow_Temperature_Cel 0x0022   074   039   040    Old_age   Always   In_the_past 26 (Min/Max 21/50 #9)",
-		}
-	}
-	tests := []struct {
-		name       string
-		lines      []string
-		exitStatus int
-		nvme       bool
-		wantStatus string
-		wantAttrs  bool
-	}{
-		{"clean", sata("PASSED"), 0, false, "PASSED", true},
-		{"past threshold", sata("PASSED"), 32, false, "PASSED", true},
-		{"past threshold and error log", sata("PASSED"), 96, false, "PASSED", true},
-		{"self-test log", sata("PASSED"), 128, false, "PASSED", true},
-		{"pre-fail now", sata("PASSED"), 16, false, "PASSED", true},
-		{"standby", []string{"Device is in STANDBY mode, exit(2)"}, 2, false, "UNKNOWN", false},
-		{"bad command line ignores output", sata("PASSED"), 1, false, "UNKNOWN", false},
-		{"command failed", sata("PASSED"), 4, false, "UNKNOWN", false},
-		{"failing", sata("FAILED!"), 8, false, "FAILED", true},
-		{"failing wins over command failed", sata("PASSED"), 12, false, "FAILED", true},
-		{"failing keeps informational bits", sata("FAILED!"), 40, false, "FAILED", true},
-		{"nvme ok", []string{"SMART Health Status: OK"}, 0, true, "PASSED", false},
-		{"nvme error log", []string{"SMART Health Status: OK"}, 64, true, "PASSED", false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			disk := &dto.DiskInfo{Device: "sda", SMARTStatus: "UNKNOWN"}
-			applySMARTResult(disk, tt.lines, tt.exitStatus, tt.nvme)
-			if disk.SMARTStatus != tt.wantStatus {
-				t.Errorf("SMARTStatus = %q, want %q", disk.SMARTStatus, tt.wantStatus)
-			}
-			if disk.SMARTExitStatus != tt.exitStatus {
-				t.Errorf("SMARTExitStatus = %d, want %d", disk.SMARTExitStatus, tt.exitStatus)
-			}
-			if got := len(disk.SMARTAttributes) > 0; got != tt.wantAttrs {
-				t.Fatalf("attributes present = %v, want %v", got, tt.wantAttrs)
-			}
-			if !tt.wantAttrs {
-				return
-			}
-			if got := disk.SMARTAttributes["190"]; got.WhenFailed != "In_the_past" || got.RawValue != "26 (Min/Max 21/50 #9)" {
-				t.Errorf("attribute 190 = %+v", got)
-			}
-			if disk.PowerOnHours != 6400 || disk.PowerCycleCount != 37 {
-				t.Errorf("PowerOnHours = %d, PowerCycleCount = %d", disk.PowerOnHours, disk.PowerCycleCount)
-			}
-		})
-	}
-}
-
 func TestEnrichWithSMARTDataCommandResult(t *testing.T) {
-	const output = `SMART overall-health self-assessment test result: PASSED
-ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_FAILED RAW_VALUE
-  9 Power_On_Hours          0x0032   093   093   000    Old_age   Always       -       6400
- 12 Power_Cycle_Count       0x0032   100   100   020    Old_age   Always       -       37`
+	const jsonOutput = `{"smartctl":{"exit_status":0},"device":{"protocol":"ATA"},"model_name":"M","smart_status":{"passed":true},"ata_smart_attributes":{"table":[{"id":9,"name":"Power_On_Hours","value":93,"worst":93,"thresh":0,"when_failed":"","raw":{"value":6400,"string":"6400"}},{"id":12,"name":"Power_Cycle_Count","value":100,"worst":100,"thresh":20,"when_failed":"","raw":{"value":37,"string":"37"}}]}}`
+	const standbyJSON = `{"smartctl":{"messages":[{"string":"Device is in STANDBY mode, exit(2)"}],"exit_status":2},"device":{"protocol":"ATA"}}`
 
 	tests := []struct {
 		name       string
 		action     string
+		output     string
 		wantStatus string
 		wantExit   int
 		wantAttrs  bool
 	}{
-		{"success", "exit 0", "PASSED", 0, true},
-		{"informational exit preserves data", "exit 96", "PASSED", 96, true},
-		{"failing exit overrides passed output", "exit 8", "FAILED", 8, true},
-		{"standby exit ignores output", "exit 2", "UNKNOWN", 2, false},
-		{"signal ignores partial output", "kill -KILL $$", "UNKNOWN", 128, false},
-		{"start failure", "", "UNKNOWN", 128, false},
+		{"success", "exit 0", jsonOutput, "PASSED", 0, true},
+		{"informational exit preserves data", "exit 96", jsonOutput, "PASSED", 96, true},
+		{"failing exit overrides passed output", "exit 8", jsonOutput, "FAILED", 8, true},
+		{"standby exit ignores output", "exit 2", standbyJSON, "UNKNOWN", 2, false},
+		{"signal ignores partial output", "kill -KILL $$", jsonOutput, "UNKNOWN", 128, false},
+		{"start failure", "", jsonOutput, "UNKNOWN", 128, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			sysRoot, _ := fakeSysfs(t)
 			binDir := t.TempDir()
+			binPath := filepath.Join(binDir, "smartctl")
 			argsPath := filepath.Join(t.TempDir(), "args")
-			t.Setenv("PATH", binDir)
 			t.Setenv("SMARTCTL_TEST_ARGS", argsPath)
-			t.Setenv("SMARTCTL_TEST_OUTPUT", output)
+			t.Setenv("SMARTCTL_TEST_OUTPUT", tt.output)
 			if tt.action != "" {
 				script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$SMARTCTL_TEST_ARGS\"\nprintf '%s\\n' \"$SMARTCTL_TEST_OUTPUT\"\n" + tt.action + "\n"
-				if err := os.WriteFile(filepath.Join(binDir, "smartctl"), []byte(script), 0700); err != nil { // #nosec G306 -- owner-only executable fixture in t.TempDir.
+				if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil { // #nosec G306 -- owner-only executable fixture in t.TempDir.
 					t.Fatal(err)
 				}
 			}
 
-			// /dev/null passes the existence check without needing disk hardware.
+			provider := NewSMARTProvider()
+			provider.binary = binPath
+			provider.spinStates = nil
+			defer provider.Close()
+
 			// Seed a previous result to verify incomplete commands do not replace
 			// the last completed exit status or retain a stale healthy status.
-			disk := &dto.DiskInfo{Device: "null", SMARTStatus: "PASSED", SMARTExitStatus: 128}
-			collector := &DiskCollector{}
+			disk := &dto.DiskInfo{Device: "sdc", SMARTStatus: "PASSED", SMARTExitStatus: 128}
+			collector := &DiskCollector{
+				sysRoot:       sysRoot,
+				smartProvider: provider,
+			}
 			collector.enrichWithSMARTData(context.Background(), disk)
 
 			if tt.action != "" {
@@ -1074,7 +1030,7 @@ ID# ATTRIBUTE_NAME          FLAG     VALUE WORST THRESH TYPE      UPDATED  WHEN_
 				if err != nil {
 					t.Fatalf("smartctl was not invoked: %v", err)
 				}
-				if got, want := string(args), "-n\nstandby\n-H\n-A\n/dev/null\n"; got != want {
+				if got, want := string(args), "-j\n-a\n-n\nstandby,2,3\n-d\nsat\n/dev/sdc\n"; got != want {
 					t.Errorf("smartctl arguments = %q, want %q", got, want)
 				}
 			}

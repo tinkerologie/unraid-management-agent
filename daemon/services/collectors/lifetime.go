@@ -98,19 +98,45 @@ func (c *UnassignedCollector) Refresh(context.Context) error {
 func (c *UnassignedCollector) Close() {}
 
 // Open does nothing.
-func (c *ZFSCollector) Open(context.Context) error { return nil }
+func (c *DiskCollector) Open(context.Context) error { return nil }
 
-// Refresh collects and publishes the ZFS data once.
-func (c *ZFSCollector) Refresh(context.Context) error {
-	c.collect()
+// Refresh collects and publishes disk data once.
+func (c *DiskCollector) Refresh(ctx context.Context) error {
+	c.CollectWithContext(ctx)
 	return nil
 }
 
-// Close waits for any timed-out SMART processes to be reaped.
-func (c *ZFSCollector) Close() {
-	if c.driveHealth != nil {
-		c.driveHealth.reapers.Wait()
+// Close releases DiskCollector's SMART interest and drains any private provider.
+func (c *DiskCollector) Close() {
+	if c.smartProvider == nil {
+		return
 	}
+	if c.sharedSMART {
+		c.smartProvider.ReleaseCaller(SMARTCallerDisk)
+		return
+	}
+	c.smartProvider.Close()
+}
+
+// Open does nothing.
+func (c *ZFSCollector) Open(context.Context) error { return nil }
+
+// Refresh collects and publishes the ZFS data once.
+func (c *ZFSCollector) Refresh(ctx context.Context) error {
+	c.collectWithContext(ctx)
+	return nil
+}
+
+// Close releases ZFSCollector's SMART interest and drains any private provider.
+func (c *ZFSCollector) Close() {
+	if c.driveHealth == nil {
+		return
+	}
+	if c.sharedSMART {
+		c.driveHealth.ReleaseCaller(SMARTCallerZFS)
+		return
+	}
+	c.driveHealth.Close()
 }
 
 // Open does nothing: Collect creates the Docker client on first use.
