@@ -248,7 +248,6 @@ type smartEntry struct {
 	disk       *DiskSMARTData   // latest DiskInfo SMART projection, nil if none
 	standby    bool             // asleep at the last attempt
 	attempted  time.Time        // last time smartctl was run
-	inflight   <-chan struct{}  // closed once the last smartctl process exited
 	call       *smartFlight     // non-nil while an active refresh goroutine is running
 }
 
@@ -275,6 +274,7 @@ type SMARTProvider struct {
 	now         func() time.Time
 	run         smartctlRunner
 	entries     map[string]*smartEntry
+	inflight    map[string]<-chan struct{} // per-drive unreaped smartctl guard; survives entry pruning
 	callerDisks map[SMARTCaller]map[string]struct{}
 }
 
@@ -291,6 +291,7 @@ func NewSMARTProvider() *SMARTProvider {
 		spinStates:  func() map[string]bool { return unraidSpinStates(constants.DisksIni) },
 		now:         time.Now,
 		entries:     make(map[string]*smartEntry),
+		inflight:    make(map[string]<-chan struct{}),
 		callerDisks: make(map[SMARTCaller]map[string]struct{}),
 	}
 }
@@ -462,6 +463,9 @@ func (p *SMARTProvider) ensureRefreshed(ctx context.Context, caller SMARTCaller,
 	if p.entries == nil {
 		p.entries = make(map[string]*smartEntry)
 	}
+	if p.inflight == nil {
+		p.inflight = make(map[string]<-chan struct{})
+	}
 	if p.callerDisks == nil {
 		p.callerDisks = make(map[SMARTCaller]map[string]struct{})
 	}
@@ -518,8 +522,9 @@ func (p *SMARTProvider) ensureRefreshed(ctx context.Context, caller SMARTCaller,
 			continue
 		}
 
-		if entry.inflight != nil && !closed(entry.inflight) {
-			// A previous smartctl process for this disk is still stuck; don't pile up.
+		if ch := p.inflight[ref.name]; ch != nil && !closed(ch) {
+			// A previous smartctl process for this disk is still stuck/unreaped;
+			// don't pile up another process even after caller release or restart.
 			continue
 		}
 
@@ -660,6 +665,15 @@ func (p *SMARTProvider) runFlight(stopCh, queueDone <-chan struct{}, job flightJ
 	}()
 
 	out, done, runErr := p.executeSmartctl(flightCtx, job.ref.name, job.ref.smartType)
+	if done != nil && !closed(done) {
+		p.mu.Lock()
+		if p.inflight == nil {
+			p.inflight = make(map[string]<-chan struct{})
+		}
+		p.inflight[job.ref.name] = done
+		p.mu.Unlock()
+	}
+	diskName := job.ref.name
 	p.reapers.Go(func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -668,6 +682,11 @@ func (p *SMARTProvider) runFlight(stopCh, queueDone <-chan struct{}, job flightJ
 		}()
 		if done != nil {
 			<-done
+			p.mu.Lock()
+			if p.inflight[diskName] == done {
+				delete(p.inflight, diskName)
+			}
+			p.mu.Unlock()
 		}
 		<-p.slots
 	})
@@ -688,7 +707,6 @@ func (p *SMARTProvider) runFlight(stopCh, queueDone <-chan struct{}, job flightJ
 	}
 
 	cur.attempted = now
-	cur.inflight = done
 	if diskData != nil {
 		cur.disk = diskData
 	}

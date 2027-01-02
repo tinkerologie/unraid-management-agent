@@ -552,3 +552,64 @@ func TestSMARTProvider_DefensiveAndEdgeCases(t *testing.T) {
 		t.Errorf("raw.value fallback = (%+v, err=%v), want 1234/56", dData, err)
 	}
 }
+
+// TestSMARTProvider_ReleaseCallerPreservesStuckInflightGuard verifies that
+// restarting a collector (ReleaseCaller pruning its cached entry) does not
+// drop the per-drive guard for an unreaped stuck smartctl process.
+func TestSMARTProvider_ReleaseCallerPreservesStuckInflightGuard(t *testing.T) {
+	clock := time.Date(2026, 10, 11, 12, 0, 0, 0, time.UTC)
+	stuck := make(chan struct{})
+	release := sync.OnceFunc(func() { close(stuck) })
+	defer release()
+
+	runner := &fakeSmartctl{
+		outputs:  map[string]string{"sdb": readSmartctlFixture(t, "scsi.json")},
+		inflight: map[string]chan struct{}{"sdb": stuck},
+	}
+	provider := newTestCache(t, runner, &clock)
+	defer provider.Close()
+
+	// ZFS is the sole caller for sdb; smartctl returns but the OS process stays stuck.
+	provider.LookupDriveHealth(context.Background(), SMARTCallerZFS, refs("sdb"))
+	if calls := runner.takeCalls(); len(calls) != 1 {
+		t.Fatalf("initial calls = %v, want 1", calls)
+	}
+
+	// Simulate ZFS collector restart: ReleaseCaller prunes the cached entry.
+	provider.ReleaseCaller(SMARTCallerZFS)
+	provider.mu.Lock()
+	_, cached := provider.entries["sdb"]
+	provider.mu.Unlock()
+	if cached {
+		t.Fatal("cached entry for sdb should have been pruned on ReleaseCaller")
+	}
+
+	// Restarted ZFS collector queries sdb while the first process is still stuck:
+	// must NOT spawn a second smartctl.
+	provider.LookupDriveHealth(context.Background(), SMARTCallerZFS, refs("sdb"))
+	if calls := runner.takeCalls(); len(calls) != 0 {
+		t.Fatalf("calls after ReleaseCaller while process still stuck = %v, want 0", calls)
+	}
+
+	// Once the stuck process is reaped, the per-drive guard clears and reads resume.
+	release()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		provider.mu.Lock()
+		_, stillInflight := provider.inflight["sdb"]
+		provider.mu.Unlock()
+		if !stillInflight {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	clock = clock.Add(driveHealthTTL)
+	got := provider.LookupDriveHealth(context.Background(), SMARTCallerZFS, refs("sdb"))
+	if calls := runner.takeCalls(); len(calls) != 1 {
+		t.Fatalf("calls after stuck process reaped = %v, want 1", calls)
+	}
+	if got["sdb"] == nil || got["sdb"].Protocol != "SCSI" {
+		t.Errorf("health after reap = %+v, want SCSI health", got["sdb"])
+	}
+}
