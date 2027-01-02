@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Share per-drive SMART polling and caching (`SMARTProvider`) between `DiskCollector` and `ZFSCollector` so concurrent or back-to-back queries for the same physical drive execute at most one `smartctl -j -a -n standby,2,3 -d <type>` call within the 5-minute TTL, projecting both `dto.DiskInfo` SMART fields (status, exit bitmask, ATA attributes, power-on hours, power cycles) and `dto.DriveHealth` metrics from one reading, with single-flight deduplication, per-caller cache retention, immediate `diskseq` drive-replacement invalidation, double-checked `disks.ini` spin-state / USB / rotational-SCSI safety, bounded worker slots, and clean shutdown process reaping (#484).
+
+### Fixed
+
+- Stop `TuningController` and `CPUController` from overwriting externally changed turbo boost, `vm.dirty_*`, `fs.inotify.*`, and per-policy CPU scaling governor values on agent stop, restart, or plugin update: capture pre-mutation originals lazily before the first successful agent write (tracking each cpufreq policy and sysctl key individually even across partial failures), protect all state transitions with mutexes, skip restoring any parameter or policy whose current kernel value differs from the last agent-written value, and preserve independent sibling keys while upholding the `vm.dirty_background_ratio <= vm.dirty_ratio` invariant on every write (#485).
+
 ## [2027.01.00] - 2027-01-01
 
 ### Added
@@ -75,13 +83,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Share per-drive SMART polling and caching (`SMARTProvider`) between `DiskCollector` and `ZFSCollector` so concurrent or back-to-back queries for the same physical drive execute at most one `smartctl -j -a -n standby,2,3 -d <type>` call within the 5-minute TTL, projecting both `dto.DiskInfo` SMART fields (status, exit bitmask, ATA attributes, power-on hours, power cycles) and `dto.DriveHealth` metrics from one reading, with single-flight deduplication, per-caller cache retention, immediate `diskseq` drive-replacement invalidation, double-checked `disks.ini` spin-state / USB / rotational-SCSI safety, bounded worker slots, and clean shutdown process reaping (#484).
 - `CORS_ORIGIN` now defaults to empty instead of `*`, so no `Access-Control-Allow-Origin` header is sent unless one is configured. A web page on another origin can no longer read API responses from an install that has no token. Browser clients served from a different origin must set that origin as `cors_origin` in `config.yml` (plugin installs) or as the `CORS_ORIGIN` environment variable.
 - Build with Go 1.27.5 (fixes GO-2026-7052, GO-2026-7051, GO-2026-7049, GO-2026-7038 and GO-2026-6859 in `net/http` and `encoding/json`), and update `shoutrrr` to v0.29.0 and `go-libvirt` to the 2026-10-13 build.
 
 ### Fixed
 
-- Stop `TuningController` and `CPUController` from overwriting externally changed turbo boost, `vm.dirty_*`, `fs.inotify.*`, and per-policy CPU scaling governor values on agent stop, restart, or plugin update: capture pre-mutation originals lazily before the first successful agent write (tracking each cpufreq policy and sysctl key individually even across partial failures), protect all state transitions with mutexes, skip restoring any parameter or policy whose current kernel value differs from the last agent-written value, and preserve independent sibling keys while upholding the `vm.dirty_background_ratio <= vm.dirty_ratio` invariant on every write (#485).
 - Fix a daemon crash when fan curves start after `PUT /fans/config` was sent without `poll_interval_seconds`: the stored interval of 0 made `time.NewTicker` panic. The curve loop now falls back to 5 seconds.
 - Remove the parentheses from a comment in the default `config.cfg` written by the plg. PHP's `parse_ini_file` rejected the whole file because of them, so the settings page read every key, the API token included, as unset. The installer also repairs that comment, in its current and 2025 wording, in an existing `config.cfg` on upgrade.
 - Close gaps found in a post-merge review of the unreleased features:
