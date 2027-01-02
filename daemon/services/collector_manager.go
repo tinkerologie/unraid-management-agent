@@ -78,6 +78,8 @@ type CollectorManager struct {
 	eventSources func(name string) []eventSource
 	// resourceIcons is shared with the API server; set before registration.
 	resourceIcons *resourceicon.Resolver
+	// smartProvider shares per-drive SMART polling and caching between Disk and ZFS collectors.
+	smartProvider *collectors.SMARTProvider
 }
 
 // SetResourceIcons sets the resolver the Docker and VM collectors use. Call it
@@ -114,13 +116,14 @@ func (cm *CollectorManager) cancelCollectorLocked(mc *ManagedCollector) {
 func NewCollectorManager(domainCtx *domain.Context, wg *sync.WaitGroup) *CollectorManager {
 	clock := scheduler.Clock(scheduler.RealClock{})
 	cm := &CollectorManager{
-		collectors:   make(map[string]*ManagedCollector),
-		domainCtx:    domainCtx,
-		wg:           wg,
-		dynamic:      domainCtx != nil && domainCtx.DynamicCollection(),
-		clock:        clock,
-		demand:       scheduler.NewDemand(clock),
-		eventSources: defaultEventSources,
+		collectors:    make(map[string]*ManagedCollector),
+		domainCtx:     domainCtx,
+		wg:            wg,
+		dynamic:       domainCtx != nil && domainCtx.DynamicCollection(),
+		clock:         clock,
+		demand:        scheduler.NewDemand(clock),
+		eventSources:  defaultEventSources,
+		smartProvider: collectors.NewSMARTProvider(),
 	}
 	cm.demand.SetOnChange(cm.wakeRunners)
 	return cm
@@ -686,6 +689,11 @@ func (cm *CollectorManager) Shutdown(ctx context.Context) []string {
 		}
 	}
 	slices.Sort(stopping)
+	if cm.smartProvider != nil {
+		if err := cm.smartProvider.CloseContext(ctx); err != nil {
+			logger.Warning("Shared SMART provider shutdown timed out: %v", err)
+		}
+	}
 	return stopping
 }
 
@@ -754,7 +762,9 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 
 	// Disk collector
 	cm.Register("disk", func(ctx *domain.Context) Collector {
-		return collectFunc(collectors.NewDiskCollector(ctx).CollectWithContext)
+		c := collectors.NewDiskCollector(ctx)
+		c.SetSMARTProvider(cm.smartProvider)
+		return c
 	}, intervals.Disk, false)
 
 	// Docker collector - uses Docker SDK for fast container info collection
@@ -806,7 +816,9 @@ func (cm *CollectorManager) RegisterAllCollectors() {
 
 	// ZFS collector
 	cm.Register("zfs", func(ctx *domain.Context) Collector {
-		return collectors.NewZFSCollector(ctx)
+		c := collectors.NewZFSCollector(ctx)
+		c.SetSMARTProvider(cm.smartProvider)
+		return c
 	}, intervals.ZFS, false)
 
 	// Notification collector

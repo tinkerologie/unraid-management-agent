@@ -590,3 +590,34 @@ func TestCollectorManager_DefaultInterval(t *testing.T) {
 	cm.StopAll()
 	mock.waitDone(t)
 }
+
+func TestCollectorManager_SharesSMARTProviderBetweenDiskAndZFS(t *testing.T) {
+	ctx := createTestContext()
+	var wg sync.WaitGroup
+
+	cm := NewCollectorManager(ctx, &wg)
+	if cm.smartProvider == nil {
+		t.Fatal("NewCollectorManager() left smartProvider nil")
+	}
+	cm.RegisterAllCollectors()
+
+	diskMC := cm.collectors["disk"]
+	zfsMC := cm.collectors["zfs"]
+	if diskMC == nil || zfsMC == nil {
+		t.Fatalf("expected disk and zfs collectors to be registered")
+	}
+
+	diskColl := diskMC.factory(ctx)
+	zfsColl := zfsMC.factory(ctx)
+	if diskColl == nil || zfsColl == nil {
+		t.Fatal("disk or zfs factory returned nil")
+	}
+
+	// Closing individual collectors must not break Shutdown draining of the shared provider.
+	diskColl.Close()
+	zfsColl.Close()
+
+	if stopping := cm.Shutdown(context.Background()); len(stopping) != 0 {
+		t.Errorf("Shutdown() returned still-stopping collectors: %v", stopping)
+	}
+}

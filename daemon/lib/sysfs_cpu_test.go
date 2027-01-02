@@ -178,3 +178,92 @@ func TestWriteTurboBoost_NotAvailable(t *testing.T) {
 		t.Error("expected error when no turbo/boost is available")
 	}
 }
+
+func TestReadAndWriteCPUGovernors_Policies(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, pol := range []struct{ name, gov string }{
+		{"policy0", "powersave"},
+		{"policy1", "performance"},
+		{"policy_bad", "ignored"},
+	} {
+		dir := filepath.Join(tmpDir, "cpufreq", pol.name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "scaling_governor"), []byte(pol.gov+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	orig := cpufreqBasePath
+	cpufreqBasePath = tmpDir
+	t.Cleanup(func() { cpufreqBasePath = orig })
+
+	govs, err := ReadCPUGovernors()
+	if err != nil {
+		t.Fatalf("ReadCPUGovernors() error = %v", err)
+	}
+	if len(govs) != 2 || govs["policy0"] != "powersave" || govs["policy1"] != "performance" {
+		t.Fatalf("ReadCPUGovernors() = %v", govs)
+	}
+
+	if err := WriteCPUGovernorForTarget("policy1", "schedutil"); err != nil {
+		t.Fatalf("WriteCPUGovernorForTarget(policy1) error = %v", err)
+	}
+	govs, err = ReadCPUGovernors()
+	if err != nil {
+		t.Fatalf("ReadCPUGovernors() after write error = %v", err)
+	}
+	if govs["policy0"] != "powersave" || govs["policy1"] != "schedutil" {
+		t.Fatalf("after single-policy write: got %v", govs)
+	}
+
+	// Reject path traversal and non-numeric targets.
+	for _, bad := range []string{"", "../etc", "policy", "policy0/../../x", "cpu", "cpuX", "other0"} {
+		if err := WriteCPUGovernorForTarget(bad, "performance"); err == nil {
+			t.Errorf("WriteCPUGovernorForTarget(%q) = nil, want error", bad)
+		}
+	}
+}
+
+func TestReadAndWriteCPUGovernors_CPUFallbackAndMissing(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, cpu := range []string{"cpu0", "cpu1", "cpuidle"} {
+		dir := filepath.Join(tmpDir, cpu, "cpufreq")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "scaling_governor"), []byte("ondemand\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	orig := cpufreqBasePath
+	cpufreqBasePath = tmpDir
+	t.Cleanup(func() { cpufreqBasePath = orig })
+
+	govs, err := ReadCPUGovernors()
+	if err != nil {
+		t.Fatalf("ReadCPUGovernors() cpu fallback error = %v", err)
+	}
+	if len(govs) != 2 || govs["cpu0"] != "ondemand" || govs["cpu1"] != "ondemand" {
+		t.Fatalf("ReadCPUGovernors() cpu fallback = %v", govs)
+	}
+
+	if err := WriteCPUGovernorForTarget("cpu1", "performance"); err != nil {
+		t.Fatalf("WriteCPUGovernorForTarget(cpu1) error = %v", err)
+	}
+	if err := WriteCPUGovernorForTarget("cpu99", "performance"); err == nil {
+		t.Error("WriteCPUGovernorForTarget(missing cpu99) = nil, want error")
+	}
+
+	// Empty base path returns error.
+	cpufreqBasePath = t.TempDir()
+	if _, err := ReadCPUGovernors(); err == nil {
+		t.Error("ReadCPUGovernors() on empty dir = nil, want error")
+	}
+	cpufreqBasePath = filepath.Join(tmpDir, "missing")
+	if _, err := ReadCPUGovernors(); err == nil {
+		t.Error("ReadCPUGovernors() on missing dir = nil, want error")
+	}
+}

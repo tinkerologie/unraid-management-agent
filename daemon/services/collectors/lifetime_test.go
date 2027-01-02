@@ -113,6 +113,44 @@ func TestZFSLifetimeContract(t *testing.T) {
 	c.Close()
 }
 
+func TestDiskLifetimeContract(t *testing.T) {
+	c := NewDiskCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	c.disksIni = filepath.Join(t.TempDir(), "missing.ini")
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+}
+
+func TestSharedSMARTProviderNotClosedByIndividualCollectorClose(t *testing.T) {
+	provider := NewSMARTProvider()
+	defer provider.Close()
+
+	dc := NewDiskCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	dc.SetSMARTProvider(provider)
+	zc := NewZFSCollector(&domain.Context{Hub: domain.NewEventBus(10)})
+	zc.SetSMARTProvider(provider)
+
+	zc.Close()
+	provider.mu.Lock()
+	closedAfterZFS := provider.closed
+	provider.mu.Unlock()
+	if closedAfterZFS {
+		t.Fatal("ZFSCollector.Close must not close a shared SMARTProvider")
+	}
+
+	dc.Close()
+	provider.mu.Lock()
+	closedAfterDisk := provider.closed
+	provider.mu.Unlock()
+	if closedAfterDisk {
+		t.Fatal("DiskCollector.Close must not close a shared SMARTProvider")
+	}
+}
+
 func TestDockerLifetimeContract(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "unix://"+filepath.Join(t.TempDir(), "missing.sock"))
 	hub := domain.NewEventBus(10)

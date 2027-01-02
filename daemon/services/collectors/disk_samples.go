@@ -17,7 +17,7 @@ type diskSMARTSample struct {
 // Keep the last measured SMART result for the same disk during maintenance.
 // Exit bits describe the current probe only. Native errors, spin state and
 // temperature still come from the current run.
-func (c *DiskCollector) enrichDiskSMART(ctx context.Context, disk *dto.DiskInfo, idle bool, samples map[diskIdentity]diskSMARTSample) {
+func (c *DiskCollector) enrichDiskSMART(ctx context.Context, disk *dto.DiskInfo, idle bool, batch map[string]*DiskSMARTData, samples map[diskIdentity]diskSMARTSample) {
 	if disk.Device == "" {
 		return
 	}
@@ -27,9 +27,15 @@ func (c *DiskCollector) enrichDiskSMART(ctx context.Context, disk *dto.DiskInfo,
 		samples[key] = sample
 	}
 	if idle {
-		if c.probeSMART != nil {
+		switch {
+		case c.probeSMART != nil:
 			c.probeSMART(disk)
-		} else {
+		case batch != nil:
+			disk.SMARTStatus = "UNKNOWN"
+			if data, ok := batch[disk.Device]; ok && data != nil {
+				data.ApplyToDisk(disk)
+			}
+		default:
 			c.enrichWithSMARTData(ctx, disk)
 		}
 		if disk.ID != "" && disk.SMARTStatus != "" && disk.SMARTStatus != "UNKNOWN" {
