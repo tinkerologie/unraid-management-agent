@@ -463,3 +463,92 @@ func TestSMARTProvider_ConcurrentLookupsAndCloseRaceFree(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestSMARTProvider_DefensiveAndEdgeCases(t *testing.T) {
+	// Nil receiver guards must never panic.
+	var nilProvider *SMARTProvider
+	nilProvider.Close()
+	if err := nilProvider.CloseContext(context.Background()); err != nil {
+		t.Errorf("nil CloseContext = %v", err)
+	}
+	nilProvider.ReleaseCaller(SMARTCallerDisk)
+	if got := nilProvider.LookupDriveHealth(context.Background(), SMARTCallerZFS, nil); got != nil {
+		t.Errorf("nil LookupDriveHealth = %v", got)
+	}
+	if got := nilProvider.LookupDiskSMART(context.Background(), SMARTCallerDisk, nil); got != nil {
+		t.Errorf("nil LookupDiskSMART = %v", got)
+	}
+	if got := nilProvider.LookupSingleDiskSMART(context.Background(), diskRef{name: "sdb"}); got != nil {
+		t.Errorf("nil LookupSingleDiskSMART = %v", got)
+	}
+
+	// ApplyToDisk and clone handle nil and empty status cleanly.
+	var nilData *DiskSMARTData
+	if nilData.clone() != nil {
+		t.Error("nil clone should return nil")
+	}
+	nilData.ApplyToDisk(&dto.DiskInfo{})
+	emptyStatus := &DiskSMARTData{}
+	disk := &dto.DiskInfo{SMARTStatus: "PASSED"}
+	emptyStatus.ApplyToDisk(disk)
+	if disk.SMARTStatus != "UNKNOWN" {
+		t.Errorf("ApplyToDisk empty status = %q, want UNKNOWN", disk.SMARTStatus)
+	}
+
+	// runSmartctlBinary rejects invalid disk names and unsupported smart types.
+	if _, _, err := runSmartctlBinary(context.Background(), "/bin/false", time.Second, "../bad", "sat"); err == nil {
+		t.Error("expected error for invalid disk name")
+	}
+	if _, _, err := runSmartctlBinary(context.Background(), "/bin/false", time.Second, "sda", "badtype"); err == nil {
+		t.Error("expected error for unsupported smartType")
+	}
+
+	// describeDisk rejects invalid device names.
+	if ref := describeDisk("/sys", "../bad", nil); ref.smartType != "" {
+		t.Errorf("describeDisk invalid name = %+v", ref)
+	}
+
+	// CloseContext(nil) completes cleanly and closed provider skips subsequent lookups.
+	p := NewSMARTProvider()
+	p.binary = filepath.Join(t.TempDir(), "smartctl")
+	if err := os.WriteFile(p.binary, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.CloseContext(nil); err != nil { //nolint:staticcheck // intentionally testing nil context fallback
+		t.Fatalf("CloseContext(nil) = %v", err)
+	}
+	if got := p.LookupDiskSMART(context.Background(), SMARTCallerDisk, refs("sdb")); got != nil {
+		t.Errorf("closed LookupDiskSMART = %v, want nil", got)
+	}
+	if got := p.LookupSingleDiskSMART(context.Background(), diskRef{name: "sdb", smartType: "scsi"}); got != nil {
+		t.Errorf("closed LookupSingleDiskSMART = %v, want nil", got)
+	}
+
+	// Missing binary returns nil on DiskSMART lookups too.
+	pMissing := NewSMARTProvider()
+	pMissing.binary = filepath.Join(t.TempDir(), "does-not-exist")
+	if got := pMissing.LookupDiskSMART(context.Background(), SMARTCallerDisk, refs("sdb")); got != nil {
+		t.Errorf("missing binary LookupDiskSMART = %v", got)
+	}
+	if got := pMissing.LookupSingleDiskSMART(context.Background(), diskRef{name: "sdb", smartType: "scsi"}); got != nil {
+		t.Errorf("missing binary LookupSingleDiskSMART = %v", got)
+	}
+
+	// DiskCollector default sysRootPath and nil smartProvider Close/enrichWithSMARTData.
+	bareDisk := &DiskCollector{}
+	if bareDisk.sysRootPath() != "/sys" {
+		t.Errorf("sysRootPath() = %q, want /sys", bareDisk.sysRootPath())
+	}
+	bareDisk.enrichWithSMARTData(context.Background(), &dto.DiskInfo{Device: "sda"})
+	bareDisk.Close()
+	(&ZFSCollector{}).Close()
+
+	// Fallback ATA attribute numeric parsing when raw.string is non-numeric/empty.
+	jsonRawValOnly := `{"smartctl":{"exit_status":0},"device":{"protocol":"ATA"},"model_name":"M","smart_status":{"passed":true},` +
+		`"ata_smart_attributes":{"table":[{"id":0,"name":"Zero"},{"id":9,"name":"Power_On_Hours","raw":{"value":1234,"string":""}},` +
+		`{"id":12,"name":"Power_Cycle_Count","raw":{"value":56,"string":"bad"}}]}}`
+	_, dData, _, err := parseSmartctlJSONFull(jsonRawValOnly, nil, time.Now())
+	if err != nil || dData == nil || dData.PowerOnHours != 1234 || dData.PowerCycleCount != 56 {
+		t.Errorf("raw.value fallback = (%+v, err=%v), want 1234/56", dData, err)
+	}
+}

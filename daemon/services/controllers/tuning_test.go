@@ -695,6 +695,203 @@ func TestTuningController_ConcurrentMutationsAndShutdown(t *testing.T) {
 	}
 }
 
+func TestTuningController_ShutdownErrorAndEdgePaths(t *testing.T) {
+	t.Run("zero-value controller initializes defaults safely", func(t *testing.T) {
+		var zero TuningController
+		zero.ensureInitialized()
+		if zero.sysctls == nil || zero.readTurboBoost == nil || zero.writeTurboBoost == nil ||
+			zero.readSysctlInt == nil || zero.writeSysctl == nil {
+			t.Fatal("ensureInitialized did not populate defaults")
+		}
+	})
+
+	t.Run("turbo unavailable at capture, already at original, unavailable at shutdown, and write error at shutdown", func(t *testing.T) {
+		k := newFakeTuningKernel()
+		c := k.controller()
+		if err := c.Initialize(); err != nil {
+			t.Fatal(err)
+		}
+		// Unavailable when capturing original before first write -> skips tracking.
+		k.turboAvailable = false
+		if err := c.SetTurboBoost(false); err != nil {
+			t.Fatalf("SetTurboBoost() error = %v", err)
+		}
+		k.resetLog()
+		c.Shutdown()
+		if len(k.writes()) != 0 {
+			t.Fatalf("unexpected writes when original unavailable: %v", k.writes())
+		}
+
+		// Already at original at shutdown -> no write.
+		k.turboAvailable = true
+		k.turboEnabled = true
+		if err := c.SetTurboBoost(false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.SetTurboBoost(true); err != nil {
+			t.Fatal(err)
+		}
+		k.resetLog()
+		c.Shutdown()
+		if len(k.writes()) != 0 {
+			t.Fatalf("unexpected writes when already at original: %v", k.writes())
+		}
+
+		// Turbo becomes unavailable before shutdown -> skipped.
+		if err := c.SetTurboBoost(false); err != nil {
+			t.Fatal(err)
+		}
+		k.turboAvailable = false
+		k.resetLog()
+		c.Shutdown()
+		if len(k.writes()) != 0 {
+			t.Fatalf("unexpected writes when unavailable at shutdown: %v", k.writes())
+		}
+
+		// Turbo write error during shutdown -> logged and handled cleanly.
+		k.turboAvailable = true
+		k.turboEnabled = true
+		if err := c.SetTurboBoost(false); err != nil {
+			t.Fatal(err)
+		}
+		k.failTurboWrite = errors.New("eperm")
+		c.Shutdown()
+	})
+
+	t.Run("SetDiskCache and SetInotifyLimits write errors and original read error", func(t *testing.T) {
+		for _, failKey := range []string{
+			sysctlDirtyRatio,
+			sysctlDirtyBackgroundRatio,
+			sysctlDirtyWritebackCenti,
+			sysctlDirtyExpireCenti,
+		} {
+			k := newFakeTuningKernel()
+			c := k.controller()
+			k.failSysctlWrite[failKey] = errors.New("write fail")
+			// Trigger bg > currentDirtyRatio (30 > 20) so ratio-first branch is also exercised.
+			if err := c.SetDiskCache(30, 40, 600, 4000); err == nil {
+				t.Errorf("SetDiskCache with failKey=%s returned nil", failKey)
+			}
+		}
+
+		// Exercise bg-first branch failure on dirty_ratio write.
+		k := newFakeTuningKernel()
+		c := k.controller()
+		k.failSysctlWrite[sysctlDirtyRatio] = errors.New("write fail")
+		if err := c.SetDiskCache(5, 15, 600, 4000); err == nil {
+			t.Error("expected dirty_ratio write error in bg-first path")
+		}
+
+		// Original read failure skips tracking without failing write.
+		k2 := newFakeTuningKernel()
+		c2 := k2.controller()
+		k2.failSysctlRead[sysctlInotifyMaxEvents] = errors.New("read fail")
+		if err := c2.SetInotifyLimits(600000, 256, 32768); err != nil {
+			t.Fatalf("SetInotifyLimits() error = %v", err)
+		}
+		k2.failSysctlWrite[sysctlInotifyMaxEvents] = errors.New("write fail")
+		if err := c2.SetInotifyLimits(600000, 256, 40000); err == nil {
+			t.Error("expected events write error")
+		}
+	})
+
+	t.Run("dirty ratio pair shutdown error branches and single-key restores", func(t *testing.T) {
+		// Only dirty_ratio restored (bg externally changed to 15 <= origRatio 20).
+		k := newFakeTuningKernel()
+		c := k.controller()
+		if err := c.SetDiskCache(5, 30, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k.sysctls[sysctlDirtyBackgroundRatio] = 15
+		k.resetLog()
+		c.Shutdown()
+		if k.sysctls[sysctlDirtyRatio] != 20 || k.sysctls[sysctlDirtyBackgroundRatio] != 15 {
+			t.Errorf("single dirty_ratio restore got bg=%d ratio=%d, want 15/20",
+				k.sysctls[sysctlDirtyBackgroundRatio], k.sysctls[sysctlDirtyRatio])
+		}
+
+		// Read errors during shutdown for ratio pair and single sysctl.
+		k2 := newFakeTuningKernel()
+		c2 := k2.controller()
+		if err := c2.SetDiskCache(5, 30, 600, 4000); err != nil {
+			t.Fatal(err)
+		}
+		k2.failSysctlRead[sysctlDirtyRatio] = errors.New("read err")
+		k2.failSysctlRead[sysctlDirtyWritebackCenti] = errors.New("read err")
+		k2.failSysctlWrite[sysctlDirtyExpireCenti] = errors.New("write err")
+		c2.Shutdown()
+
+		// Read error on dirty_background_ratio when only dirty_ratio wants restore.
+		k3 := newFakeTuningKernel()
+		c3 := k3.controller()
+		if err := c3.SetDiskCache(5, 30, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k3.failSysctlRead[sysctlDirtyBackgroundRatio] = errors.New("read err")
+		c3.Shutdown()
+
+		// Write errors on both-restore bg-first path (when curBG > origRatio blocks ratio restore)
+		// and ratio-first path (second write fails), plus single-key write errors.
+		k4 := newFakeTuningKernel()
+		c4 := k4.controller()
+		if err := c4.SetDiskCache(25, 40, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k4.failSysctlWrite[sysctlDirtyBackgroundRatio] = errors.New("write err")
+		c4.Shutdown() // curBG=25 > origRatio=20 -> skips dirty_ratio safely!
+		if len(k4.invariantErrors) > 0 {
+			t.Fatalf("invariant violated: %v", k4.invariantErrors)
+		}
+
+		// bg-first path where bg succeeds and ratio fails, and ratio-first where ratio succeeds and bg fails.
+		k5 := newFakeTuningKernel()
+		c5 := k5.controller()
+		if err := c5.SetDiskCache(15, 30, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k5.failSysctlWrite[sysctlDirtyRatio] = errors.New("write err")
+		c5.Shutdown()
+
+		k6 := newFakeTuningKernel()
+		k6.sysctls[sysctlDirtyBackgroundRatio] = 25
+		k6.sysctls[sysctlDirtyRatio] = 50
+		c6 := k6.controller()
+		if err := c6.SetDiskCache(5, 15, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k6.failSysctlWrite[sysctlDirtyBackgroundRatio] = errors.New("write err")
+		c6.Shutdown()
+
+		// Single-key write errors for bg-only and ratio-only restores.
+		k7 := newFakeTuningKernel()
+		c7 := k7.controller()
+		if err := c7.SetDiskCache(5, 30, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k7.sysctls[sysctlDirtyRatio] = 35
+		k7.failSysctlWrite[sysctlDirtyBackgroundRatio] = errors.New("write err")
+		c7.Shutdown()
+
+		k8 := newFakeTuningKernel()
+		c8 := k8.controller()
+		if err := c8.SetDiskCache(5, 30, 500, 3000); err != nil {
+			t.Fatal(err)
+		}
+		k8.sysctls[sysctlDirtyBackgroundRatio] = 15
+		k8.failSysctlWrite[sysctlDirtyRatio] = errors.New("write err")
+		c8.Shutdown()
+
+		// Inconsistent original invariant (origBG > origRatio) skipped safely.
+		k9 := newFakeTuningKernel()
+		c9 := k9.controller()
+		c9.sysctls[sysctlDirtyBackgroundRatio] = trackedValue[int]{modified: true, original: 40, lastWritten: 10}
+		c9.sysctls[sysctlDirtyRatio] = trackedValue[int]{modified: true, original: 20, lastWritten: 20}
+		k9.sysctls[sysctlDirtyBackgroundRatio] = 10
+		k9.sysctls[sysctlDirtyRatio] = 20
+		c9.Shutdown()
+	})
+}
+
 // containsStr is a test helper to check if a string contains a substring.
 func containsStr(s, substr string) bool {
 	return len(s) >= len(substr) && (s == substr || len(substr) == 0 || findSubstring(s, substr))

@@ -2,41 +2,48 @@ package controllers
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"sync"
 	"testing"
 )
 
 type fakeCPUKernel struct {
 	mu           sync.Mutex
-	governor     string
+	governors    map[string]string
 	available    []string
 	readErr      error
-	writeErr     error
+	writeErrs    map[string]error
 	writeHistory []string
 }
 
-func newFakeCPUKernel(initial string) *fakeCPUKernel {
+func newFakeCPUKernel(policies map[string]string) *fakeCPUKernel {
+	cp := make(map[string]string, len(policies))
+	maps.Copy(cp, policies)
 	return &fakeCPUKernel{
-		governor:  initial,
+		governors: cp,
 		available: []string{"performance", "powersave", "ondemand", "schedutil"},
+		writeErrs: make(map[string]error),
 	}
 }
 
 func (k *fakeCPUKernel) controller() *CPUController {
 	c := NewCPUController()
-	c.readGovernor = k.readGovernor
+	c.readGovernors = k.readGovernors
 	c.validateGovernor = k.validateGovernor
-	c.writeGovernor = k.writeGovernor
+	c.writeGovernorTarget = k.writeGovernorTarget
 	return c
 }
 
-func (k *fakeCPUKernel) readGovernor() (string, error) {
+func (k *fakeCPUKernel) readGovernors() (map[string]string, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.readErr != nil {
-		return "", k.readErr
+		return nil, k.readErr
 	}
-	return k.governor, nil
+	cp := make(map[string]string, len(k.governors))
+	maps.Copy(cp, k.governors)
+	return cp, nil
 }
 
 func (k *fakeCPUKernel) validateGovernor(gov string) error {
@@ -50,14 +57,14 @@ func (k *fakeCPUKernel) validateGovernor(gov string) error {
 	return errors.New("invalid governor")
 }
 
-func (k *fakeCPUKernel) writeGovernor(gov string) error {
+func (k *fakeCPUKernel) writeGovernorTarget(target, gov string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.writeErr != nil {
-		return k.writeErr
+	if err := k.writeErrs[target]; err != nil {
+		return err
 	}
-	k.governor = gov
-	k.writeHistory = append(k.writeHistory, gov)
+	k.governors[target] = gov
+	k.writeHistory = append(k.writeHistory, fmt.Sprintf("%s=%s", target, gov))
 	return nil
 }
 
@@ -76,7 +83,7 @@ func (k *fakeCPUKernel) resetWrites() {
 }
 
 func TestCPUController_UntouchedShutdownPerformsZeroWrites(t *testing.T) {
-	k := newFakeCPUKernel("powersave")
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 	c := k.controller()
 	if err := c.Initialize(); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
@@ -90,34 +97,35 @@ func TestCPUController_UntouchedShutdownPerformsZeroWrites(t *testing.T) {
 }
 
 func TestCPUController_ExternalChangeWithoutAgentWritePreserved(t *testing.T) {
-	k := newFakeCPUKernel("powersave")
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 	c := k.controller()
 	if err := c.Initialize(); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
 	}
 
-	// External tool switches governor to performance without calling agent.
-	k.governor = "performance"
+	k.governors["policy0"] = "performance"
+	k.governors["policy1"] = "schedutil"
 
 	c.Shutdown()
 
 	if writes := k.writes(); len(writes) != 0 {
 		t.Fatalf("Shutdown() wrote %v when agent made no writes, want zero writes", writes)
 	}
-	if k.governor != "performance" {
-		t.Errorf("governor = %q, want %q", k.governor, "performance")
+	if k.governors["policy0"] != "performance" || k.governors["policy1"] != "schedutil" {
+		t.Errorf("governors = %v, want external values preserved", k.governors)
 	}
 }
 
-func TestCPUController_AgentWriteRestoredOnShutdown(t *testing.T) {
-	k := newFakeCPUKernel("powersave")
+func TestCPUController_AgentWriteRestoredPerPolicyOnShutdown(t *testing.T) {
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 	c := k.controller()
 	if err := c.Initialize(); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
 	}
 
-	// External change before first agent write must be lazily captured as original.
-	k.governor = "schedutil"
+	// External changes BEFORE first agent write must be lazily captured per policy.
+	k.governors["policy0"] = "schedutil"
+	k.governors["policy1"] = "ondemand"
 
 	if err := c.SetGovernor("performance"); err != nil {
 		t.Fatalf("SetGovernor() error = %v", err)
@@ -126,11 +134,8 @@ func TestCPUController_AgentWriteRestoredOnShutdown(t *testing.T) {
 
 	c.Shutdown()
 
-	if k.governor != "schedutil" {
-		t.Errorf("governor = %q, want %q (pre-mutation original)", k.governor, "schedutil")
-	}
-	if writes := k.writes(); len(writes) != 1 || writes[0] != "schedutil" {
-		t.Errorf("Shutdown() writes = %v, want [schedutil]", writes)
+	if k.governors["policy0"] != "schedutil" || k.governors["policy1"] != "ondemand" {
+		t.Errorf("governors = %v, want policy0=schedutil policy1=ondemand", k.governors)
 	}
 
 	// Second Shutdown must be idempotent.
@@ -141,8 +146,8 @@ func TestCPUController_AgentWriteRestoredOnShutdown(t *testing.T) {
 	}
 }
 
-func TestCPUController_ExternalChangeAfterAgentWriteSkipsRestore(t *testing.T) {
-	k := newFakeCPUKernel("powersave")
+func TestCPUController_ExternalChangeOnSinglePolicyPreservedWhileSiblingRestored(t *testing.T) {
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 	c := k.controller()
 	if err := c.Initialize(); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
@@ -151,34 +156,70 @@ func TestCPUController_ExternalChangeAfterAgentWriteSkipsRestore(t *testing.T) {
 	if err := c.SetGovernor("performance"); err != nil {
 		t.Fatalf("SetGovernor() error = %v", err)
 	}
-	// External tool switches governor to ondemand afterward.
-	k.governor = "ondemand"
+
+	// External tool changes ONLY policy1 to schedutil while leaving policy0 at performance.
+	k.governors["policy1"] = "schedutil"
 	k.resetWrites()
 
 	c.Shutdown()
 
-	if writes := k.writes(); len(writes) != 0 {
-		t.Fatalf("Shutdown() wrote %v despite external override, want zero writes", writes)
+	if k.governors["policy0"] != "powersave" {
+		t.Errorf("policy0 = %q, want %q (untouched policy restored)", k.governors["policy0"], "powersave")
 	}
-	if k.governor != "ondemand" {
-		t.Errorf("governor = %q, want %q", k.governor, "ondemand")
+	if k.governors["policy1"] != "schedutil" {
+		t.Errorf("policy1 = %q, want %q (externally modified policy preserved)", k.governors["policy1"], "schedutil")
+	}
+	if writes := k.writes(); len(writes) != 1 || writes[0] != "policy0=powersave" {
+		t.Errorf("Shutdown() writes = %v, want [policy0=powersave]", writes)
 	}
 }
 
-func TestCPUController_FailedAndSequentialWrites(t *testing.T) {
-	t.Run("failed first write does not mark governor owned", func(t *testing.T) {
-		k := newFakeCPUKernel("powersave")
+func TestCPUController_PartialWriteFailureTracksAndRestoresSucceededPolicies(t *testing.T) {
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave", "policy2": "powersave"})
+	c := k.controller()
+	if err := c.Initialize(); err != nil {
+		t.Fatalf("Initialize() error = %v", err)
+	}
+
+	// policy0 succeeds, policy1 fails, policy2 is never written.
+	k.writeErrs["policy1"] = errors.New("eperm")
+	if err := c.SetGovernor("performance"); err == nil {
+		t.Fatal("expected partial SetGovernor error")
+	}
+	delete(k.writeErrs, "policy1")
+
+	// External actor updates untouched policy1 and policy2.
+	k.governors["policy1"] = "ondemand"
+	k.governors["policy2"] = "schedutil"
+	k.resetWrites()
+
+	c.Shutdown()
+
+	if k.governors["policy0"] != "powersave" {
+		t.Errorf("policy0 = %q, want powersave (succeeded before partial failure, must be restored)", k.governors["policy0"])
+	}
+	if k.governors["policy1"] != "ondemand" {
+		t.Errorf("policy1 = %q, want ondemand (failed write must stay untracked)", k.governors["policy1"])
+	}
+	if k.governors["policy2"] != "schedutil" {
+		t.Errorf("policy2 = %q, want schedutil (never written must stay untracked)", k.governors["policy2"])
+	}
+}
+
+func TestCPUController_FailedSequentialAndShutdownEdgeCases(t *testing.T) {
+	t.Run("failed first write on policy0 does not mark anything owned", func(t *testing.T) {
+		k := newFakeCPUKernel(map[string]string{"policy0": "powersave"})
 		c := k.controller()
 		if err := c.Initialize(); err != nil {
 			t.Fatalf("Initialize() error = %v", err)
 		}
 
-		k.writeErr = errors.New("eperm")
+		k.writeErrs["policy0"] = errors.New("eperm")
 		if err := c.SetGovernor("performance"); err == nil {
 			t.Fatal("expected write error")
 		}
-		k.writeErr = nil
-		k.governor = "ondemand"
+		delete(k.writeErrs, "policy0")
+		k.governors["policy0"] = "ondemand"
 
 		c.Shutdown()
 		if writes := k.writes(); len(writes) != 0 {
@@ -186,54 +227,75 @@ func TestCPUController_FailedAndSequentialWrites(t *testing.T) {
 		}
 	})
 
-	t.Run("validation failure does not mark governor owned", func(t *testing.T) {
-		k := newFakeCPUKernel("powersave")
+	t.Run("validation failure and read failure during SetGovernor", func(t *testing.T) {
+		k := newFakeCPUKernel(map[string]string{"policy0": "powersave"})
 		c := k.controller()
 		if err := c.Initialize(); err != nil {
 			t.Fatalf("Initialize() error = %v", err)
 		}
-
 		if err := c.SetGovernor("bogus"); err == nil {
 			t.Fatal("expected validation error")
 		}
+		k.readErr = errors.New("io error")
+		if err := c.SetGovernor("performance"); err == nil {
+			t.Fatal("expected read error during SetGovernor")
+		}
+		k.readErr = nil
 		c.Shutdown()
 		if writes := k.writes(); len(writes) != 0 {
-			t.Fatalf("Shutdown() wrote %v after validation failure, want zero writes", writes)
+			t.Fatalf("Shutdown() wrote %v, want zero writes", writes)
 		}
 	})
 
-	t.Run("multiple sequential writes preserve first original and ignore failed subsequent write", func(t *testing.T) {
-		k := newFakeCPUKernel("powersave")
+	t.Run("multiple sequential writes preserve first original and skip restore when already at original", func(t *testing.T) {
+		k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 		c := k.controller()
 		if err := c.Initialize(); err != nil {
 			t.Fatalf("Initialize() error = %v", err)
 		}
-
 		if err := c.SetGovernor("ondemand"); err != nil {
 			t.Fatalf("first SetGovernor error = %v", err)
 		}
-		if err := c.SetGovernor("performance"); err != nil {
+		if err := c.SetGovernor("powersave"); err != nil {
 			t.Fatalf("second SetGovernor error = %v", err)
 		}
-		k.writeErr = errors.New("eperm")
-		if err := c.SetGovernor("schedutil"); err == nil {
-			t.Fatal("expected third SetGovernor error")
-		}
-		k.writeErr = nil
-
 		k.resetWrites()
 		c.Shutdown()
-
-		if k.governor != "powersave" {
-			t.Errorf("governor = %q, want %q", k.governor, "powersave")
-		}
-		if writes := k.writes(); len(writes) != 1 || writes[0] != "powersave" {
-			t.Errorf("Shutdown() writes = %v, want [powersave]", writes)
+		if writes := k.writes(); len(writes) != 0 {
+			t.Fatalf("Shutdown() wrote %v when already at original, want zero writes", writes)
 		}
 	})
 
-	t.Run("unavailable controller rejects writes and skips shutdown", func(t *testing.T) {
-		k := newFakeCPUKernel("powersave")
+	t.Run("shutdown handles read error, missing offline policy, and write error cleanly", func(t *testing.T) {
+		k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
+		c := k.controller()
+		if err := c.Initialize(); err != nil {
+			t.Fatalf("Initialize() error = %v", err)
+		}
+		if err := c.SetGovernor("performance"); err != nil {
+			t.Fatalf("SetGovernor error = %v", err)
+		}
+		k.readErr = errors.New("read failed")
+		k.resetWrites()
+		c.Shutdown()
+		if writes := k.writes(); len(writes) != 0 {
+			t.Fatalf("Shutdown() wrote %v on read error", writes)
+		}
+
+		// Re-modify, remove policy0 (offline), fail policy1 write.
+		k.readErr = nil
+		k.governors["policy0"] = "powersave"
+		k.governors["policy1"] = "powersave"
+		if err := c.SetGovernor("performance"); err != nil {
+			t.Fatalf("SetGovernor error = %v", err)
+		}
+		delete(k.governors, "policy0")
+		k.writeErrs["policy1"] = errors.New("write failed")
+		c.Shutdown()
+	})
+
+	t.Run("unavailable controller and zero-value fallback", func(t *testing.T) {
+		k := newFakeCPUKernel(map[string]string{"policy0": "powersave"})
 		k.readErr = errors.New("no cpufreq")
 		c := k.controller()
 		if err := c.Initialize(); err == nil {
@@ -243,14 +305,18 @@ func TestCPUController_FailedAndSequentialWrites(t *testing.T) {
 			t.Fatal("expected SetGovernor error when unavailable")
 		}
 		c.Shutdown()
-		if writes := k.writes(); len(writes) != 0 {
-			t.Fatalf("Shutdown() wrote %v when unavailable", writes)
+
+		// Zero-value struct initializes defaults cleanly without panicking.
+		var zero CPUController
+		zero.ensureInitialized()
+		if zero.readGovernors == nil || zero.validateGovernor == nil || zero.writeGovernorTarget == nil {
+			t.Fatal("ensureInitialized did not populate defaults")
 		}
 	})
 }
 
 func TestCPUController_ConcurrentMutationsAndShutdown(t *testing.T) {
-	k := newFakeCPUKernel("powersave")
+	k := newFakeCPUKernel(map[string]string{"policy0": "powersave", "policy1": "powersave"})
 	c := k.controller()
 	if err := c.Initialize(); err != nil {
 		t.Fatalf("Initialize() error = %v", err)

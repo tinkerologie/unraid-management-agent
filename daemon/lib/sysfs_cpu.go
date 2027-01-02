@@ -13,7 +13,84 @@ func cpufreqPath(cpu, file string) string {
 	return filepath.Join(cpufreqBasePath, cpu, "cpufreq", file)
 }
 
-const cpufreqBasePath = "/sys/devices/system/cpu"
+var cpufreqBasePath = "/sys/devices/system/cpu"
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadCPUGovernors reads the current CPU scaling governor for each cpufreq
+// policy (preferring /sys/devices/system/cpu/cpufreq/policyN and falling back
+// to /sys/devices/system/cpu/cpuN/cpufreq).
+func ReadCPUGovernors() (map[string]string, error) {
+	policyBase := filepath.Join(cpufreqBasePath, "cpufreq")
+	if entries, err := os.ReadDir(policyBase); err == nil {
+		govs := make(map[string]string)
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || !strings.HasPrefix(name, "policy") {
+				continue
+			}
+			if !isDigits(strings.TrimPrefix(name, "policy")) {
+				continue
+			}
+			if gov := ReadSysfsString(filepath.Join(policyBase, name, "scaling_governor")); gov != "" {
+				govs[name] = gov
+			}
+		}
+		if len(govs) > 0 {
+			return govs, nil
+		}
+	}
+
+	entries, err := os.ReadDir(cpufreqBasePath)
+	if err != nil {
+		return nil, fmt.Errorf("reading CPU governors: cpufreq not available: %w", err)
+	}
+	govs := make(map[string]string)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.IsDir() || !strings.HasPrefix(name, "cpu") {
+			continue
+		}
+		if !isDigits(strings.TrimPrefix(name, "cpu")) {
+			continue
+		}
+		if gov := ReadSysfsString(filepath.Join(cpufreqBasePath, name, "cpufreq", "scaling_governor")); gov != "" {
+			govs[name] = gov
+		}
+	}
+	if len(govs) == 0 {
+		return nil, fmt.Errorf("reading CPU governors: cpufreq not available")
+	}
+	return govs, nil
+}
+
+// WriteCPUGovernorForTarget sets the scaling governor on a single validated
+// cpufreq policy ("policyN") or CPU ("cpuN") sysfs target.
+func WriteCPUGovernorForTarget(target, governor string) error {
+	var govPath string
+	switch {
+	case strings.HasPrefix(target, "policy") && isDigits(strings.TrimPrefix(target, "policy")):
+		govPath = filepath.Join(cpufreqBasePath, "cpufreq", target, "scaling_governor")
+	case strings.HasPrefix(target, "cpu") && isDigits(strings.TrimPrefix(target, "cpu")):
+		govPath = filepath.Join(cpufreqBasePath, target, "cpufreq", "scaling_governor")
+	default:
+		return fmt.Errorf("invalid cpufreq target %q", target)
+	}
+	if err := WriteSysfs(govPath, governor); err != nil {
+		return fmt.Errorf("setting governor on %s: %w", target, err)
+	}
+	return nil
+}
 
 // ReadCPUGovernor reads the current CPU scaling governor from cpu0.
 func ReadCPUGovernor() (string, error) {
